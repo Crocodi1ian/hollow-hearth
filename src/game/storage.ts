@@ -1,3 +1,4 @@
+import { CABIN_TIERS, STRUCTURE_DEFS } from './config.ts';
 import {
   COLS,
   CropType,
@@ -5,6 +6,7 @@ import {
   MonsterType,
   ObstacleType,
   Phase,
+  ProjectileKind,
   ROWS,
   SAVE_VERSION,
   StructureType,
@@ -34,6 +36,13 @@ const VALID_STRUCTURES = new Set<StructureType>([
 const VALID_OBSTACLES = new Set<ObstacleType>(['wood', 'stone', 'bramble']);
 const VALID_TILE_KINDS = new Set<TileKind>(['forest', 'gate', 'cabin', 'clearing', 'porch_path']);
 const VALID_MONSTERS = new Set<MonsterType>(['imp', 'bat', 'mimic', 'wisp', 'hound', 'stag_boss']);
+const VALID_PROJECTILE_KINDS = new Set<ProjectileKind>([
+  'candle',
+  'cannon',
+  'lantern',
+  'spark',
+  'cabin_ward',
+]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -45,6 +54,22 @@ function isFiniteNum(value: unknown): value is number {
 
 function isNonNegNum(value: unknown): value is number {
   return isFiniteNum(value) && value >= 0;
+}
+
+function isPosNum(value: unknown): value is number {
+  return isFiniteNum(value) && value > 0;
+}
+
+function isInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value);
+}
+
+function isNonNegInt(value: unknown): value is number {
+  return isInt(value) && value >= 0;
+}
+
+function isPosInt(value: unknown): value is number {
+  return isInt(value) && value >= 1;
 }
 
 function isBool(value: unknown): value is boolean {
@@ -66,7 +91,7 @@ function validateTile(tile: unknown, expectedCol: number, expectedRow: number): 
     ) {
       return false;
     }
-    if (!isNonNegNum(tile.obstacle.hp) || !isNonNegNum(tile.obstacle.maxHp)) return false;
+    if (!isNonNegNum(tile.obstacle.hp) || !isPosNum(tile.obstacle.maxHp)) return false;
   }
 
   if (tile.crop !== null) {
@@ -74,7 +99,7 @@ function validateTile(tile: unknown, expectedCol: number, expectedRow: number): 
     if (typeof tile.crop.type !== 'string' || !VALID_CROPS.has(tile.crop.type as CropType)) {
       return false;
     }
-    if (!isNonNegNum(tile.crop.growth) || !isNonNegNum(tile.crop.maxGrowth)) return false;
+    if (!isNonNegNum(tile.crop.growth) || !isPosNum(tile.crop.maxGrowth)) return false;
     if (!isBool(tile.crop.watered) || !isBool(tile.crop.wateredBonus)) return false;
   }
 
@@ -86,13 +111,14 @@ function validateTile(tile: unknown, expectedCol: number, expectedRow: number): 
     ) {
       return false;
     }
+    const maxLevel = STRUCTURE_DEFS[tile.structure.type as StructureType].maxLevel;
     if (
-      !isFiniteNum(tile.structure.id) ||
-      !isFiniteNum(tile.structure.level) ||
+      !isInt(tile.structure.id) ||
+      !isInt(tile.structure.level) ||
       tile.structure.level < 1 ||
-      tile.structure.level > 3 ||
+      tile.structure.level > maxLevel ||
       !isNonNegNum(tile.structure.hp) ||
-      !isNonNegNum(tile.structure.maxHp) ||
+      !isPosNum(tile.structure.maxHp) ||
       !isNonNegNum(tile.structure.cooldown) ||
       !isFiniteNum(tile.structure.lastAngle) ||
       !isNonNegNum(tile.structure.pulseTimer)
@@ -104,11 +130,88 @@ function validateTile(tile: unknown, expectedCol: number, expectedRow: number): 
   return true;
 }
 
+function validateMonster(m: unknown): boolean {
+  if (!isRecord(m)) return false;
+  if (!isInt(m.id)) return false;
+  if (typeof m.type !== 'string' || !VALID_MONSTERS.has(m.type as MonsterType)) return false;
+  if (!isFiniteNum(m.x) || !isFiniteNum(m.y)) return false;
+  if (!isNonNegNum(m.hp) || !isPosNum(m.maxHp)) return false;
+  if (!isPosNum(m.speed) || !isNonNegNum(m.damage)) return false;
+  if (!isBool(m.flying)) return false;
+  if (
+    !isNonNegNum(m.attackCooldown) ||
+    !isNonNegNum(m.slowTimer) ||
+    !isNonNegNum(m.slowAmount) ||
+    !isNonNegNum(m.stunTimer) ||
+    !isNonNegNum(m.summonTimer) ||
+    !isNonNegNum(m.hitFlash)
+  ) {
+    return false;
+  }
+  if (!isFiniteNum(m.facingX) || !isFiniteNum(m.facingY)) return false;
+  return true;
+}
+
+function validateProjectile(p: unknown): boolean {
+  if (!isRecord(p)) return false;
+  if (!isInt(p.id)) return false;
+  if (typeof p.kind !== 'string' || !VALID_PROJECTILE_KINDS.has(p.kind as ProjectileKind)) {
+    return false;
+  }
+  if (
+    !isFiniteNum(p.x) ||
+    !isFiniteNum(p.y) ||
+    !isFiniteNum(p.targetX) ||
+    !isFiniteNum(p.targetY)
+  ) {
+    return false;
+  }
+  if (p.targetId !== null && !isInt(p.targetId)) return false;
+  if (!isPosNum(p.speed)) return false;
+  if (!isNonNegNum(p.damage) || !isNonNegNum(p.splashRadius)) return false;
+  if (!isBool(p.homing)) return false;
+  if (!isPosNum(p.antiWispMultiplier)) return false;
+  if (typeof p.color !== 'string') return false;
+  return true;
+}
+
+function validateDrop(d: unknown): boolean {
+  if (!isRecord(d)) return false;
+  if (!isInt(d.id)) return false;
+  if (!isFiniteNum(d.x) || !isFiniteNum(d.y)) return false;
+  if (
+    !isNonNegNum(d.embers) ||
+    !isNonNegNum(d.wood) ||
+    !isNonNegNum(d.stone) ||
+    !isNonNegNum(d.age)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function validateDawnSummary(summary: unknown): boolean {
+  if (!isRecord(summary)) return false;
+  if (!isPosInt(summary.nightNumber)) return false;
+  if (!isBool(summary.survived) || !isBool(summary.bossDefeated)) return false;
+  if (
+    !isNonNegNum(summary.monstersDefeated) ||
+    !isNonNegNum(summary.embersEarned) ||
+    !isNonNegNum(summary.woodBonus) ||
+    !isNonNegNum(summary.stoneBonus) ||
+    !isNonNegNum(summary.emberLoss) ||
+    !isNonNegNum(summary.cropsMatured)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function validateGameState(data: unknown): data is GameState {
   if (!isRecord(data)) return false;
   if (data.version !== SAVE_VERSION) return false;
-  if (!isFiniteNum(data.rngState) || !isFiniteNum(data.nextEntityId)) return false;
-  if (!isFiniteNum(data.day) || data.day < 1) return false;
+  if (!isFiniteNum(data.rngState) || !isInt(data.nextEntityId)) return false;
+  if (!isPosInt(data.day)) return false;
   if (typeof data.phase !== 'string' || !VALID_PHASES.has(data.phase as Phase)) return false;
   if (!isNonNegNum(data.dayTimeLeft) || !isNonNegNum(data.dayDuration)) return false;
   if (!isBool(data.dayPaused)) return false;
@@ -116,12 +219,19 @@ function validateGameState(data: unknown): data is GameState {
   if (typeof data.selectedSeed !== 'string' || !VALID_CROPS.has(data.selectedSeed as CropType)) {
     return false;
   }
-  if (!isNonNegNum(data.energy) || !isNonNegNum(data.maxEnergy)) return false;
+  if (!isNonNegNum(data.energy) || !isPosNum(data.maxEnergy)) return false;
   if (!isNonNegNum(data.sparkCooldown)) return false;
   if (!isNonNegNum(data.totalNightsSurvived) || !isNonNegNum(data.totalMonstersDefeated)) {
     return false;
   }
   if (!isBool(data.trophyUnlocked)) return false;
+
+  // Dawn summary validation
+  if (data.lastDawnSummary === null) {
+    if (data.phase === 'dawn_summary') return false;
+  } else if (!validateDawnSummary(data.lastDawnSummary)) {
+    return false;
+  }
 
   // Resources
   if (!isRecord(data.resources)) return false;
@@ -158,13 +268,13 @@ function validateGameState(data: unknown): data is GameState {
   // Cabin
   if (!isRecord(data.cabin)) return false;
   if (
-    !isFiniteNum(data.cabin.level) ||
+    !isInt(data.cabin.level) ||
     data.cabin.level < 1 ||
-    data.cabin.level > 4 ||
+    data.cabin.level > CABIN_TIERS.length ||
     !isNonNegNum(data.cabin.hp) ||
-    !isNonNegNum(data.cabin.maxHp) ||
+    !isPosNum(data.cabin.maxHp) ||
     !isNonNegNum(data.cabin.warmth) ||
-    !isNonNegNum(data.cabin.maxWarmth) ||
+    !isPosNum(data.cabin.maxWarmth) ||
     !isNonNegNum(data.cabin.wardCooldown)
   ) {
     return false;
@@ -228,11 +338,15 @@ function validateGameState(data: unknown): data is GameState {
   }
 
   for (const m of data.monsters) {
-    if (!isRecord(m)) return false;
-    if (typeof m.type !== 'string' || !VALID_MONSTERS.has(m.type as MonsterType)) return false;
-    if (!isFiniteNum(m.x) || !isFiniteNum(m.y) || !isFiniteNum(m.hp) || !isFiniteNum(m.maxHp)) {
-      return false;
-    }
+    if (!validateMonster(m)) return false;
+  }
+
+  for (const p of data.projectiles) {
+    if (!validateProjectile(p)) return false;
+  }
+
+  for (const d of data.drops) {
+    if (!validateDrop(d)) return false;
   }
 
   for (const entry of data.waveQueue) {
@@ -240,7 +354,7 @@ function validateGameState(data: unknown): data is GameState {
     if (typeof entry.type !== 'string' || !VALID_MONSTERS.has(entry.type as MonsterType)) {
       return false;
     }
-    if (!isNonNegNum(entry.delay) || !isNonNegNum(entry.gateIndex)) return false;
+    if (!isNonNegNum(entry.delay) || !isNonNegInt(entry.gateIndex)) return false;
   }
 
   return true;

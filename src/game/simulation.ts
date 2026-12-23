@@ -69,7 +69,14 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 export function isInBounds(col: number, row: number): boolean {
-  return col >= 0 && col < COLS && row >= 0 && row < ROWS;
+  return (
+    Number.isInteger(col) &&
+    Number.isInteger(row) &&
+    col >= 0 &&
+    col < COLS &&
+    row >= 0 &&
+    row < ROWS
+  );
 }
 
 export function isCabinTile(col: number, row: number): boolean {
@@ -148,7 +155,10 @@ function hasMonsterOnTile(state: GameState, col: number, row: number): boolean {
   const cy = row + 0.5;
   for (const m of state.monsters) {
     if (m.hp <= 0) continue;
-    if (Math.hypot(m.x - cx, m.y - cy) < 0.65) {
+    if (
+      (Math.floor(m.x) === col && Math.floor(m.y) === row) ||
+      Math.hypot(m.x - cx, m.y - cy) < 0.65
+    ) {
       return true;
     }
   }
@@ -390,6 +400,9 @@ export function performTileTap(state: GameState, col: number, row: number): Acti
 }
 
 export function buySeed(state: GameState, crop: CropType): ActionResult {
+  if (state.phase === 'dawn_summary') {
+    return { ok: false, reason: 'dawn_summary_active' };
+  }
   const def = CROP_DEFS[crop];
   if (state.cabin.level < def.unlockCabinLevel) {
     return { ok: false, reason: 'cabin_level_required' };
@@ -455,6 +468,9 @@ export function buildStructure(
 }
 
 export function upgradeStructure(state: GameState, col: number, row: number): ActionResult {
+  if (state.phase === 'dawn_summary') {
+    return { ok: false, reason: 'dawn_summary_active' };
+  }
   const tile = getTile(state, col, row);
   if (!tile || !tile.structure) {
     return { ok: false, reason: 'no_structure' };
@@ -489,6 +505,9 @@ export function upgradeStructure(state: GameState, col: number, row: number): Ac
 }
 
 export function salvageStructure(state: GameState, col: number, row: number): ActionResult {
+  if (state.phase === 'dawn_summary') {
+    return { ok: false, reason: 'dawn_summary_active' };
+  }
   const tile = getTile(state, col, row);
   if (!tile || !tile.structure) {
     return { ok: false, reason: 'no_structure' };
@@ -515,6 +534,9 @@ export function salvageStructure(state: GameState, col: number, row: number): Ac
 }
 
 export function stokeHearth(state: GameState): ActionResult {
+  if (state.phase === 'dawn_summary') {
+    return { ok: false, reason: 'dawn_summary_active' };
+  }
   if (state.cabin.warmth >= state.cabin.maxWarmth) {
     return { ok: false, reason: 'already_full_warmth' };
   }
@@ -540,6 +562,9 @@ export function stokeHearth(state: GameState): ActionResult {
 }
 
 export function repairCabin(state: GameState): ActionResult {
+  if (state.phase === 'dawn_summary') {
+    return { ok: false, reason: 'dawn_summary_active' };
+  }
   if (state.cabin.hp >= state.cabin.maxHp) {
     return { ok: false, reason: 'already_full_hp' };
   }
@@ -564,6 +589,9 @@ export function repairCabin(state: GameState): ActionResult {
 }
 
 export function upgradeCabin(state: GameState): ActionResult {
+  if (state.phase === 'dawn_summary') {
+    return { ok: false, reason: 'dawn_summary_active' };
+  }
   if (state.cabin.level >= CABIN_TIERS.length) {
     return { ok: false, reason: 'max_level' };
   }
@@ -594,6 +622,18 @@ export function upgradeCabin(state: GameState): ActionResult {
 }
 
 export function brewRecipe(state: GameState, brew: BrewType): ActionResult {
+  if (state.phase === 'dawn_summary') {
+    return { ok: false, reason: 'dawn_summary_active' };
+  }
+  if (brew === 'incense' && state.buffs.incenseBuff) {
+    return { ok: false, reason: 'already_active' };
+  }
+  if (brew === 'cider' && state.buffs.ciderBuff && state.energy >= state.maxEnergy) {
+    return { ok: false, reason: 'already_active' };
+  }
+  if (brew === 'jam' && state.buffs.catZoomies && state.cabin.hp >= state.cabin.maxHp) {
+    return { ok: false, reason: 'already_active' };
+  }
   const def = BREW_DEFS[brew];
   if (!canAfford(state, def.cost)) {
     return { ok: false, reason: 'insufficient_resources' };
@@ -621,6 +661,9 @@ export function brewRecipe(state: GameState, brew: BrewType): ActionResult {
 }
 
 export function petCat(state: GameState): ActionResult {
+  if (state.phase === 'dawn_summary') {
+    return { ok: false, reason: 'dawn_summary_active' };
+  }
   state.cat.moodTimer = 3.0;
   if (!state.cat.pettedToday) {
     state.cat.pettedToday = true;
@@ -706,11 +749,15 @@ export function collectDropsNear(
       state.resources.stone += drop.stone;
       state.nightStats.embersCollected += drop.embers;
       collected += 1;
+      const parts: string[] = [];
+      if (drop.embers > 0) parts.push(`+${drop.embers}E`);
+      if (drop.wood > 0) parts.push(`+${drop.wood} Wood`);
+      if (drop.stone > 0) parts.push(`+${drop.stone} Stone`);
       emitEvent(state, {
         kind: 'drop_collect',
         x: drop.x,
         y: drop.y,
-        text: `+${drop.embers}E`,
+        text: parts.join(' '),
         color: '#ffd166',
         value: drop.embers,
       });
@@ -882,8 +929,25 @@ function isKnockbackPointSafe(state: GameState, x: number, y: number, flying: bo
   if (tile.kind === 'cabin') return false;
   if (flying) return true;
   if (tile.kind === 'forest') return false;
-  if (tile.structure !== null && tile.structure.type !== 'fence') return false;
+  if (tile.structure !== null) return false;
   return true;
+}
+
+function nudgeOutsideCabin(x: number, y: number): { x: number; y: number } {
+  if (x < CABIN_MIN_X || x > CABIN_MAX_X || y < CABIN_MIN_Y || y > CABIN_MAX_Y) {
+    return { x, y };
+  }
+  const margin = 0.15;
+  const dLeft = x - CABIN_MIN_X;
+  const dRight = CABIN_MAX_X - x;
+  const dTop = y - CABIN_MIN_Y;
+  const dBottom = CABIN_MAX_Y - y;
+  const minD = Math.min(dLeft, dRight, dTop, dBottom);
+
+  if (minD === dTop) return { x, y: clamp(CABIN_MIN_Y - margin, 0.6, ROWS - 0.6) };
+  if (minD === dBottom) return { x, y: clamp(CABIN_MAX_Y + margin, 0.6, ROWS - 0.6) };
+  if (minD === dLeft) return { x: clamp(CABIN_MIN_X - margin, 0.6, COLS - 0.6), y };
+  return { x: clamp(CABIN_MAX_X + margin, 0.6, COLS - 0.6), y };
 }
 
 function applyKnockback(state: GameState, monster: Monster, distance: number): void {
@@ -1061,8 +1125,11 @@ function stepNightSubstep(state: GameState, dt: number): void {
       if (m.summonTimer <= 0) {
         m.summonTimer = BOSS_SUMMON_INTERVAL;
         const angle = nextRand(state) * Math.PI * 2;
-        const wx = clamp(m.x + Math.cos(angle) * 0.65, 0.6, COLS - 0.6);
-        const wy = clamp(m.y + Math.sin(angle) * 0.65, 0.6, ROWS - 0.6);
+        const rawWx = clamp(m.x + Math.cos(angle) * 0.65, 0.6, COLS - 0.6);
+        const rawWy = clamp(m.y + Math.sin(angle) * 0.65, 0.6, ROWS - 0.6);
+        const safePos = nudgeOutsideCabin(rawWx, rawWy);
+        const wx = safePos.x;
+        const wy = safePos.y;
         newlySummoned.push(createMonster(state, 'wisp', wx, wy));
         state.nightStats.totalWaveMonsters += 1;
         emitEvent(state, {
@@ -1238,8 +1305,9 @@ function stepNightSubstep(state: GameState, dt: number): void {
         for (const m of targets) {
           applyMonsterDamage(state, m, effectiveDamage, false);
           if (m.hp > 0) {
-            m.stunTimer = Math.max(m.stunTimer, stats.stunDuration);
-            applyKnockback(state, m, stats.knockback);
+            const ccMult = m.type === 'stag_boss' ? 0.5 : 1.0;
+            m.stunTimer = Math.max(m.stunTimer, stats.stunDuration * ccMult);
+            applyKnockback(state, m, stats.knockback * ccMult);
           }
         }
         s.cooldown = effectiveCooldown;
@@ -1486,10 +1554,10 @@ function updateCatNightBehavior(state: GameState, dt: number): void {
 }
 
 export function stepSimulation(state: GameState, dtSeconds: number): void {
-  const rawDt = clamp(dtSeconds, 0, 0.25);
-  if (rawDt <= 0 || state.phase === 'dawn_summary') {
+  if (!Number.isFinite(dtSeconds) || dtSeconds <= 0 || state.phase === 'dawn_summary') {
     return;
   }
+  const rawDt = clamp(dtSeconds, 0, 0.25);
 
   if (state.phase === 'day') {
     state.cat.moodTimer = Math.max(0, state.cat.moodTimer - rawDt);

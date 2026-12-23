@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { createInitialState, MONSTER_DEFS, SPARK_COOLDOWN } from '../src/game/config.ts';
 import {
   buildStructure,
+  canBuildAt,
   collectDropsNear,
+  drainEvents,
   getLightSources,
   getWarmthTier,
   startNight,
@@ -376,5 +378,95 @@ describe('night combat, towers, monsters, boss & lighting', () => {
     spawnTestMonster(stateFast, 'imp', 4.5, 1.5);
     stepSimulation(stateFast, 0.05);
     expect(stateFast.nightStats.elapsed).toBeCloseTo(0.1, 4);
+  });
+
+  it('guards stepSimulation against NaN, Infinity, and negative dt without corrupting state', () => {
+    const state = enterCleanNight(318);
+    const dayTimeBefore = state.dayTimeLeft;
+    stepSimulation(state, Number.NaN);
+    stepSimulation(state, Number.POSITIVE_INFINITY);
+    stepSimulation(state, Number.NEGATIVE_INFINITY);
+    stepSimulation(state, -5);
+    expect(state.dayTimeLeft).toBe(dayTimeBefore);
+
+    startNight(state);
+    state.waveQueue = [];
+    const imp = spawnTestMonster(state, 'imp', 4.5, 2.0);
+    stepSimulation(state, Number.NaN);
+    stepSimulation(state, Number.POSITIVE_INFINITY);
+    expect(Number.isFinite(state.nightStats.elapsed)).toBe(true);
+    expect(state.nightStats.elapsed).toBe(0);
+    expect(Number.isFinite(imp.x)).toBe(true);
+    expect(Number.isFinite(imp.y)).toBe(true);
+  });
+
+  it('applies 50% CC resistance to Stag Boss vs Salt-Bell Ward and never knocks ground monsters into fence tiles', () => {
+    // Compare mimic vs stag_boss hit by identical Lv1 Salt-Bell Ward
+    const stateMimic = enterCleanNight(319);
+    expect(buildStructure(stateMimic, 3, 2, 'salt_bell').ok).toBe(true);
+    startNight(stateMimic);
+    stateMimic.waveQueue = [];
+    const mimic = spawnTestMonster(stateMimic, 'mimic', 4.5, 2.5, 200);
+    mimic.speed = 0;
+    const mimicStartY = mimic.y;
+    stepSimulation(stateMimic, 0.05);
+
+    const stateBoss = enterCleanNight(320);
+    expect(buildStructure(stateBoss, 3, 2, 'salt_bell').ok).toBe(true);
+    startNight(stateBoss);
+    stateBoss.waveQueue = [];
+    const boss = spawnTestMonster(stateBoss, 'stag_boss', 4.5, 2.5, 500);
+    boss.speed = 0;
+    const bossStartY = boss.y;
+    stepSimulation(stateBoss, 0.05);
+
+    expect(boss.stunTimer).toBeCloseTo(mimic.stunTimer * 0.5, 4);
+    expect(bossStartY - boss.y).toBeCloseTo((mimicStartY - mimic.y) * 0.5, 4);
+
+    // Knockback must not push a ground monster into a fence tile behind it
+    const stateFenceKb = enterCleanNight(321);
+    expect(buildStructure(stateFenceKb, 4, 1, 'fence').ok).toBe(true);
+    expect(buildStructure(stateFenceKb, 3, 2, 'salt_bell').ok).toBe(true);
+    startNight(stateFenceKb);
+    stateFenceKb.waveQueue = [];
+    const blockerTest = spawnTestMonster(stateFenceKb, 'mimic', 4.5, 2.15, 200);
+    stepSimulation(stateFenceKb, 0.05);
+    // Fence occupies row 1 ([1, 2)); monster must remain outside row 1 (y >= 2.0)
+    expect(Math.floor(blockerTest.y)).toBeGreaterThanOrEqual(2);
+  });
+
+  it('blocks building on tile corners occupied by a monster, formats Wood/Stone in drop_collect, and summons Boss wisps outside Cabin', () => {
+    const state = enterCleanNight(322);
+    startNight(state);
+    state.waveQueue = [];
+
+    // Monster at extreme corner of tile (3, 2): distance to (3.5, 2.5) is ~0.69 > 0.65
+    spawnTestMonster(state, 'imp', 3.01, 2.01);
+    expect(canBuildAt(state, 3, 2, 'fence')).toEqual({ ok: false, reason: 'monster_present' });
+
+    // drop_collect event text includes Wood & Stone when present
+    drainEvents(state);
+    state.drops.push({ id: 888, x: 4.5, y: 2.5, embers: 8, wood: 1, stone: 2, age: 0 });
+    expect(collectDropsNear(state, 4.5, 2.5)).toBe(1);
+    const dropEvent = drainEvents(state).find((e) => e.kind === 'drop_collect');
+    expect(dropEvent?.text).toContain('+8E');
+    expect(dropEvent?.text).toContain('Wood');
+    expect(dropEvent?.text).toContain('Stone');
+
+    // Stag Boss right against cabin edge summons Wisps strictly outside Cabin rect [3,6] x [4,6]
+    state.monsters = [];
+    const boss = spawnTestMonster(state, 'stag_boss', 4.5, 3.85, 1000);
+    for (let summons = 0; summons < 6; summons++) {
+      boss.summonTimer = 0.02;
+      boss.x = 4.5;
+      boss.y = 3.85;
+      stepSimulation(state, 0.05);
+    }
+    const wisps = state.monsters.filter((m) => m.type === 'wisp');
+    expect(wisps.length).toBeGreaterThanOrEqual(6);
+    for (const w of wisps) {
+      const insideCabin = w.x >= 3 && w.x <= 6 && w.y >= 4 && w.y <= 6;
+      expect(insideCabin).toBe(false);
+    }
   });
 });

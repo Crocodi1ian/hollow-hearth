@@ -3,7 +3,11 @@ import { createInitialState, getSalvageRefund, getStructureStats, getUpgradeCost
 import {
   brewRecipe,
   buildStructure,
+  buySeed,
   canBuildAt,
+  dismissDawnSummary,
+  getTile,
+  isInBounds,
   performTileTap,
   petCat,
   repairCabin,
@@ -169,9 +173,11 @@ describe('building, upgrades, salvaging & cabin life-sim', () => {
     expect(state.resources.embers).toBe(embers0 + 5);
     expect(state.cabin.warmth).toBe(75);
 
-    // Dawn resets daily pet bonus
+    // Dawn resets daily pet bonus (after dismissing summary)
     resolveDawn(state, true);
     expect(state.cat.pettedToday).toBe(false);
+    expect(petCat(state)).toEqual({ ok: false, reason: 'dawn_summary_active' });
+    dismissDawnSummary(state);
     const nextDayPet = petCat(state);
     expect(nextDayPet).toEqual({ ok: true, reason: 'first_pet_bonus' });
   });
@@ -181,5 +187,60 @@ describe('building, upgrades, salvaging & cabin life-sim', () => {
     expect(performTileTap(state, 4, 4)).toEqual({ ok: true, reason: 'open_cabin' });
     // Pre-built torch at (2, 5)
     expect(performTileTap(state, 2, 5)).toEqual({ ok: true, reason: 'inspect_structure' });
+  });
+
+  it('prevents redundant double-tap brewing from wasting ingredients while allowing energy/HP top-ups', () => {
+    const state = createInitialState(208);
+    state.inventory = { pumpkins: 6, ghostberries: 6, boneturnips: 0, moonblooms: 3 };
+    state.resources.wood = 20;
+
+    // Incense: second brew rejected as already_active
+    expect(brewRecipe(state, 'incense').ok).toBe(true);
+    expect(brewRecipe(state, 'incense')).toEqual({ ok: false, reason: 'already_active' });
+    expect(state.inventory.moonblooms).toBe(2);
+
+    // Cider: full energy + buff active -> rejected; depleted energy + buff active -> allowed
+    state.energy = state.maxEnergy;
+    expect(brewRecipe(state, 'cider').ok).toBe(true);
+    expect(brewRecipe(state, 'cider')).toEqual({ ok: false, reason: 'already_active' });
+    expect(state.inventory.pumpkins).toBe(4);
+    state.energy = 3;
+    expect(brewRecipe(state, 'cider').ok).toBe(true);
+    expect(state.energy).toBe(state.maxEnergy);
+    expect(state.inventory.pumpkins).toBe(2);
+
+    // Jam: full HP + zoomies active -> rejected; damaged cabin + zoomies active -> allowed
+    state.cabin.hp = state.cabin.maxHp;
+    expect(brewRecipe(state, 'jam').ok).toBe(true);
+    expect(brewRecipe(state, 'jam')).toEqual({ ok: false, reason: 'already_active' });
+    expect(state.inventory.ghostberries).toBe(4);
+    state.cabin.hp = 40;
+    expect(brewRecipe(state, 'jam').ok).toBe(true);
+    expect(state.cabin.hp).toBe(95);
+    expect(state.inventory.ghostberries).toBe(2);
+  });
+
+  it('rejects float coordinates in isInBounds/getTile and blocks economy/cabin actions during dawn_summary', () => {
+    const state = createInitialState(209);
+    expect(isInBounds(2.5, 3)).toBe(false);
+    expect(isInBounds(2, 3.1)).toBe(false);
+    expect(getTile(state, 2.5, 3)).toBeNull();
+    expect(performTileTap(state, 2.5, 3)).toEqual({ ok: false, reason: 'out_of_bounds' });
+
+    state.resources = { wood: 200, stone: 200, embers: 200 };
+    state.inventory = { pumpkins: 4, ghostberries: 4, boneturnips: 0, moonblooms: 2 };
+    state.cabin.hp = 50;
+    state.cabin.warmth = 40;
+    resolveDawn(state, true);
+    expect(state.phase).toBe('dawn_summary');
+
+    expect(buySeed(state, 'pumpkin')).toEqual({ ok: false, reason: 'dawn_summary_active' });
+    expect(upgradeStructure(state, 2, 5)).toEqual({ ok: false, reason: 'dawn_summary_active' });
+    expect(salvageStructure(state, 2, 5)).toEqual({ ok: false, reason: 'dawn_summary_active' });
+    expect(stokeHearth(state)).toEqual({ ok: false, reason: 'dawn_summary_active' });
+    expect(repairCabin(state)).toEqual({ ok: false, reason: 'dawn_summary_active' });
+    expect(upgradeCabin(state)).toEqual({ ok: false, reason: 'dawn_summary_active' });
+    expect(brewRecipe(state, 'cider')).toEqual({ ok: false, reason: 'dawn_summary_active' });
+    expect(petCat(state)).toEqual({ ok: false, reason: 'dawn_summary_active' });
   });
 });
