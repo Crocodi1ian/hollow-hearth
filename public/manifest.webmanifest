@@ -1,0 +1,24 @@
+{
+  "name": "Hollow Hearth",
+  "short_name": "Hollow Hearth",
+  "description": "A cozy-spooky Halloween cabin farming, base-building, and nighttime tower-defense game.",
+  "start_url": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#141122",
+  "theme_color": "#141122",
+  "icons": [
+    {
+      "src": "./art/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./art/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
