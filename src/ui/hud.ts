@@ -1368,10 +1368,10 @@ export class HudController {
     this.phaseBtn.classList.toggle('is-paused', !isNight && state.dayPaused);
 
     if (isNight) {
-      this.phaseMain.textContent = `🌙 Night ${state.day} · ${remainingMonsters} left`;
+      this.phaseMain.textContent = `🌙 N${state.day} · ${remainingMonsters} left`;
       this.phaseChip.textContent = `${state.nightSpeed}x`;
     } else {
-      this.phaseMain.textContent = `☀ Day ${state.day} · ${formatTimer(state.dayTimeLeft)}`;
+      this.phaseMain.textContent = `☀️ Day ${state.day} · ${formatTimer(state.dayTimeLeft)}`;
       this.phaseChip.textContent = state.dayPaused ? '▶ Chill' : '⏸';
     }
 
@@ -1801,7 +1801,7 @@ export class HudController {
     this.dawnTrophy.classList.toggle('is-hidden', !summary.bossDefeated);
 
     if (summary.survived) {
-      this.dawnIcon.textContent = summary.bossDefeated ? '🏆' : '☀';
+      this.dawnIcon.textContent = summary.bossDefeated ? '🏆' : '☀️';
       this.dawnTitle.textContent = `Dawn of Day ${state.day}`;
       this.dawnSub.textContent = `Night ${summary.nightNumber} Survived!`;
 

@@ -565,8 +565,9 @@ function bootstrap(): void {
       return;
     }
 
-    // Day + Tend mode: pet Bramble if tapped directly
-    if (catDist <= 0.68) {
+    // Day + Tend mode: pet Bramble if tapped directly on the porch (never steal clicks from crop/farm plots below)
+    const tileHasFarmTarget = Boolean(tile?.tilled || tile?.crop || tile?.obstacle || tile?.structure);
+    if (catDist <= 0.36 || (catDist <= 0.62 && !tileHasFarmTarget)) {
       inspectedTile = null;
       petCat(state);
       flushEvents();

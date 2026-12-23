@@ -462,7 +462,7 @@ button:disabled {
 /* Toast Stack */
 .hh-toast-layer {
   position: absolute;
-  top: 12px;
+  bottom: 12px;
   left: 12px;
   right: 12px;
   display: flex;

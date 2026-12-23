@@ -127,22 +127,34 @@ export function hexToRgb(hex: string): RGB {
   const cached = rgbCache.get(hex);
   if (cached) return cached;
 
-  const clean = hex.startsWith('#') ? hex.slice(1) : hex;
+  const trimmed = hex.trim();
   let r = 255;
   let g = 255;
   let b = 255;
 
-  if (clean.length === 3) {
-    r = parseInt(clean[0] + clean[0], 16);
-    g = parseInt(clean[1] + clean[1], 16);
-    b = parseInt(clean[2] + clean[2], 16);
-  } else if (clean.length >= 6) {
-    r = parseInt(clean.slice(0, 2), 16);
-    g = parseInt(clean.slice(2, 4), 16);
-    b = parseInt(clean.slice(4, 6), 16);
+  const rgbMatch = /^rgba?\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)/i.exec(trimmed);
+  if (rgbMatch) {
+    r = Math.round(Number(rgbMatch[1]));
+    g = Math.round(Number(rgbMatch[2]));
+    b = Math.round(Number(rgbMatch[3]));
+  } else {
+    const clean = trimmed.startsWith('#') ? trimmed.slice(1) : trimmed;
+    if (clean.length === 3) {
+      r = parseInt(clean[0] + clean[0], 16);
+      g = parseInt(clean[1] + clean[1], 16);
+      b = parseInt(clean[2] + clean[2], 16);
+    } else if (clean.length >= 6) {
+      r = parseInt(clean.slice(0, 2), 16);
+      g = parseInt(clean.slice(2, 4), 16);
+      b = parseInt(clean.slice(4, 6), 16);
+    }
   }
 
-  const result: RGB = { r, g, b };
+  const result: RGB = {
+    r: Number.isFinite(r) ? clamp(r, 0, 255) : 255,
+    g: Number.isFinite(g) ? clamp(g, 0, 255) : 255,
+    b: Number.isFinite(b) ? clamp(b, 0, 255) : 255,
+  };
   rgbCache.set(hex, result);
   return result;
 }
@@ -165,14 +177,13 @@ export function lerpHex(hexA: string, hexB: string, t: number, alpha = 1): strin
   const c = clamp(t, 0, 1);
   const a = hexToRgb(hexA);
   const b = hexToRgb(hexB);
-  return rgbToCss(
-    {
-      r: lerp(a.r, b.r, c),
-      g: lerp(a.g, b.g, c),
-      b: lerp(a.b, b.b, c),
-    },
-    alpha,
-  );
+  const r = Math.round(clamp(lerp(a.r, b.r, c), 0, 255));
+  const g = Math.round(clamp(lerp(a.g, b.g, c), 0, 255));
+  const bl = Math.round(clamp(lerp(a.b, b.b, c), 0, 255));
+  if (alpha >= 0.999) {
+    return `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${bl.toString(16).padStart(2, '0')}`;
+  }
+  return rgbToCss({ r, g, b: bl }, alpha);
 }
 
 export interface TimeMood {

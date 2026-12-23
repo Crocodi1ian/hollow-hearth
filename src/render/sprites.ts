@@ -1780,10 +1780,10 @@ export function drawCabinHpBar(
   originY: number,
   s: number,
 ): void {
-  if (state.cabin.hp >= state.cabin.maxHp) return;
+  if (state.phase !== 'night' || state.cabin.hp >= state.cabin.maxHp) return;
   const cx = originX + 4.5 * s;
-  const topY = originY + 3.48 * s;
-  drawMiniHpBar(ctx, cx, topY, s * 1.75, Math.max(5, s * 0.14), state.cabin.hp, state.cabin.maxHp);
+  const topY = originY + 4.18 * s;
+  drawMiniHpBar(ctx, cx, topY, s * 1.65, Math.max(5, s * 0.13), state.cabin.hp, state.cabin.maxHp);
 }
 
 export function drawFenceHpBar(
