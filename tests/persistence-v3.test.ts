@@ -44,6 +44,11 @@ import {
   type SimState,
 } from '../src/sim/state.ts';
 import {
+  MOVE_COST_BOG,
+  MOVE_COST_BUILDING_BREACH,
+  MOVE_COST_NORMAL,
+  MOVE_COST_ROUGH,
+  MOVE_COST_WALL_BREACH,
   TerrainId,
   TILE_FLAG_PATH,
   TILE_FLAG_RECLAIMED_EVER,
@@ -665,11 +670,15 @@ describe('Rev 3.0 Persistence: Schema, HH3 Codec, Lossless v1->v2->v3 Migration 
     expect(turnip.tx).toBe(cx + 1);
     expect(turnip.ty).toBe(cy + 2);
 
-    // dy=+2 salt_bell shifts to cy+3 and caps level 3 -> 2 with +20✨ +8🪵 +8🪨 refund
+    // dy=+2 salt_bell shifts to cy+3 and caps level 3 -> 2 with +20✨ +8🪵 +8🪨 refund + Tier-2 1.45x maxHp!
+    const saltBellDef = DEFAULT_CONTENT.buildings.get('salt_bell_ward');
+    const expectedT2SaltHp = Math.round(saltBellDef.maxHp * 1.45);
     const saltBell = Array.from(v3.buildings.values()).find((b) => b.defId === 'salt_bell_ward')!;
     expect(saltBell.tx).toBe(cx);
     expect(saltBell.ty).toBe(cy + 3);
     expect(saltBell.level).toBe(2);
+    expect(saltBell.maxHp).toBe(expectedT2SaltHp);
+    expect(saltBell.hp).toBe(expectedT2SaltHp);
     expect(saltBell.targeting).toBe('strongest');
 
     // dy=-2 torches at (8,5) and (10,5) stay unshifted at (cx-1, cy-2) & (cx+1, cy-2) as first 2 hearth_beacons;
@@ -1124,5 +1133,176 @@ describe('Rev 3.0 Persistence: Schema, HH3 Codec, Lossless v1->v2->v3 Migration 
     expect(
       validateSavePayloadV3({ ...validV3, phase: 'dawn_summary', lastDawnSummary: null }),
     ).toBe(false);
+  });
+
+  it('preserves passable terrain moveCost on hydrated BatteredRuins, terrain-native moveCost on cleared bog/beach/crag obstacles, and Tier-2 v2->v3 maxHp scaling (#33)', () => {
+    const makeTerrainWorldGen = (): WorldGeneratorFn => (cfg, content) => {
+      const gen = testGenerateWorld(cfg, content);
+      const w = gen.grid.width;
+      const obs0 = gen.initialObstacles[0];
+      const obs1 = gen.initialObstacles[1];
+      const obs2 = gen.initialObstacles[2];
+      gen.grid.terrainId[obs0.ty * w + obs0.tx] = TerrainId.MARSH_BOG;
+      gen.grid.moveCost[obs0.ty * w + obs0.tx] = MOVE_COST_BOG;
+      gen.grid.terrainId[obs1.ty * w + obs1.tx] = TerrainId.SHOALS_BEACH;
+      gen.grid.moveCost[obs1.ty * w + obs1.tx] = MOVE_COST_ROUGH;
+      gen.grid.terrainId[obs2.ty * w + obs2.tx] = TerrainId.BASALT_CRAG;
+      gen.grid.moveCost[obs2.ty * w + obs2.tx] = MOVE_COST_ROUGH;
+      return gen;
+    };
+
+    const terrainGen = makeTerrainWorldGen();
+    const initialWorld = testCreateWorld(
+      terrainGen({ seed: 'BOG-RUIN-TEST', width: 64, height: 64, generatorVersion: 3 }, DEFAULT_CONTENT),
+    );
+    const state = createInitialSimState(initialWorld, DEFAULT_CONTENT, {
+      seed: 'BOG-RUIN-TEST',
+      mapSize: 64,
+      difficulty: 'standard_hearth',
+      peacefulMode: false,
+      startPreset: 'lone_cabin',
+    });
+
+    const obsList = Array.from(state.obstacles.values());
+    const clearedCoords = obsList.slice(0, 3).map((o) => ({ tx: o.tx, ty: o.ty, id: o.id }));
+    for (const c of clearedCoords) {
+      initialWorld.grid.obstacleAt[initialWorld.tileIndex(c.tx, c.ty)] = 0;
+      state.obstacles.delete(c.id);
+    }
+
+    const cx = Math.floor(initialWorld.grid.width / 2);
+    const cy = Math.floor(initialWorld.grid.height / 2);
+    const wallDef = DEFAULT_CONTENT.buildings.get('briar_wall');
+    const candleDef = DEFAULT_CONTENT.buildings.get('candle_turret');
+
+    const ruinedWallId = state.nextEntityId++;
+    const ruinedWallCoord = { tx: cx + 4, ty: cy };
+    state.buildings.set(ruinedWallId, {
+      id: ruinedWallId,
+      defId: 'briar_wall',
+      tx: ruinedWallCoord.tx,
+      ty: ruinedWallCoord.ty,
+      width: 1,
+      height: 1,
+      level: 1,
+      hp: 0,
+      maxHp: wallDef.maxHp,
+      ruined: true,
+      constructionProgress: 1,
+      overbright: false,
+      cooldown: 0,
+      lastAngle: 0,
+      pulseTimer: 0,
+      targeting: 'closest',
+      assignedVillagerIds: [],
+    });
+
+    const ruinedTurretId = state.nextEntityId++;
+    const ruinedTurretCoord = { tx: cx + 6, ty: cy };
+    state.buildings.set(ruinedTurretId, {
+      id: ruinedTurretId,
+      defId: 'candle_turret',
+      tx: ruinedTurretCoord.tx,
+      ty: ruinedTurretCoord.ty,
+      width: 1,
+      height: 1,
+      level: 2,
+      hp: 0,
+      maxHp: Math.round(candleDef.maxHp * 1.45),
+      ruined: true,
+      constructionProgress: 1,
+      overbright: false,
+      cooldown: 0,
+      lastAngle: 0,
+      pulseTimer: 0,
+      targeting: 'closest',
+      assignedVillagerIds: [],
+    });
+
+    const standingWallId = state.nextEntityId++;
+    const standingWallCoord = { tx: cx - 4, ty: cy };
+    state.buildings.set(standingWallId, {
+      id: standingWallId,
+      defId: 'briar_wall',
+      tx: standingWallCoord.tx,
+      ty: standingWallCoord.ty,
+      width: 1,
+      height: 1,
+      level: 1,
+      hp: wallDef.maxHp,
+      maxHp: wallDef.maxHp,
+      ruined: false,
+      constructionProgress: 1,
+      overbright: false,
+      cooldown: 0,
+      lastAngle: 0,
+      pulseTimer: 0,
+      targeting: 'closest',
+      assignedVillagerIds: [],
+    });
+
+    const standingTurretId = state.nextEntityId++;
+    const standingTurretCoord = { tx: cx - 6, ty: cy };
+    state.buildings.set(standingTurretId, {
+      id: standingTurretId,
+      defId: 'candle_turret',
+      tx: standingTurretCoord.tx,
+      ty: standingTurretCoord.ty,
+      width: 1,
+      height: 1,
+      level: 1,
+      hp: candleDef.maxHp,
+      maxHp: candleDef.maxHp,
+      ruined: false,
+      constructionProgress: 1,
+      overbright: false,
+      cooldown: 0,
+      lastAngle: 0,
+      pulseTimer: 0,
+      targeting: 'closest',
+      assignedVillagerIds: [],
+    });
+
+    const payload = encodeStateToV3Payload(state);
+    const hydrated = hydrateV3PayloadToState(payload, DEFAULT_CONTENT, terrainGen, testCreateWorld);
+    const hGrid = hydrated.world.grid;
+
+    // Ruined buildings keep buildingAt[] for in-place repair, while staying passable (terrain-native MOVE_COST_NORMAL)
+    const rwIdx = hydrated.world.tileIndex(ruinedWallCoord.tx, ruinedWallCoord.ty);
+    const rtIdx = hydrated.world.tileIndex(ruinedTurretCoord.tx, ruinedTurretCoord.ty);
+    expect(hGrid.buildingAt[rwIdx]).toBe(ruinedWallId);
+    expect(hGrid.moveCost[rwIdx]).toBe(MOVE_COST_NORMAL);
+    expect(hGrid.buildingAt[rtIdx]).toBe(ruinedTurretId);
+    expect(hGrid.moveCost[rtIdx]).toBe(MOVE_COST_NORMAL);
+
+    // Standing buildings write MOVE_COST_WALL_BREACH (18) and MOVE_COST_BUILDING_BREACH (24)
+    const swIdx = hydrated.world.tileIndex(standingWallCoord.tx, standingWallCoord.ty);
+    const stIdx = hydrated.world.tileIndex(standingTurretCoord.tx, standingTurretCoord.ty);
+    expect(hGrid.moveCost[swIdx]).toBe(MOVE_COST_WALL_BREACH);
+    expect(hGrid.moveCost[stIdx]).toBe(MOVE_COST_BUILDING_BREACH);
+
+    // Cleared obstacles restore terrain-native moveCost: MARSH_BOG=4, SHOALS_BEACH=3, BASALT_CRAG=3
+    expect(hGrid.moveCost[hydrated.world.tileIndex(clearedCoords[0].tx, clearedCoords[0].ty)]).toBe(
+      MOVE_COST_BOG,
+    );
+    expect(hGrid.moveCost[hydrated.world.tileIndex(clearedCoords[1].tx, clearedCoords[1].ty)]).toBe(
+      MOVE_COST_ROUGH,
+    );
+    expect(hGrid.moveCost[hydrated.world.tileIndex(clearedCoords[2].tx, clearedCoords[2].ty)]).toBe(
+      MOVE_COST_ROUGH,
+    );
+
+    // v2->v3 Tier-2 partial-HP building scales proportionally against Math.round(def.maxHp * 1.45)
+    const v2Half = makeGoldenV2Save();
+    v2Half.tiles[5][8].structure!.hp = 42.5;
+    v2Half.tiles[5][8].structure!.maxHp = 85;
+    const migratedHalf = migrateV2ToV3(v2Half, DEFAULT_CONTENT, testGenerateWorld, testCreateWorld)!;
+    const migratedCandle = Array.from(migratedHalf.buildings.values()).find(
+      (b) => b.defId === 'candle_turret',
+    )!;
+    const expectedT2CandleMaxHp = Math.round(candleDef.maxHp * 1.45);
+    expect(migratedCandle.level).toBe(2);
+    expect(migratedCandle.maxHp).toBe(expectedT2CandleMaxHp);
+    expect(migratedCandle.hp).toBe(Math.round(0.5 * expectedT2CandleMaxHp));
   });
 });

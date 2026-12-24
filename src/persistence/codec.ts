@@ -28,6 +28,7 @@ import {
   DIRTY_FOG,
   DIRTY_NAV,
   DIRTY_TERRAIN,
+  MOVE_COST_BOG,
   MOVE_COST_BUILDING_BREACH,
   MOVE_COST_IMPASSABLE,
   MOVE_COST_NORMAL,
@@ -72,6 +73,22 @@ const DYNAMIC_TILE_FLAG_MASK =
   TILE_FLAG_PIER;
 
 const MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024;
+
+function terrainNativeMoveCost(terrain: number): number {
+  switch (terrain) {
+    case TerrainId.MARSH_BOG:
+      return MOVE_COST_BOG;
+    case TerrainId.SHOALS_BEACH:
+    case TerrainId.BASALT_CRAG:
+      return MOVE_COST_ROUGH;
+    case TerrainId.DEEP_OCEAN:
+    case TerrainId.SHALLOW_WATER:
+    case TerrainId.CLIFF_ROCK:
+      return MOVE_COST_IMPASSABLE;
+    default:
+      return MOVE_COST_NORMAL;
+  }
+}
 
 // ─── Zero-Dependency Base64url Codec ─────────────────────────────────────────
 const BASE64URL_ALPHABET =
@@ -670,8 +687,10 @@ export function hydrateV3PayloadToState(
         if (world.inBounds(px, py)) {
           const idx = world.tileIndex(px, py);
           if (!def.isPathFlag) grid.buildingAt[idx] = entity.id;
-          grid.moveCost[idx] = tileMoveCost;
-          if (def.isWall) world.recomputePathWallMaskAround(px, py);
+          if (!entity.ruined) {
+            grid.moveCost[idx] = tileMoveCost;
+            if (def.isWall) world.recomputePathWallMaskAround(px, py);
+          }
         }
       }
     }
@@ -764,7 +783,7 @@ export function hydrateV3PayloadToState(
     grid.moveCost[idx] = MOVE_COST_IMPASSABLE;
   }
 
-  // Keep moveCost clean on cleared tiles without buildings/obstacles
+  // Restore terrain-native moveCost on cleared obstacle tiles without buildings/obstacles/paths
   for (const idx of clearedSet) {
     if (
       idx >= 0 &&
@@ -775,7 +794,7 @@ export function hydrateV3PayloadToState(
     ) {
       const t = grid.terrainId[idx];
       if (t >= TerrainId.SHOALS_BEACH && t <= TerrainId.BASALT_CRAG) {
-        grid.moveCost[idx] = MOVE_COST_NORMAL;
+        grid.moveCost[idx] = terrainNativeMoveCost(t);
       }
     }
   }

@@ -19,6 +19,7 @@ import {
   DIRTY_FOG,
   DIRTY_NAV,
   DIRTY_TERRAIN,
+  MOVE_COST_BOG,
   MOVE_COST_BUILDING_BREACH,
   MOVE_COST_NORMAL,
   MOVE_COST_ROUGH,
@@ -309,6 +310,14 @@ function addResourceCost(wallet: SimState['wallet'], cost: ResourceCost): void {
   }
 }
 
+function terrainNativeMoveCost(terrain: number): number {
+  if (terrain === TerrainId.MARSH_BOG) return MOVE_COST_BOG;
+  if (terrain === TerrainId.SHOALS_BEACH || terrain === TerrainId.BASALT_CRAG) {
+    return MOVE_COST_ROUGH;
+  }
+  return MOVE_COST_NORMAL;
+}
+
 function clearObstacleAt(state: SimState, tx: number, ty: number): void {
   const { world } = state;
   if (!world.inBounds(tx, ty)) return;
@@ -317,7 +326,7 @@ function clearObstacleAt(state: SimState, tx: number, ty: number): void {
   if (obsId !== 0) {
     state.obstacles.delete(obsId);
     world.grid.obstacleAt[idx] = 0;
-    world.updateMoveCostAt(tx, ty, MOVE_COST_NORMAL);
+    world.updateMoveCostAt(tx, ty, terrainNativeMoveCost(world.grid.terrainId[idx]));
   }
 }
 
@@ -640,9 +649,10 @@ export function migrateV2ToV3(
 
       clearObstacleAt(state, spot.tx, spot.ty);
       const id = allocId();
+      const targetMaxHp = level > 1 ? Math.round(def.maxHp * 1.45) : def.maxHp;
       const scaledHp = Math.min(
-        def.maxHp,
-        Math.max(1, Math.round((s.hp / s.maxHp) * def.maxHp)),
+        targetMaxHp,
+        Math.max(1, Math.round((s.hp / s.maxHp) * targetMaxHp)),
       );
       const building: BuildingEntity = {
         id,
@@ -653,7 +663,7 @@ export function migrateV2ToV3(
         height: def.size[1],
         level,
         hp: scaledHp,
-        maxHp: def.maxHp,
+        maxHp: targetMaxHp,
         ruined: false,
         constructionProgress: 1,
         overbright: false,
