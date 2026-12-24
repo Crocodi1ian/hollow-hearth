@@ -6,7 +6,7 @@ import type {
   PhaseTransitionSignal,
   SimState,
   SimSystemBundle,
-} from '../state.ts';
+} from '../types.ts';
 import {
   placeBuilding,
   repairBuilding,
@@ -16,6 +16,7 @@ import {
   stepBuildingAutoRepair,
   upgradeBuilding,
 } from './buildingSystem.ts';
+import { runDawnDeepheartBlessing } from './cavernSystem.ts';
 import {
   applyDailyJobOutputs,
   craftRecipe,
@@ -70,6 +71,10 @@ export const DUSK_HOUR = 17.5;
 export const NIGHT_HOUR = 19.5;
 export const NIGHT_CLOCK_DURATION_SECONDS = 90;
 
+/**
+ * Single authoritative Moon Modifier schedule (eliminating Rev 3's split-brain day%6 vs day%7 drift).
+ * `sea_squall` integrates organically with WeatherSystem (`coastal_mist` / `leaf_gale`).
+ */
 export function computeMoonModifierForDay(
   day: number,
   peacefulMode: boolean,
@@ -113,7 +118,6 @@ export function stepTime(
     if (state.clockHour >= NIGHT_HOUR || state.phaseElapsed >= state.duskDurationSeconds) {
       state.clockHour = NIGHT_HOUR;
       state.phaseElapsed = 0;
-      // Peaceful mode and All Hallows' Festival cleanly skip combat straight to Dawn!
       if (state.peacefulMode || state.buffs.festivalActiveTonight) {
         return 'to_dawn';
       }
@@ -135,7 +139,6 @@ export function stepTime(
   const nightHours = 24 - NIGHT_HOUR + DAWN_HOUR; // 10.5 hours (19:30 -> 06:00)
   const nightRate = nightHours / NIGHT_CLOCK_DURATION_SECONDS;
 
-  // Advance night clock cleanly toward 05:55 without looping past Dawn while fighting
   const prevHour = state.clockHour;
   const nextHour = (prevHour + nightRate * dt) % 24;
   const crossedDawn = prevHour < DAWN_HOUR && nextHour >= DAWN_HOUR;
@@ -199,8 +202,7 @@ export function ringDuskBell(
     return { ok: true, reason: 'ok' };
   }
 
-  // Second bell press during Dusk accelerates immediately to Night/Dawn transition
-  // (SimulationEngine orchestrates the transition on the next stepTime tick)
+  // Second bell press during Dusk accelerates cleanly into Night/Dawn transition
   state.clockHour = NIGHT_HOUR;
   state.phaseElapsed = state.duskDurationSeconds;
   state.paused = false;
@@ -217,7 +219,7 @@ export function resolveDawn(
   const nightNumber = state.day;
   const skippedCombat = state.peacefulMode || state.buffs.festivalActiveTonight;
 
-  // Auto-collect any remaining drops so players never lose hard-earned loot at Dawn
+  // Auto-collect any remaining drops so players never lose loot at Dawn
   for (const drop of state.drops.values()) {
     state.wallet.embers += drop.embers;
     state.wallet.timber += drop.timber;
@@ -230,10 +232,11 @@ export function resolveDawn(
   state.projectiles.clear();
   state.waveQueue.length = 0;
 
-  // Clear Night Sea-Fog completely at sunrise
+  // Clear Night Sea-Fog cleanly at sunrise (bumping ONLY seaFogVersion, never miasmaVersion!)
   state.world.grid.seaFogCurr.fill(0);
   state.world.grid.seaFogNext.fill(0);
-  state.world.grid.fogVersion++;
+  state.world.grid.seaFogVersion++;
+  state.weather.lightningFlash = 0;
 
   if (survived && !skippedCombat) {
     state.totalNightsSurvived += 1;
@@ -242,7 +245,7 @@ export function resolveDawn(
     markOnboardingFlag(state, bus, 'survivedNight');
   }
 
-  // Zero-punishment Cabin recovery ("A Chilly Morning" if snuffed, gentle mend if survived)
+  // Zero-punishment Cabin recovery
   const cabin = state.buildings.get(state.cabinBuildingId);
   if (cabin) {
     cabin.ruined = false;
@@ -268,12 +271,13 @@ export function resolveDawn(
     state.trophyUnlocked = true;
   }
 
-  // Overnight town & life-sim resolution
+  // Overnight town, life-sim, and subterranean cavern resolution
   const cropsMatured = stepFarmingDaily(state, content, bus);
   const buildingsRepaired = runDawnTinkerAutoRepair(state, content, bus);
   const jobGains = applyDailyJobOutputs(state, content);
   runDawnPetPerks(state, content, bus);
   runDawnRelationshipUpdates(state, content, bus);
+  runDawnDeepheartBlessing(state, content, bus);
   resetShrinesForDawn(state);
   resetVillagersForDawn(state);
 
@@ -291,6 +295,7 @@ export function resolveDawn(
   if (state.buffs.ciderDaysLeft > 0) state.buffs.ciderDaysLeft--;
   if (state.buffs.incenseNightsLeft > 0) state.buffs.incenseNightsLeft--;
   if (state.buffs.hearthOilNightsLeft > 0) state.buffs.hearthOilNightsLeft--;
+  if (state.buffs.frostwardDaysLeft > 0) state.buffs.frostwardDaysLeft--;
   state.buffs.festivalActiveTonight = false;
   state.isLanternNight = false;
 
@@ -312,7 +317,6 @@ export function resolveDawn(
     }
   }
 
-  // Recompute Coziness & check Ferry newcomers
   const cozinessDelta = recomputeCoziness(state, content);
   evaluateReclamationTier(state, content, bus);
   tryEnqueueFerryVisitor(state, content, bus, hadFestival);
@@ -375,16 +379,21 @@ export function onDayStart(
     state.reclamationTier,
   );
 
+  // Clear Night Sea-Fog cleanly (bumping ONLY seaFogVersion)
   state.world.grid.seaFogCurr.fill(0);
-  state.world.grid.fogVersion++;
+  state.world.grid.seaFogVersion++;
 
   recomputeCoziness(state, content);
   evaluateReclamationTier(state, content, bus);
   stepOnboarding(state, bus);
-  computeOnboardingPointer(state, content);
+  state.cachedOnboardingPointer = computeOnboardingPointer(state, content);
   state.uiRevision++;
 }
 
+/**
+ * Single authoritative Dawn Summary dismissal: advances the calendar day, invokes `onDayStart`
+ * exactly ONCE (fixing Rev 3's P1 double-fire bug), and emits `'phase:changed'`.
+ */
 export function dismissDawnSummary(
   state: SimState,
   content: ContentRegistries,

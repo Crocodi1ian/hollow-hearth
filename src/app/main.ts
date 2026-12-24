@@ -1,4 +1,5 @@
 import { bootstrapHollowHearth } from './bootstrap.ts';
+import { registerPwaServiceWorker } from './pwa.ts';
 
 async function launch(): Promise<void> {
   const rootEl = document.getElementById('app');
@@ -7,25 +8,7 @@ async function launch(): Promise<void> {
   }
 
   await bootstrapHollowHearth(rootEl);
-
-  // Register offline-first PWA service worker strictly in production secure contexts
-  if (
-    import.meta.env.PROD &&
-    typeof navigator !== 'undefined' &&
-    'serviceWorker' in navigator &&
-    (window.isSecureContext || window.location.hostname === 'localhost')
-  ) {
-    const registerSw = (): void => {
-      void navigator.serviceWorker.register('./sw.js').catch(() => {
-        // Offline cache registration is progressive enhancement
-      });
-    };
-    if (document.readyState === 'complete') {
-      registerSw();
-    } else {
-      window.addEventListener('load', registerSw, { once: true });
-    }
-  }
+  registerPwaServiceWorker();
 }
 
 void launch();

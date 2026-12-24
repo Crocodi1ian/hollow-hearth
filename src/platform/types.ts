@@ -5,9 +5,11 @@ import type {
   BuildingId,
   CropId,
   EntityId,
+  RenderQualityPreset,
   TileCoord,
+  WorldLayer,
 } from '../core/types.ts';
-import type { NewGameOptions, UiViewModel, WorldSnapshot } from '../sim/state.ts';
+import type { NewGameOptions, UiViewModel, WorldSnapshot } from '../sim/types.ts';
 
 export type PlatformKind = 'web-pwa' | 'tauri' | 'capacitor' | 'electron';
 export type LayoutTier =
@@ -22,7 +24,7 @@ export type QualityTier = 'desktop-rich' | 'mobile-crisp';
 export type UiScalePref = 'auto' | '100' | '115' | '130' | '160';
 export type TrackpadMode = 'auto' | 'zoom';
 export type HudOpacityMode = 'full' | 'minimal' | 'photo';
-export type MinimapMode = 'fog' | 'biomes' | 'town' | 'waves';
+export type MinimapMode = 'fog' | 'biomes' | 'town' | 'waves' | 'caverns';
 export type DrawerKind = 'none' | 'town' | 'pets' | 'cabin' | 'inspector' | 'guide' | 'settings';
 export type InteractionMode = 'tend' | 'build' | 'inspect';
 
@@ -44,6 +46,7 @@ export interface AudioPrefs {
 
 export interface UserPrefs {
   qualityTier: QualityTier;
+  renderQuality: RenderQualityPreset;
   uiScalePref: UiScalePref;
   trackpadMode: TrackpadMode;
   reducedMotion: boolean;
@@ -99,6 +102,10 @@ export type InputAction =
   | 'pan_right'
   | 'zoom_in'
   | 'zoom_out'
+  | 'orbit_left'
+  | 'orbit_right'
+  | 'reset_orbit'
+  | 'toggle_layer'
   | 'primary_act'
   | 'cancel'
   | 'toggle_build'
@@ -118,6 +125,17 @@ export type InputAction =
   | 'focus_right'
   | 'focus_confirm';
 
+export interface CameraOrbitDelta {
+  readonly yawRad: number;
+  readonly pitchRad?: number;
+}
+
+export interface ProjectedScreenPoint {
+  sx: number;
+  sy: number;
+  visible: boolean;
+}
+
 export interface InputCallbacks {
   onTapWorld(clientX: number, clientY: number, isTouch: boolean): void;
   onDragTendWorld(clientX: number, clientY: number): void;
@@ -126,6 +144,8 @@ export interface InputCallbacks {
   onPanScreen(dxPx: number, dyPx: number): void;
   onFlingScreen(vxPx: number, vyPx: number): void;
   onZoomAtScreen(factor: number, clientX: number, clientY: number): void;
+  onOrbitDelta?(delta: CameraOrbitDelta): void;
+  onToggleLayer?(): void;
   onAction(action: InputAction): void;
   onTouchActiveChange(active: boolean): void;
   onFirstGestureUnlockAudio(): void;
@@ -139,7 +159,10 @@ export interface HudActionCallbacks {
   onFocusWorld(wx: number, wy: number, immediate?: boolean): void;
   onFollowEntity(entityId: EntityId | null, kind: 'villager' | 'pet' | null): void;
   onZoomStep(sign: 1 | -1): void;
+  onOrbitStep?(sign: 1 | -1): void;
+  onResetOrbit?(): void;
   onResetCamera(): void;
+  onToggleLayer?(layer?: WorldLayer, portalId?: number): void;
   onUpdatePrefs(partial: Partial<UserPrefs>): void;
   onExportSaveCode(): Promise<string>;
   onImportSaveCode(rawCode: string): Promise<boolean>;
@@ -181,8 +204,24 @@ export interface ICamera2D {
   getHalfVisibleCols(): number;
 }
 
+export interface ICamera3D extends ICamera2D {
+  orbitYawBy(deltaRad: number): void;
+  resetOrbit(): void;
+  getYaw(): number;
+  getPitch(): number;
+  getDistance(): number;
+  transitionToLayer(layer: WorldLayer, portalPos?: { wx: number; wy: number }): void;
+  projectWorldToScreen(wx: number, wy: number, wz: number, out: ProjectedScreenPoint): void;
+  pickWorldTile(
+    sx: number,
+    sy: number,
+    layer?: WorldLayer,
+  ): { wx: number; wy: number; tx: number; ty: number } | null;
+}
+
 export interface RenderOverlayState {
   mode: InteractionMode;
+  activeLayer: WorldLayer;
   selectedBuildId: BuildingId | null;
   selectedSeedId: CropId;
   hoveredTile: TileCoord | null;
@@ -190,15 +229,31 @@ export interface RenderOverlayState {
   selectedEntityId: EntityId | null;
   showWaveForecast: boolean;
   qualityTier: QualityTier;
+  renderQuality: RenderQualityPreset;
   reducedMotion: boolean;
 }
 
-export interface IGameRenderer {
-  getCamera(): ICamera2D;
-  resize(profile: ViewportProfile, qualityTier: QualityTier): void;
+export interface RenderPerfStats {
+  readonly fps: number;
+  readonly frameMs: number;
+  readonly drawCalls: number;
+  readonly triangles: number;
+  readonly vramEstimateMb: number;
+  readonly activeLayer: WorldLayer;
+  readonly chunksResident: number;
+  readonly chunksRebuiltLastFrame: number;
+}
+
+export interface IGameRenderer3D {
+  getCamera(): ICamera3D;
+  resize(profile: ViewportProfile, qualityTier: QualityTier, renderQuality?: RenderQualityPreset): void;
   setWorldBounds(width: number, height: number, homeX: number, homeY: number): void;
   invalidateAllChunks(): void;
   consumeEvents(events: readonly SimEvent[]): void;
+  orbitYawBy(deltaRad: number): void;
+  resetOrbit(): void;
+  transitionToLayer(layer: WorldLayer, portalPos?: { wx: number; wy: number }): void;
+  projectWorldToScreen(wx: number, wy: number, wz: number, out: ProjectedScreenPoint): void;
   render(
     snapshot: WorldSnapshot,
     alpha: number,
@@ -206,14 +261,12 @@ export interface IGameRenderer {
     dtSeconds: number,
   ): void;
   hitTestEdgeIndicator(sx: number, sy: number): { wx: number; wy: number } | null;
-  getPerfStats(): {
-    fps: number;
-    frameMs: number;
-    chunksResident: number;
-    chunksRebuiltLastFrame: number;
-  };
+  getPerfStats(): RenderPerfStats;
   dispose(): void;
 }
+
+/** Authoritative renderer alias for Rev 4.0 consumers. */
+export type IGameRenderer = IGameRenderer3D;
 
 export interface IMinimapRenderer {
   setMode(mode: MinimapMode): void;
@@ -241,15 +294,17 @@ export interface ISoundEngine {
 
 export interface UiLocalState {
   mode: InteractionMode;
+  activeLayer: WorldLayer;
   buildCategory: BuildingCategory;
   selectedBuildId: BuildingId | null;
   selectedSeedId: CropId;
   activeDrawer: DrawerKind;
   townSubTab: 'roster' | 'card' | 'constellation';
+  cabinSubTab: 'hearth' | 'brewing' | 'shrines';
   hoveredTile: TileCoord | null;
   selectedTile: TileCoord | null;
   selectedEntityId: EntityId | null;
-  selectedEntityKind: 'building' | 'villager' | 'pet' | 'shrine' | 'crop' | null;
+  selectedEntityKind: 'building' | 'villager' | 'pet' | 'shrine' | 'crop' | 'portal' | null;
   minimapMode: MinimapMode;
   minimapOpen: boolean;
   wavePreviewPinned: boolean;
@@ -262,8 +317,13 @@ export interface UiLocalState {
 
 export interface IUiStore {
   getState(): Readonly<UiLocalState>;
-  getOverlayState(qualityTier: QualityTier, reducedMotion: boolean): RenderOverlayState;
+  getOverlayState(
+    qualityTier: QualityTier,
+    reducedMotion: boolean,
+    renderQuality?: RenderQualityPreset,
+  ): RenderOverlayState;
   setMode(mode: InteractionMode): void;
+  setActiveLayer(layer: WorldLayer): void;
   setBuildCategory(cat: BuildingCategory): void;
   selectBuild(defId: BuildingId | null): void;
   selectSeed(cropId: CropId): void;
@@ -280,6 +340,7 @@ export interface IUiStore {
   setNewIslandModalOpen(open: boolean): void;
   setPhotoMode(enabled: boolean): void;
   setTownSubTab(tab: UiLocalState['townSubTab']): void;
+  setCabinSubTab(tab: UiLocalState['cabinSubTab']): void;
   requestSalvageConfirm(entityId: EntityId, nowMs: number): boolean;
   clearSalvageConfirm(): void;
   subscribe(listener: (state: Readonly<UiLocalState>) => void): () => void;

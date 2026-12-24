@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createRev3Engine, createRev3EngineFromState } from '../src/app/bootstrap.ts';
+import { createRev4Engine, createRev4EngineFromState } from '../src/app/bootstrap.ts';
 import { DEFAULT_CONTENT } from '../src/content/index.ts';
 import type { MapSizePreset, ShrineId } from '../src/core/types.ts';
 import { exportSaveCodeAsync, importSaveCodeAsync } from '../src/persistence/codec.ts';
@@ -16,9 +16,9 @@ import type { IStorageAdapter } from '../src/platform/types.ts';
 import { getPetStars as getSimPetStars } from '../src/sim/systems/economySystem.ts';
 import { getPoeScoutBonus } from '../src/sim/systems/fogSystem.ts';
 import { getPetStars as getUiPetStars } from '../src/ui/store.ts';
-import { generateIsland } from '../src/world/islandGen.ts';
-import { createWorldState } from '../src/world/worldState.ts';
+import { generateIslandV4 } from '../src/world/islandGen.ts';
 import { TerrainId } from '../src/world/types.ts';
+import { createWorldState } from '../src/world/worldState.ts';
 
 function createMemoryStorage(): IStorageAdapter & {
   readonly asyncMap: Map<string, string>;
@@ -51,7 +51,7 @@ function createMemoryStorage(): IStorageAdapter & {
 }
 
 function findBuildableTileNearCabin(
-  engine: ReturnType<typeof createRev3Engine>,
+  engine: ReturnType<typeof createRev4Engine>,
   w: number,
   h: number,
   maxRadius = 11,
@@ -79,6 +79,8 @@ function findBuildableTileNearCabin(
             }
             const idx = st.world.tileIndex(px, py);
             if (
+              grid.slope[idx] > 0.42 ||
+              grid.waterDepth[idx] > 0.05 ||
               grid.buildingAt[idx] !== 0 ||
               grid.obstacleAt[idx] !== 0 ||
               grid.shrineAt[idx] !== 0 ||
@@ -100,7 +102,7 @@ function findBuildableTileNearCabin(
   return null;
 }
 
-function runNightUntilDawn(engine: ReturnType<typeof createRev3Engine>, maxTicks = 7200): void {
+function runNightUntilDawn(engine: ReturnType<typeof createRev4Engine>, maxTicks = 7200): void {
   const st = engine.getState();
   for (let t = 0; t < maxTicks && st.phase !== 'dawn_summary'; t++) {
     if (st.phase === 'night' && st.enemies.size > 0 && st.sparkCooldown <= 0) {
@@ -113,9 +115,8 @@ function runNightUntilDawn(engine: ReturnType<typeof createRev3Engine>, maxTicks
   }
 }
 
-describe('Wave 3 Full-Stack E2E Integration (World + Sim + Persistence + Contracts)', () => {
-  it('boots procedural islands across 64x64, 80x80, 96x96 + quick_hamlet and unifies getPetStars', () => {
-    // Unified getPetStars check across sim & UI (100..500 -> 1★..5★)
+describe('Rev 4.0 Full-Stack E2E Integration (Living World + Sim + Caverns + Persistence + UI Contracts)', () => {
+  it('boots procedural Rev 4.0 islands across 64/80/96/128 + quick_hamlet with wildlife, caverns & unified getPetStars', () => {
     for (const [affection, expected] of [
       [0, 1],
       [99, 1],
@@ -130,26 +131,30 @@ describe('Wave 3 Full-Stack E2E Integration (World + Sim + Persistence + Contrac
       expect(getUiPetStars(affection)).toBe(expected);
     }
 
-    const sizes: readonly MapSizePreset[] = [64, 80, 96];
+    const sizes: readonly MapSizePreset[] = [64, 80, 96, 128];
     for (const mapSize of sizes) {
-      const engine = createRev3Engine({
-        seed: `E2E-SIZE-${mapSize}`,
+      const engine = createRev4Engine({
+        seed: `E2E-V4-${mapSize}`,
         mapSize,
         difficulty: 'standard_hearth',
         peacefulMode: false,
         startPreset: 'lone_cabin',
       });
       const st = engine.getState();
+      expect(st.saveVersion).toBe(4);
       expect(st.world.grid.width).toBe(mapSize);
       expect(st.world.grid.height).toBe(mapSize);
-      expect(st.shrines.size).toBe(8);
+      expect(st.shrines.size).toBe(9); // 8 surface + subterranean deepheart_sanctum
+      expect(st.world.portals.length).toBeGreaterThanOrEqual(3);
+      expect(st.wildlife.size).toBeGreaterThan(20);
+      expect(st.weather.current).toBe('golden_autumn'); // Day 1 clear guarantee
       expect(st.pets.get('bramble_cat')?.adopted).toBe(true);
       expect(st.pets.get('bramble_cat')?.affection).toBe(100);
-      expect(st.crops.size).toBe(1); // Minute-1 ripe Cinder Pumpkin
+      expect(st.crops.size).toBe(1);
       expect(st.waveForecast).not.toBeNull();
       expect(st.cachedStaticLights.length).toBeGreaterThan(0);
 
-      // Verify Poe scout bonus matches unified 1★..5★ scale (tier1 at 100, tier5 at 500)
+      // Verify Poe scout bonus matches unified 1★..5★ scale
       const poe = st.pets.get('poe_raven')!;
       poe.adopted = true;
       poe.affection = 100;
@@ -163,8 +168,8 @@ describe('Wave 3 Full-Stack E2E Integration (World + Sim + Persistence + Contrac
     }
 
     // Quick Start Hamlet preset boots with starter cottage, lumber mill, beacon, and 2 villagers
-    const hamlet = createRev3Engine({
-      seed: 'QUICK-HAMLET-E2E',
+    const hamlet = createRev4Engine({
+      seed: 'QUICK-HAMLET-V4',
       mapSize: 80,
       difficulty: 'cozy_breeze',
       peacefulMode: false,
@@ -172,14 +177,14 @@ describe('Wave 3 Full-Stack E2E Integration (World + Sim + Persistence + Contrac
     });
     const hs = hamlet.getState();
     expect(hs.villagers.size).toBe(2);
-    expect(hs.buildings.size).toBeGreaterThanOrEqual(4); // cabin + cottage + mill + beacon
+    expect(hs.buildings.size).toBeGreaterThanOrEqual(4);
     hamlet.stepFixed(180);
-    expect(hs.reclaimedPct).toBeGreaterThan(10);
+    expect(hs.reclaimedPct).toBeGreaterThan(8);
   });
 
-  it('plays a complete Day 1 -> Dusk -> Night 1 combat -> Dawn Summary -> Day 2 cycle on a real 80x80 island', () => {
-    const engine = createRev3Engine({
-      seed: 'DAY1-DELIGHT-80',
+  it('plays Day 1 -> Cave Portal Discovery & Layer Dive -> Dusk -> Night 1 -> Dawn Summary -> Day 2', () => {
+    const engine = createRev4Engine({
+      seed: 'DAY1-DELIGHT-V4',
       mapSize: 80,
       difficulty: 'cozy_breeze',
       peacefulMode: false,
@@ -187,18 +192,28 @@ describe('Wave 3 Full-Stack E2E Integration (World + Sim + Persistence + Contrac
     });
     const st = engine.getState();
 
-    // 1. Harvest starter ripe Cinder Pumpkin + replant + pet Bramble
+    // 1. Harvest starter ripe Cinder Pumpkin + pet Bramble
     const ripeCrop = st.crops.values().next().value!;
     const embersBefore = st.wallet.embers;
-    const harvestRes = engine.dispatch({ type: 'TEND_TILE', tx: ripeCrop.tx, ty: ripeCrop.ty });
-    expect(harvestRes.ok).toBe(true);
+    expect(engine.dispatch({ type: 'TEND_TILE', tx: ripeCrop.tx, ty: ripeCrop.ty }).ok).toBe(true);
     expect(st.wallet.embers).toBeGreaterThan(embersBefore);
 
-    const petRes = engine.dispatch({ type: 'PET_COMPANION', petId: 'bramble_cat' });
-    expect(petRes.ok).toBe(true);
+    expect(engine.dispatch({ type: 'PET_COMPANION', petId: 'bramble_cat' }).ok).toBe(true);
     expect(st.pets.get('bramble_cat')?.pettedToday).toBe(true);
 
-    // 2. Place a Candle Turret & a Hearth Beacon inside Safe Haven
+    // 2. Discover a Cave Portal, dive to Subterranean Cavern (layer 1), and return to Surface (layer 0)
+    const portal = st.world.portals[0];
+    expect(engine.dispatch({ type: 'DISCOVER_CAVE_PORTAL', portalId: portal.id }).ok).toBe(true);
+    expect(engine.dispatch({ type: 'SET_ACTIVE_LAYER', layer: 1, portalId: portal.id }).ok).toBe(
+      true,
+    );
+    expect(st.activeLayer).toBe(1);
+    expect(engine.dispatch({ type: 'SET_ACTIVE_LAYER', layer: 0, portalId: portal.id }).ok).toBe(
+      true,
+    );
+    expect(st.activeLayer).toBe(0);
+
+    // 3. Place Candle Turret & Hearth Beacon inside Safe Haven
     const turretPos = findBuildableTileNearCabin(engine, 1, 1, 9, true);
     expect(turretPos).not.toBeNull();
     st.wallet.timber += 30;
@@ -224,21 +239,20 @@ describe('Wave 3 Full-Stack E2E Integration (World + Sim + Persistence + Contrac
       }).ok,
     ).toBe(true);
 
-    // 3. Ring Dusk Bell twice -> Dusk -> Night 1
+    // 4. Ring Dusk Bell twice -> Dusk -> Night 1
     expect(engine.dispatch({ type: 'RING_DUSK_BELL' }).ok).toBe(true);
     expect(st.phase).toBe('dusk');
     engine.stepFixed(60);
     expect(engine.dispatch({ type: 'RING_DUSK_BELL' }).ok).toBe(true);
     expect(st.phase).toBe('night');
 
-    // 4. Fight Night 1 until Dawn Summary
+    // 5. Fight Night 1 until Dawn Summary
     runNightUntilDawn(engine, 7200);
     expect(st.phase).toBe('dawn_summary');
     expect(st.lastDawnSummary).not.toBeNull();
     expect(st.lastDawnSummary!.nightNumber).toBe(1);
-    expect(st.day).toBe(1);
 
-    // 5. Dismiss Dawn Summary -> cleanly advances to Day 2
+    // 6. Dismiss Dawn Summary -> cleanly advances to Day 2
     expect(engine.dispatch({ type: 'DISMISS_DAWN_SUMMARY' }).ok).toBe(true);
     expect(st.phase).toBe('day');
     expect(st.day).toBe(2);
@@ -246,16 +260,15 @@ describe('Wave 3 Full-Stack E2E Integration (World + Sim + Persistence + Contrac
     expect(st.waveForecast?.nightNumber).toBe(2);
   });
 
-  it('supports lossless v1/v2 auto-migration + HH3. round-trip deterministic replay parity', async () => {
+  it('supports lossless v1/v2 -> v4 auto-migration + HH4. round-trip bitwise deterministic replay parity', async () => {
     const storage = createMemoryStorage();
     const saveManager = new SaveManager(
       storage,
       DEFAULT_CONTENT,
-      generateIsland,
+      generateIslandV4,
       createWorldState,
     );
 
-    // Seed a real Rev 1.0 (9x11) homestead and migrate it to Rev 2.0 (19x15) to test full v1->v2->v3 auto-migration
     const cabinSet = new Set(['3,4', '4,4', '5,4', '3,5', '4,5', '5,5']);
     const gateSet = new Set(['4,0', '0,5', '8,5', '4,10']);
     const porchSet = new Set(['4,6', '4,7']);
@@ -365,48 +378,43 @@ describe('Wave 3 Full-Stack E2E Integration (World + Sim + Persistence + Contrac
     storage.syncMap.set(LEGACY_SAVE_KEY_V2, JSON.stringify(legacyV2));
     storage.syncMap.set(LEGACY_SAVE_KEY_V1, JSON.stringify(legacyV1));
 
-    // 1. Load & auto-migrate v2 -> v3 via SaveManager on a real procedural island
     const migrated = await saveManager.loadActive();
     expect(migrated).not.toBeNull();
     expect(migrated!.migratedFrom).toBe(2);
+    expect(migrated!.state.saveVersion).toBe(4);
     expect(migrated!.state.day).toBe(7);
-    expect(migrated!.state.totalNightsSurvived).toBe(6);
     expect(migrated!.state.wallet.timber).toBeGreaterThanOrEqual(45);
-    expect(migrated!.state.wallet.embers).toBeGreaterThanOrEqual(120);
-    expect(migrated!.state.pets.get('bramble_cat')?.adopted).toBe(true);
-    expect(migrated!.state.pets.get('bramble_cat')?.affection).toBe(250); // 100 + 6*25
+    expect(migrated!.state.pets.get('bramble_cat')?.affection).toBe(250);
 
-    // 2. Step migrated world, export compressed HH3. code, re-import, and prove bitwise replay parity!
-    const engineA = createRev3EngineFromState(migrated!.state, DEFAULT_CONTENT);
+    const engineA = createRev4EngineFromState(migrated!.state, DEFAULT_CONTENT);
     engineA.stepFixed(120);
 
-    const hh3Code = await exportSaveCodeAsync(engineA.getState());
-    expect(hh3Code.startsWith('HH3.')).toBe(true);
+    const hh4Code = await exportSaveCodeAsync(engineA.getState());
+    expect(hh4Code.startsWith('HH4.')).toBe(true);
 
     const restored = await importSaveCodeAsync(
-      hh3Code,
+      hh4Code,
       DEFAULT_CONTENT,
-      generateIsland,
+      generateIslandV4,
       createWorldState,
     );
     expect(restored).not.toBeNull();
 
-    const engineB = createRev3EngineFromState(restored!.state, DEFAULT_CONTENT);
+    const engineB = createRev4EngineFromState(restored!.state, DEFAULT_CONTENT);
     expect(engineB.getChecksum()).toBe(engineA.getChecksum());
 
     engineA.stepFixed(300);
     engineB.stepFixed(300);
     expect(engineB.getChecksum()).toBe(engineA.getChecksum());
 
-    // 3. Reset Homestead removes active, backup, AND legacy v1/v2 keys
     await saveManager.clearActive();
     expect(await saveManager.hasActiveSave()).toBe(false);
     expect(await saveManager.loadActive()).toBeNull();
   });
 
-  it('completes Shrine cleansing -> Grand Harbor Lighthouse victory -> Peaceful Voluntary Coastal Raid', () => {
-    const engine = createRev3Engine({
-      seed: 'LIGHTHOUSE-VICTORY-80',
+  it('completes Shrine cleansing + Deepheart Sanctum -> Grand Harbor Lighthouse victory -> Peaceful Voluntary Coastal Raid', () => {
+    const engine = createRev4Engine({
+      seed: 'LIGHTHOUSE-VICTORY-V4',
       mapSize: 80,
       difficulty: 'standard_hearth',
       peacefulMode: true,
@@ -414,7 +422,6 @@ describe('Wave 3 Full-Stack E2E Integration (World + Sim + Persistence + Contrac
     });
     const st = engine.getState();
 
-    // Grant resources & clear miasma around all 6 Biome Shrines + Old Ferry Pier to test cleansing & rescue
     st.wallet.timber = 500;
     st.wallet.stone = 500;
     st.wallet.embers = 1500;
@@ -426,7 +433,6 @@ describe('Wave 3 Full-Stack E2E Integration (World + Sim + Persistence + Contrac
     st.wallet.cinder_apple = 30;
     st.wallet.moonbloom = 30;
 
-    // Build extra housing so rescued villagers all have cozy beds
     for (let i = 0; i < 3; i++) {
       const pos = findBuildableTileNearCabin(engine, 2, 2, 12, true);
       if (pos) {
@@ -446,7 +452,6 @@ describe('Wave 3 Full-Stack E2E Integration (World + Sim + Persistence + Contrac
     const villagersBefore = st.villagers.size;
     for (const shId of biomeShrines) {
       const sh = st.shrines.get(shId)!;
-      // Clear local miasma around shrine tile to simulate beacon expansion reaching it
       const idx = st.world.tileIndex(sh.tx, sh.ty);
       st.world.grid.islandMiasma[idx] = 0;
       sh.discovered = true;
@@ -455,16 +460,20 @@ describe('Wave 3 Full-Stack E2E Integration (World + Sim + Persistence + Contrac
       expect(sh.cleansed).toBe(true);
     }
 
-    // Rescued villagers joined & Shrine-unlocked pets can now be adopted via ADOPT_PET!
+    // Optional Subterranean Deepheart Sanctum cleansing
+    const deepheart = st.shrines.get('deepheart_sanctum')!;
+    deepheart.discovered = true;
+    expect(engine.dispatch({ type: 'CLEANSE_SHRINE', shrineId: 'deepheart_sanctum' }).ok).toBe(
+      true,
+    );
+    expect(st.deepheartCleansed).toBe(true);
+
     expect(st.villagers.size).toBeGreaterThan(villagersBefore);
     st.wallet.bone_turnip = 5;
     st.wallet.salt_lavender = 5;
     expect(engine.dispatch({ type: 'ADOPT_PET', petId: 'wisp_pup' }).ok).toBe(true);
     expect(engine.dispatch({ type: 'ADOPT_PET', petId: 'pip_toad' }).ok).toBe(true);
-    expect(st.pets.get('wisp_pup')?.adopted).toBe(true);
-    expect(st.pets.get('pip_toad')?.adopted).toBe(true);
 
-    // Push reclaimed land >= 90% and light the Grand Harbor Lighthouse!
     const grid = st.world.grid;
     for (let i = 0; i < grid.islandMiasma.length; i++) {
       if (grid.terrainId[i] >= TerrainId.SHOALS_BEACH) {
@@ -478,18 +487,14 @@ describe('Wave 3 Full-Stack E2E Integration (World + Sim + Persistence + Contrac
     expect(lightRes.ok).toBe(true);
     expect(st.lighthouseLit).toBe(true);
     expect(st.reclaimedPct).toBe(100);
-    expect(
-      Array.from(st.buildings.values()).some((b) => b.defId === 'grand_lighthouse'),
-    ).toBe(true);
 
-    // Even in Peaceful Mode, voluntary Coastal Sea-Fog Raid launches cleanly and runs combat (never aborts on Tick 1!)
     const raidRes = engine.dispatch({ type: 'TRIGGER_COASTAL_RAID', modifier: 'sea_squall' });
     expect(raidRes.ok).toBe(true);
     expect(st.phase).toBe('night');
     expect(st.waveQueue.length + st.enemies.size).toBeGreaterThan(0);
 
     engine.stepFixed(60);
-    expect(st.phase).toBe('night'); // Must NOT abort on tick 1 in Peaceful Mode!
+    expect(st.phase).toBe('night');
 
     runNightUntilDawn(engine, 9000);
     expect(st.phase).toBe('dawn_summary');

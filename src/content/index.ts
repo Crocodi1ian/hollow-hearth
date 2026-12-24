@@ -2,6 +2,7 @@ import { deepFreeze } from '../core/schema.ts';
 import type {
   BiomeId,
   BuildingId,
+  CavernBiomeId,
   CropId,
   DifficultyPreset,
   EnemyId,
@@ -14,6 +15,8 @@ import type {
   ShrineId,
   TraitId,
   VillagerArchetypeId,
+  WeatherId,
+  WildlifeId,
 } from '../core/types.ts';
 import { BIOME_DEF_SCHEMA, BIOME_DEFS, type BiomeDef } from './biomes.ts';
 import {
@@ -23,6 +26,7 @@ import {
   type BuildingDef,
   type CabinTierDef,
 } from './buildings.ts';
+import { CAVERN_BIOME_DEF_SCHEMA, CAVERN_BIOME_DEFS, type CavernBiomeDef } from './caverns.ts';
 import { CROP_DEF_SCHEMA, CROP_DEFS, type CropDef } from './crops.ts';
 import { ENEMY_DEF_SCHEMA, ENEMY_DEFS, type EnemyDef } from './enemies.ts';
 import { JOB_DEF_SCHEMA, JOB_DEFS, type JobDef } from './jobs.ts';
@@ -63,6 +67,8 @@ import {
   type TraitDef,
   type VillagerTemplateDef,
 } from './villagers.ts';
+import { WEATHER_DEF_SCHEMA, WEATHER_DEFS, type WeatherDef } from './weathers.ts';
+import { WILDLIFE_DEF_SCHEMA, WILDLIFE_DEFS, type WildlifeDef } from './wildlife.ts';
 
 export function createContentRegistries(mods: readonly ModPack[] = []): ContentRegistries {
   const biomes = new ContentTable<BiomeId, BiomeDef>('biomes', BIOME_DEF_SCHEMA);
@@ -79,6 +85,12 @@ export function createContentRegistries(mods: readonly ModPack[] = []): ContentR
   const pets = new ContentTable<PetId, PetDef>('pets', PET_DEF_SCHEMA);
   const enemies = new ContentTable<EnemyId, EnemyDef>('enemies', ENEMY_DEF_SCHEMA);
   const shrines = new ContentTable<ShrineId, ShrineDef>('shrines', SHRINE_DEF_SCHEMA);
+  const weathers = new ContentTable<WeatherId, WeatherDef>('weathers', WEATHER_DEF_SCHEMA);
+  const cavernBiomes = new ContentTable<CavernBiomeId, CavernBiomeDef>(
+    'cavernBiomes',
+    CAVERN_BIOME_DEF_SCHEMA,
+  );
+  const wildlife = new ContentTable<WildlifeId, WildlifeDef>('wildlife', WILDLIFE_DEF_SCHEMA);
 
   for (const def of BIOME_DEFS) biomes.register(def);
   for (const def of RESOURCE_DEFS) resources.register(def);
@@ -91,6 +103,9 @@ export function createContentRegistries(mods: readonly ModPack[] = []): ContentR
   for (const def of PET_DEFS) pets.register(def);
   for (const def of ENEMY_DEFS) enemies.register(def);
   for (const def of SHRINE_DEFS) shrines.register(def);
+  for (const def of WEATHER_DEFS) weathers.register(def);
+  for (const def of CAVERN_BIOME_DEFS) cavernBiomes.register(def);
+  for (const def of WILDLIFE_DEFS) wildlife.register(def);
 
   const tableMap: Record<ContentTableName, ContentTable<string, { readonly id: string }>> = {
     biomes: biomes as unknown as ContentTable<string, { readonly id: string }>,
@@ -104,6 +119,9 @@ export function createContentRegistries(mods: readonly ModPack[] = []): ContentR
     pets: pets as unknown as ContentTable<string, { readonly id: string }>,
     enemies: enemies as unknown as ContentTable<string, { readonly id: string }>,
     shrines: shrines as unknown as ContentTable<string, { readonly id: string }>,
+    weathers: weathers as unknown as ContentTable<string, { readonly id: string }>,
+    cavernBiomes: cavernBiomes as unknown as ContentTable<string, { readonly id: string }>,
+    wildlife: wildlife as unknown as ContentTable<string, { readonly id: string }>,
   };
 
   const diagnostics: ModLoadDiagnostic[] = [];
@@ -176,6 +194,9 @@ export function createContentRegistries(mods: readonly ModPack[] = []): ContentR
     pets,
     enemies,
     shrines,
+    weathers,
+    cavernBiomes,
+    wildlife,
     cabinTiers: deepFreeze([...CABIN_TIERS]),
     obstacles: deepFreeze(obstaclesRecord),
     reclamationTiers: deepFreeze([...RECLAMATION_TIERS]),
@@ -198,10 +219,32 @@ export function createContentRegistries(mods: readonly ModPack[] = []): ContentR
 
 export const DEFAULT_CONTENT: ContentRegistries = createContentRegistries();
 
+function buildFrozenRecord<Id extends string, T extends { readonly id: Id }>(
+  items: readonly Readonly<T>[],
+): Readonly<Record<Id, Readonly<T>>> {
+  const out = {} as Record<Id, Readonly<T>>;
+  for (const item of items) {
+    out[item.id] = item;
+  }
+  return deepFreeze(out);
+}
+
+export const WEATHERS: Readonly<Record<WeatherId, Readonly<WeatherDef>>> = buildFrozenRecord(
+  DEFAULT_CONTENT.weathers.all(),
+);
+
+export const CAVERN_BIOMES: Readonly<Record<CavernBiomeId, Readonly<CavernBiomeDef>>> =
+  buildFrozenRecord(DEFAULT_CONTENT.cavernBiomes.all());
+
+export const WILDLIFE: Readonly<Record<WildlifeId, Readonly<WildlifeDef>>> = buildFrozenRecord(
+  DEFAULT_CONTENT.wildlife.all(),
+);
+
 export {
   BIOME_DEFS,
   BUILDING_DEFS,
   CABIN_TIERS,
+  CAVERN_BIOME_DEFS,
   COZINESS_STAR_THRESHOLDS,
   CROP_DEFS,
   DIFFICULTY_DEFS,
@@ -219,12 +262,15 @@ export {
   SHRINE_DEFS,
   TRAIT_DEFS,
   VILLAGER_TEMPLATES,
+  WEATHER_DEFS,
+  WILDLIFE_DEFS,
 };
 
 export type {
   BiomeDef,
   BuildingDef,
   CabinTierDef,
+  CavernBiomeDef,
   ContentRegistries,
   CropDef,
   DifficultyDef,
@@ -242,4 +288,6 @@ export type {
   ShrineDef,
   TraitDef,
   VillagerTemplateDef,
+  WeatherDef,
+  WildlifeDef,
 };

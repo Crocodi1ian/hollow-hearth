@@ -1,7 +1,8 @@
 import type { ContentRegistries } from '../content/registry.ts';
-import type { EntityId, TileCoord } from '../core/types.ts';
+import type { EntityId, TileCoord, WorldLayer } from '../core/types.ts';
 import {
-  isWalkableTerrainId,
+  isTraversableCavernTile,
+  isTraversableSurfaceTile,
   recomputePathWallMaskAround as recomputeMaskAround,
 } from './autotile.ts';
 import { FlowField } from './flowField.ts';
@@ -14,32 +15,45 @@ import {
   stepSeaFogDiffusion as stepSeaFog,
 } from './fogField.ts';
 import { generateIsland } from './islandGen.ts';
-import { ReservationManager, TimeSlicedAStar } from './pathfinding.ts';
+import {
+  ReservationManager,
+  TimeSlicedAStar,
+  type LayeredPathRequestOptions,
+} from './pathfinding.ts';
 import {
   CHUNK_SIZE,
+  DIRTY_CAVERN,
   DIRTY_FOG,
   DIRTY_NAV,
   DIRTY_TERRAIN,
   MOVE_COST_WALL_BREACH,
   TILE_FLAG_PATH,
+  type CavePortal,
+  type CavernGrid,
+  type FlowSample,
   type GeneratedObstaclePlacement,
   type GeneratedShrinePlacement,
   type GeneratedWorldData,
   type IWorldState,
   type PathHandle,
   type WardEmitter,
+  type WaterfallAnchor,
   type WorldConfig,
   type WorldGrid,
 } from './types.ts';
 
 /**
- * Concrete headless WorldState implementing `IWorldState`.
- * Bundles SoA `WorldGrid`, Dual Fog fields, Dial's O(V+E) `FlowField`,
- * epoch-stamped `TimeSlicedAStar` with 256-LRU cache, and `ReservationManager`.
+ * Concrete headless Rev 4.0 WorldState implementing `IWorldState`.
+ * Bundles Surface `WorldGrid`, Stacked Subterranean `CavernGrid`, `CavePortal`s, `WaterfallAnchor`s,
+ * split-version Dual Fog fields, zero-allocation `FlowField.sampleInto`, portal-aware layered
+ * `TimeSlicedAStar`, and `ReservationManager`.
  */
 export class WorldState implements IWorldState {
   readonly config: WorldConfig;
   readonly grid: WorldGrid;
+  readonly cavern: CavernGrid;
+  readonly portals: readonly CavePortal[];
+  readonly waterfalls: readonly WaterfallAnchor[];
   readonly cabinAnchor: TileCoord;
   readonly porchCoord: TileCoord;
   readonly initialShrines: readonly GeneratedShrinePlacement[];
@@ -55,6 +69,9 @@ export class WorldState implements IWorldState {
   constructor(generated: GeneratedWorldData) {
     this.config = generated.config;
     this.grid = generated.grid;
+    this.cavern = generated.cavern;
+    this.portals = generated.portals;
+    this.waterfalls = generated.waterfalls;
     this.cabinAnchor = generated.cabinAnchor;
     this.porchCoord = generated.porchCoord;
     this.initialShrines = generated.shrines;
@@ -77,8 +94,47 @@ export class WorldState implements IWorldState {
   }
 
   isWalkableTerrain(tx: number, ty: number): boolean {
+    return this.isWalkableOnLayer(tx, ty, 0);
+  }
+
+  isWalkableOnLayer(tx: number, ty: number, layer: WorldLayer): boolean {
     if (!this.inBounds(tx, ty)) return false;
-    return isWalkableTerrainId(this.grid.terrainId[ty * this.grid.width + tx]);
+    const idx = ty * this.grid.width + tx;
+    if (layer === 1) {
+      return isTraversableCavernTile(this.cavern, idx);
+    }
+    return isTraversableSurfaceTile(this.grid, idx);
+  }
+
+  /**
+   * Continuous bilinear heightfield interpolation in world meters at `(wx, wy)` on Surface (`0`)
+   * or Subterranean Cavern floor (`1`). Zero heap allocations.
+   */
+  sampleElevation(wx: number, wy: number, layer: WorldLayer = 0): number {
+    const { width, height } = this.grid;
+    const arr = layer === 1 ? this.cavern.floorY : this.grid.elevation;
+
+    let fx = wx - 0.5;
+    let fy = wy - 0.5;
+    const maxX = width - 1;
+    const maxY = height - 1;
+    if (fx < 0) fx = 0;
+    else if (fx > maxX) fx = maxX;
+    if (fy < 0) fy = 0;
+    else if (fy > maxY) fy = maxY;
+
+    const x0 = Math.floor(fx);
+    const y0 = Math.floor(fy);
+    const x1 = x0 < maxX ? x0 + 1 : maxX;
+    const y1 = y0 < maxY ? y0 + 1 : maxY;
+    const u = fx - x0;
+    const v = fy - y0;
+
+    const row0 = y0 * width;
+    const row1 = y1 * width;
+    const h0 = arr[row0 + x0] * (1 - u) + arr[row0 + x1] * u;
+    const h1 = arr[row1 + x0] * (1 - u) + arr[row1 + x1] * u;
+    return h0 * (1 - v) + h1 * v;
   }
 
   markChunkDirty(tx: number, ty: number, flags: number): void {
@@ -89,7 +145,7 @@ export class WorldState implements IWorldState {
     const chy = (ty / CHUNK_SIZE) | 0;
     chunkDirty[chy * chunksX + chx] |= flags;
 
-    // Dual-Grid & path/wall borders touch neighbor chunks on 16-tile edges
+    // Terrain vertices & path/wall borders touch neighbor chunks on 16-tile boundaries
     if ((flags & DIRTY_TERRAIN) !== 0) {
       const localX = tx & (CHUNK_SIZE - 1);
       const localY = ty & (CHUNK_SIZE - 1);
@@ -109,8 +165,35 @@ export class WorldState implements IWorldState {
       this.grid.navVersion++;
     }
     if ((flags & DIRTY_FOG) !== 0) {
-      this.grid.fogVersion++;
+      this.grid.seaFogVersion++;
     }
+    if ((flags & DIRTY_CAVERN) !== 0) {
+      this.markCavernDirty(tx, ty);
+    }
+  }
+
+  markCavernDirty(tx: number, ty: number): void {
+    const { width, height, chunksX, chunksY, chunkDirty } = this.cavern;
+    if (tx < 0 || ty < 0 || tx >= width || ty >= height) return;
+
+    const chx = (tx / CHUNK_SIZE) | 0;
+    const chy = (ty / CHUNK_SIZE) | 0;
+    chunkDirty[chy * chunksX + chx] |= DIRTY_CAVERN;
+
+    const localX = tx & (CHUNK_SIZE - 1);
+    const localY = ty & (CHUNK_SIZE - 1);
+    if (localX === 0 && chx > 0) {
+      chunkDirty[chy * chunksX + (chx - 1)] |= DIRTY_CAVERN;
+    } else if (localX === CHUNK_SIZE - 1 && chx + 1 < chunksX) {
+      chunkDirty[chy * chunksX + (chx + 1)] |= DIRTY_CAVERN;
+    }
+    if (localY === 0 && chy > 0) {
+      chunkDirty[(chy - 1) * chunksX + chx] |= DIRTY_CAVERN;
+    } else if (localY === CHUNK_SIZE - 1 && chy + 1 < chunksY) {
+      chunkDirty[(chy + 1) * chunksX + chx] |= DIRTY_CAVERN;
+    }
+
+    this.cavern.cavernVersion++;
   }
 
   setTileFlag(tx: number, ty: number, flag: number, value: boolean): void {
@@ -147,6 +230,20 @@ export class WorldState implements IWorldState {
     } else {
       this.markChunkDirty(tx, ty, DIRTY_NAV);
     }
+  }
+
+  updateMoveCostOnLayer(tx: number, ty: number, layer: WorldLayer, cost: number): void {
+    if (layer === 0) {
+      this.updateMoveCostAt(tx, ty, cost);
+      return;
+    }
+    if (!this.inBounds(tx, ty)) return;
+    const idx = ty * this.cavern.width + tx;
+    if (this.cavern.moveCost[idx] === cost) return;
+
+    this.cavern.moveCost[idx] = cost;
+    this.markCavernDirty(tx, ty);
+    this.grid.navVersion++;
   }
 
   stampWardField(emitters: readonly WardEmitter[]): void {
@@ -193,16 +290,39 @@ export class WorldState implements IWorldState {
     this.flowField.rebuild(this.grid.moveCost, goals);
   }
 
-  sampleFlow(wx: number, wy: number): { vx: number; vy: number; dist: number } {
+  sampleFlowInto(wx: number, wy: number, out: FlowSample): void {
+    this.flowField.sampleInto(wx, wy, out);
+  }
+
+  sampleFlow(wx: number, wy: number): FlowSample {
     return this.flowField.sample(wx, wy);
   }
 
-  requestPath(startTx: number, startTy: number, goalTx: number, goalTy: number): PathHandle {
-    return this.astar.requestPath(this.grid, startTx, startTy, goalTx, goalTy);
+  requestPath(
+    startTx: number,
+    startTy: number,
+    goalTx: number,
+    goalTy: number,
+    startLayer?: WorldLayer,
+    goalLayer?: WorldLayer,
+    options?: LayeredPathRequestOptions,
+  ): PathHandle {
+    return this.astar.requestPath(
+      this.grid,
+      startTx,
+      startTy,
+      goalTx,
+      goalTy,
+      startLayer,
+      goalLayer,
+      this.cavern,
+      this.portals,
+      options,
+    );
   }
 
   stepPathfindingBudget(maxNodes: number): void {
-    this.astar.stepBudget(this.grid, maxNodes);
+    this.astar.stepBudget(this.grid, maxNodes, this.cavern);
   }
 
   reserveTarget(targetKey: number, ownerId: EntityId, ttlTicks: number): boolean {

@@ -1,7 +1,9 @@
 import {
+  MOVE_COST_IMPASSABLE,
   MOVE_COST_WALL_BREACH,
   TerrainId,
   TILE_FLAG_PATH,
+  type CavernGrid,
   type WorldGrid,
 } from './types.ts';
 
@@ -23,64 +25,47 @@ export const WALL_E = 1 << 5;
 export const WALL_S = 1 << 6;
 export const WALL_W = 1 << 7;
 
+/** True for all non-ocean island landmass tiles (including streams, ponds, cliffs, and switchbacks). */
 export function isLandTerrain(terrain: number): boolean {
-  return terrain >= TerrainId.SHOALS_BEACH && terrain <= TerrainId.CLIFF_ROCK;
+  return terrain >= TerrainId.SHOALS_BEACH && terrain <= TerrainId.SWITCHBACK_RAMP;
 }
 
+/** True for dry walkable ground terrain IDs (beaches, meadows, woods, crags, and carved switchback ramps). */
 export function isWalkableTerrainId(terrain: number): boolean {
-  return terrain >= TerrainId.SHOALS_BEACH && terrain <= TerrainId.BASALT_CRAG;
+  return (
+    (terrain >= TerrainId.SHOALS_BEACH && terrain <= TerrainId.BASALT_CRAG) ||
+    terrain === TerrainId.SWITCHBACK_RAMP
+  );
 }
 
-function sampleLandBit(grid: WorldGrid, tx: number, ty: number): boolean {
-  if (tx < 0 || ty < 0 || tx >= grid.width || ty >= grid.height) return false;
-  return isLandTerrain(grid.terrainId[ty * grid.width + tx]);
+/** True for freshwater streams and meadow ponds on the island. */
+export function isFreshwaterTerrainId(terrain: number): boolean {
+  return terrain === TerrainId.FRESHWATER_STREAM || terrain === TerrainId.FRESHWATER_POND;
+}
+
+/** True for any ocean or freshwater tile. */
+export function isWaterTerrainId(terrain: number): boolean {
+  return (
+    terrain === TerrainId.DEEP_OCEAN ||
+    terrain === TerrainId.SHALLOW_WATER ||
+    terrain === TerrainId.FRESHWATER_STREAM ||
+    terrain === TerrainId.FRESHWATER_POND
+  );
 }
 
 /**
- * Computes the full (width + 1) * (height + 1) Dual-Grid shoreline corner mask.
- * Dual vertex (vx, vy) sits at corner (vx, vy) spanning tile centers (vx-1,vy-1) .. (vx,vy):
- *   TL = (vx - 1, vy - 1) -> bit 0 (1)
- *   TR = (vx,     vy - 1) -> bit 1 (2)
- *   BL = (vx - 1, vy    ) -> bit 2 (4)
- *   BR = (vx,     vy    ) -> bit 3 (8)
+ * Full surface tile walkability check taking slope/cliffs, shallow fords, and timber bridges into account.
+ * Ocean and sheer cliffs are never traversable; streams/ponds are traversable when shallow ford or bridged.
  */
-export function computeDualShoreMask(grid: WorldGrid): void {
-  const { width, height, dualShoreMask } = grid;
-  const dualW = width + 1;
-
-  for (let vy = 0; vy <= height; vy++) {
-    const rowOff = vy * dualW;
-    for (let vx = 0; vx <= width; vx++) {
-      let mask = 0;
-      if (sampleLandBit(grid, vx - 1, vy - 1)) mask |= DUAL_TL;
-      if (sampleLandBit(grid, vx, vy - 1)) mask |= DUAL_TR;
-      if (sampleLandBit(grid, vx - 1, vy)) mask |= DUAL_BL;
-      if (sampleLandBit(grid, vx, vy)) mask |= DUAL_BR;
-      dualShoreMask[rowOff + vx] = mask;
-    }
-  }
+export function isTraversableSurfaceTile(grid: WorldGrid, idx: number): boolean {
+  const t = grid.terrainId[idx];
+  if (t <= TerrainId.SHALLOW_WATER || t === TerrainId.CLIFF_ROCK) return false;
+  return grid.moveCost[idx] < MOVE_COST_IMPASSABLE;
 }
 
-/** Incrementally refreshes the 4 Dual-Grid corners touching tile (tx, ty). */
-export function updateDualShoreMaskAround(grid: WorldGrid, tx: number, ty: number): void {
-  const { width, height, dualShoreMask } = grid;
-  const dualW = width + 1;
-  const minVx = Math.max(0, tx);
-  const maxVx = Math.min(width, tx + 1);
-  const minVy = Math.max(0, ty);
-  const maxVy = Math.min(height, ty + 1);
-
-  for (let vy = minVy; vy <= maxVy; vy++) {
-    const rowOff = vy * dualW;
-    for (let vx = minVx; vx <= maxVx; vx++) {
-      let mask = 0;
-      if (sampleLandBit(grid, vx - 1, vy - 1)) mask |= DUAL_TL;
-      if (sampleLandBit(grid, vx, vy - 1)) mask |= DUAL_TR;
-      if (sampleLandBit(grid, vx - 1, vy)) mask |= DUAL_BL;
-      if (sampleLandBit(grid, vx, vy)) mask |= DUAL_BR;
-      dualShoreMask[rowOff + vx] = mask;
-    }
-  }
+/** Full cavern tile walkability check (carved open rock and finite moveCost). */
+export function isTraversableCavernTile(cavern: CavernGrid, idx: number): boolean {
+  return cavern.solid[idx] === 0 && cavern.moveCost[idx] < MOVE_COST_IMPASSABLE;
 }
 
 /** Computes a generic Dual-Grid 16-tile mask for any binary tile predicate. */
@@ -148,17 +133,19 @@ export function computeAllPathWallMasks(grid: WorldGrid): void {
 /** Updates pathWallMask for tile (tx, ty) and its 4 cardinal neighbors. */
 export function recomputePathWallMaskAround(grid: WorldGrid, tx: number, ty: number): void {
   const { width, height, pathWallMask } = grid;
-  const coords: readonly [number, number][] = [
-    [tx, ty],
-    [tx, ty - 1],
-    [tx + 1, ty],
-    [tx, ty + 1],
-    [tx - 1, ty],
-  ];
-  for (let i = 0; i < coords.length; i++) {
-    const cx = coords[i][0];
-    const cy = coords[i][1];
-    if (cx < 0 || cy < 0 || cx >= width || cy >= height) continue;
-    pathWallMask[cy * width + cx] = computePathWallMaskAt(grid, cx, cy);
+  if (tx >= 0 && ty >= 0 && tx < width && ty < height) {
+    pathWallMask[ty * width + tx] = computePathWallMaskAt(grid, tx, ty);
+  }
+  if (ty > 0 && tx >= 0 && tx < width) {
+    pathWallMask[(ty - 1) * width + tx] = computePathWallMaskAt(grid, tx, ty - 1);
+  }
+  if (tx + 1 < width && ty >= 0 && ty < height) {
+    pathWallMask[ty * width + (tx + 1)] = computePathWallMaskAt(grid, tx + 1, ty);
+  }
+  if (ty + 1 < height && tx >= 0 && tx < width) {
+    pathWallMask[(ty + 1) * width + tx] = computePathWallMaskAt(grid, tx, ty + 1);
+  }
+  if (tx > 0 && ty >= 0 && ty < height) {
+    pathWallMask[ty * width + (tx - 1)] = computePathWallMaskAt(grid, tx - 1, ty);
   }
 }

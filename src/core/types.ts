@@ -1,6 +1,12 @@
 export type EntityId = number; // Monotonic positive integer >= 1 (0 means "none")
 
-export type MapSizePreset = 64 | 80 | 96;
+export type MapSizePreset = 64 | 80 | 96 | 128;
+export type WorldLayer = 0 | 1; // 0 = Surface Island, 1 = Subterranean Caverns
+export const WORLD_LAYERS = [0, 1] as const;
+
+export type RenderQualityPreset = 'ultra' | 'high' | 'balanced' | 'battery';
+export const RENDER_QUALITY_PRESETS = ['ultra', 'high', 'balanced', 'battery'] as const;
+
 export type StartPreset = 'lone_cabin' | 'quick_hamlet';
 export type DifficultyPreset = 'cozy_breeze' | 'standard_hearth' | 'spooky_challenge';
 
@@ -16,6 +22,36 @@ export type MoonModifier =
   | 'blood_moon'
   | 'all_hallows'
   | 'peaceful_autumn';
+
+export const WEATHER_IDS = [
+  'golden_autumn',
+  'leaf_gale',
+  'coastal_mist',
+  'autumn_drizzle',
+  'thunderstorm',
+  'moonlit_frost',
+] as const;
+export type WeatherId = (typeof WEATHER_IDS)[number];
+
+export const CAVERN_BIOME_IDS = [
+  'solid_rock',
+  'crystal_grotto',
+  'mycelium_hollow',
+  'thermal_spring',
+  'bat_roost',
+  'deepheart_sanctum',
+] as const;
+export type CavernBiomeId = (typeof CAVERN_BIOME_IDS)[number];
+
+export const WILDLIFE_IDS = [
+  'autumn_deer',
+  'island_crow',
+  'twilight_owl',
+  'shore_crab',
+  'stream_fish',
+  'cavern_bat',
+] as const;
+export type WildlifeId = (typeof WILDLIFE_IDS)[number];
 
 export const BIOME_IDS = [
   'abyssal_ocean',
@@ -45,8 +81,11 @@ export const CROP_IDS = [
   'moonbloom',
   'cinder_apple',
   'salt_lavender',
+  'glowcap_mushroom',
+  'frostleaf_mint',
 ] as const;
 export type CropId = (typeof CROP_IDS)[number];
+export type CropIdV4 = CropId;
 
 export const SPECIALTY_RESOURCE_IDS = ['spectral_dust', 'sea_salt'] as const;
 export type SpecialtyResourceId = (typeof SPECIALTY_RESOURCE_IDS)[number];
@@ -58,8 +97,11 @@ export const RECIPE_IDS = [
   'hearth_oil',
   'ward_crystal',
   'harvest_feast',
+  'frostward_tea',
+  'crystal_lens',
 ] as const;
 export type RecipeId = (typeof RECIPE_IDS)[number];
+export type RecipeIdV4 = RecipeId;
 
 export const RESOURCE_IDS = [
   ...PRIMARY_RESOURCE_IDS,
@@ -107,8 +149,13 @@ export const BUILDING_IDS = [
   'autumn_bench',
   'festival_banner',
   'grand_lighthouse',
+  'timber_bridge',
+  'weathervane_windmill',
+  'cavern_lantern',
+  'glowcap_bed',
 ] as const;
 export type BuildingId = (typeof BUILDING_IDS)[number];
+export type BuildingIdV4 = BuildingId;
 
 export const JOB_IDS = [
   'woodcutter',
@@ -211,8 +258,10 @@ export const SHRINE_IDS = [
   'witchstone_bell_tower',
   'old_ferry_pier',
   'sunken_lighthouse_cape',
+  'deepheart_sanctum',
 ] as const;
 export type ShrineId = (typeof SHRINE_IDS)[number];
+export type ShrineIdV4 = ShrineId;
 
 export const OBSTACLE_KINDS = [
   'pine_tree',
@@ -221,6 +270,8 @@ export const OBSTACLE_KINDS = [
   'bramble_patch',
   'witchstone_vein',
   'driftwood_pile',
+  'stalagmite',
+  'glowcap_cluster',
 ] as const;
 export type ObstacleKind = (typeof OBSTACLE_KINDS)[number];
 
@@ -272,7 +323,10 @@ export type ActionReason =
   | 'no_workplace_slot'
   | 'shrine_locked'
   | 'lighthouse_requirements_unmet'
-  | 'cannot_salvage_civic';
+  | 'cannot_salvage_civic'
+  | 'wrong_layer'
+  | 'requires_water'
+  | 'portal_undiscovered';
 
 export interface CommandResult {
   readonly ok: boolean;

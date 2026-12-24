@@ -4,35 +4,44 @@ import { CommandQueue, type GameCommand } from '../core/commands.ts';
 import { SimulationEventBus, type SimEvent } from '../core/events.ts';
 import {
   AGENT_FLAG_BEACON,
+  AGENT_FLAG_BUILDING,
   AGENT_FLAG_ENEMY,
+  AGENT_FLAG_OBSTACLE,
   AGENT_FLAG_PET,
   AGENT_FLAG_VILLAGER,
+  AGENT_FLAG_WILDLIFE,
   SpatialHashGrid,
 } from '../core/spatialHash.ts';
 import type { CommandResult } from '../core/types.ts';
 import {
   buildUiViewModel,
-  buildWorldSnapshot,
   computeStateChecksum,
+  createReusableSnapshotPool,
+  fillWorldSnapshot,
   rebuildStaticLightCache,
   type PhaseTransitionSignal,
+  type ReusableSnapshotPool,
   type SimState,
   type SimSystemBundle,
   type UiViewModel,
   type WorldSnapshot,
 } from './state.ts';
+import { stepWeatherFlash60Hz } from './systems/weatherSystem.ts';
 import { triggerCoastalRaid } from './systems/waveSystem.ts';
 
 const FLOW_REBUILD_INTERVAL_TICKS = 4; // <= 15 Hz
-const VILLAGER_STAGGER_SLOTS = 10; // 6 Hz per villager (60 / 10)
+const WILDLIFE_STAGGER_SLOTS = 6; // 10 Hz staggered AI per creature (60 / 6)
+const VILLAGER_STAGGER_SLOTS = 10; // 6 Hz staggered AI per villager (60 / 10)
 const FOG_CADENCE_INTERVAL_TICKS = 15; // Strict 4 Hz (dtFog = 0.25s)
-const MACRO_1HZ_INTERVAL_TICKS = 60; // 1 Hz
+const WEATHER_2HZ_INTERVAL_TICKS = 30; // Strict 2 Hz (dtWeather = 0.5s)
+const MACRO_1HZ_INTERVAL_TICKS = 60; // Strict 1 Hz
 const ASTAR_TICK_NODE_BUDGET = 250;
 
 /**
- * Headless deterministic SimulationEngine (60 Hz fixed-timestep).
+ * Headless deterministic Rev 4.0 SimulationEngine (60 Hz fixed-timestep).
  * Sole phase-transition orchestrator (`day -> dusk -> night -> dawn_summary -> day`),
- * command dispatcher, SpatialHashGrid mirror owner, and staggered cadence scheduler.
+ * command dispatcher, layer-aware SpatialHashGrid owner, zero-alloc WorldSnapshot pooler,
+ * and multi-cadence scheduler (60 Hz / 10 Hz / 6 Hz / 4 Hz / 2 Hz / 1 Hz).
  */
 export class SimulationEngine {
   readonly state: SimState;
@@ -42,6 +51,7 @@ export class SimulationEngine {
 
   private readonly systems: SimSystemBundle;
   private readonly commandQueue = new CommandQueue();
+  private readonly snapshotPool: ReusableSnapshotPool;
   private cachedViewModel: UiViewModel | null = null;
   private cachedViewModelRev = -1;
 
@@ -55,7 +65,8 @@ export class SimulationEngine {
     this.content = content;
     this.systems = systems;
     this.bus = bus ?? new SimulationEventBus();
-    this.spatialHash = new SpatialHashGrid(1024, 2048, 4);
+    this.spatialHash = new SpatialHashGrid(2048, 4096, 4);
+    this.snapshotPool = createReusableSnapshotPool(state);
   }
 
   getState(): SimState {
@@ -95,6 +106,7 @@ export class SimulationEngine {
           cmd.tx,
           cmd.ty,
           cmd.seedId ?? state.selectedSeed,
+          cmd.layer ?? state.activeLayer,
         );
 
       case 'SELECT_SEED': {
@@ -107,9 +119,12 @@ export class SimulationEngine {
       }
 
       case 'CLEAR_OBSTACLE': {
-        const res = systems.clearObstacle(state, content, bus, cmd.tx, cmd.ty);
+        const layer = cmd.layer ?? state.activeLayer;
+        const res = systems.clearObstacle(state, content, bus, cmd.tx, cmd.ty, layer);
         if (res.ok) {
           state.flowFieldDirty = true;
+          state.lightsDirty = true;
+          systems.spookWildlifeNear(state, bus, cmd.tx + 0.5, cmd.ty + 0.5, 4.0, layer);
         }
         return res;
       }
@@ -118,11 +133,13 @@ export class SimulationEngine {
         return systems.buySeed(state, content, bus, cmd.cropId, cmd.count ?? 1);
 
       case 'PLACE_BUILDING': {
-        const res = systems.placeBuilding(state, content, bus, cmd.defId, cmd.tx, cmd.ty);
+        const layer = cmd.layer ?? state.activeLayer;
+        const res = systems.placeBuilding(state, content, bus, cmd.defId, cmd.tx, cmd.ty, layer);
         if (res.ok) {
           state.wardFieldDirty = true;
           state.flowFieldDirty = true;
           state.lightsDirty = true;
+          systems.spookWildlifeNear(state, bus, cmd.tx + 0.5, cmd.ty + 0.5, 4.5, layer);
         }
         return res;
       }
@@ -159,6 +176,18 @@ export class SimulationEngine {
       case 'SET_TOWER_TARGETING':
         return systems.setTowerTargeting(state, bus, cmd.entityId, cmd.targeting);
 
+      case 'SET_ACTIVE_LAYER':
+        return systems.setActiveLayer(state, bus, cmd.layer, cmd.portalId);
+
+      case 'DISCOVER_CAVE_PORTAL':
+        return systems.discoverCavePortal(state, bus, cmd.portalId);
+
+      case 'FORAGE_CAVERN_NODE':
+        return systems.forageCavernNode(state, content, bus, cmd.tx, cmd.ty);
+
+      case 'SET_WEATHER_OVERRIDE':
+        return systems.setWeatherOverride(state, content, bus, cmd.weatherId);
+
       case 'STOKE_HEARTH': {
         const res = systems.stokeHearth(state, content, bus);
         if (res.ok) {
@@ -194,6 +223,10 @@ export class SimulationEngine {
         if (res.ok) {
           state.wardFieldDirty = true;
           state.lightsDirty = true;
+          if (cmd.shrineId === 'deepheart_sanctum') {
+            state.deepheartCleansed = true;
+            state.buffs.deepheartShieldToday = true;
+          }
         }
         return res;
       }
@@ -354,6 +387,9 @@ export class SimulationEngine {
       this.dispatch(dueCommands[i]);
     }
 
+    // Smooth 60 Hz lightning flash decay
+    stepWeatherFlash60Hz(state, FIXED_DT);
+
     // While Dawn Summary modal awaits dismissal, pause combat/day timers but keep 4 Hz sunrise fog fade
     if (state.phase === 'dawn_summary') {
       if (state.tick % FOG_CADENCE_INTERVAL_TICKS === 0) {
@@ -368,7 +404,7 @@ export class SimulationEngine {
       systems.buildWaveForecast(state, content, bus);
     }
 
-    // 2. Rebuild zero-alloc SpatialHashGrid mirror from active entities
+    // 2. Rebuild layer-aware zero-alloc SpatialHashGrid mirror from active entities
     this.rebuildSpatialHash();
 
     // 3. 60 Hz Time & Phase-Transition Orchestration
@@ -378,7 +414,7 @@ export class SimulationEngine {
       return;
     }
 
-    // 4. <= 15 Hz Debounced Flow-Field Rebuild
+    // 4. <= 15 Hz Debounced Flow-Field Rebuild (surface goals only)
     if (state.tick % FLOW_REBUILD_INTERVAL_TICKS === 0 && state.flowFieldDirty) {
       this.rebuildFlowFieldGoals();
       state.flowFieldDirty = false;
@@ -396,21 +432,43 @@ export class SimulationEngine {
     state.world.stepPathfindingBudget(ASTAR_TICK_NODE_BUDGET);
     state.world.tickReservations();
 
-    // 6. 60 Hz Villager interpolation + 6 Hz staggered AI slot (tick % 10)
-    const staggerSlot = state.tick % VILLAGER_STAGGER_SLOTS;
-    systems.stepVillagers(state, content, bus, FIXED_DT, staggerSlot);
+    // 6. 60 Hz Smooth Interpolation + 10 Hz Staggered Wildlife Ecology AI (tick % 6)
+    systems.stepWildlife10Hz(
+      state,
+      content,
+      bus,
+      FIXED_DT,
+      state.tick % WILDLIFE_STAGGER_SLOTS,
+    );
 
-    // 7. Strict 4 Hz Fog Cadence (tick % 15 === 0): BOTH Miasma erosion & Sea-Fog diffusion
+    // 7. 60 Hz Smooth Interpolation + 6 Hz Staggered Villager AI (tick % 10, spatialHash accelerated)
+    systems.stepVillagers(
+      state,
+      content,
+      bus,
+      FIXED_DT,
+      state.tick % VILLAGER_STAGGER_SLOTS,
+      this.spatialHash,
+    );
+
+    // 8. Strict 4 Hz Fog Cadence (tick % 15 === 0): Miasma erosion & Wind-Advected Sea-Fog
     if (state.tick % FOG_CADENCE_INTERVAL_TICKS === 0) {
       systems.stepFog(state, content, bus, 0.25, true);
     }
 
-    // 8. 1 Hz Macro Life-Sim Systems (tick % 60 === 0)
+    // 9. Strict 2 Hz Atmospheric Weather Simulation (tick % 30 === 0)
+    if (state.tick % WEATHER_2HZ_INTERVAL_TICKS === 0) {
+      systems.stepWeather2Hz(state, content, bus, 0.5);
+    }
+
+    // 10. Strict 1 Hz Macro Life-Sim, Cavern & Flora Systems (tick % 60 === 0)
     if (state.tick % MACRO_1HZ_INTERVAL_TICKS === 0) {
       systems.stepSchedules(state, content, bus);
       systems.stepEconomy1Hz(state, content, bus);
       systems.stepRelationships1Hz(state, content, bus, this.spatialHash);
       systems.stepProgression1Hz(state, content, bus);
+      systems.stepCavern1Hz(state, content, bus);
+      systems.stepFlora1Hz(state, content, bus);
       systems.stepOnboarding(state, bus);
       state.cachedOnboardingPointer = systems.computeOnboardingPointer(state, content);
 
@@ -422,8 +480,11 @@ export class SimulationEngine {
     state.tick++;
   }
 
+  /**
+   * Returns a zero-allocation reusable frame snapshot for 60 Hz rendering & audio.
+   */
   getSnapshot(): WorldSnapshot {
-    return buildWorldSnapshot(this.state, this.content);
+    return fillWorldSnapshot(this.snapshotPool, this.state, this.content);
   }
 
   getUiViewModel(): UiViewModel {
@@ -448,20 +509,30 @@ export class SimulationEngine {
     spatialHash.clear();
 
     for (const enemy of state.enemies.values()) {
-      spatialHash.insert(enemy.id, enemy.x, enemy.y, AGENT_FLAG_ENEMY);
+      spatialHash.insert(enemy.id, enemy.x, enemy.y, AGENT_FLAG_ENEMY, enemy.layer);
     }
     for (const villager of state.villagers.values()) {
-      spatialHash.insert(villager.id, villager.x, villager.y, AGENT_FLAG_VILLAGER);
+      spatialHash.insert(villager.id, villager.x, villager.y, AGENT_FLAG_VILLAGER, villager.layer);
     }
     for (const pet of state.pets.values()) {
       if (pet.adopted) {
-        spatialHash.insert(pet.id, pet.x, pet.y, AGENT_FLAG_PET);
+        spatialHash.insert(pet.id, pet.x, pet.y, AGENT_FLAG_PET, pet.layer);
       }
     }
+    for (const wl of state.wildlife.values()) {
+      spatialHash.insert(wl.id, wl.x, wl.y, AGENT_FLAG_WILDLIFE, wl.layer);
+    }
     for (const b of state.buildings.values()) {
-      if (!b.ruined && b.constructionProgress >= 1 && content.buildings.get(b.defId).isFogAnchor) {
-        spatialHash.insert(b.id, b.tx + b.width * 0.5, b.ty + b.height * 0.5, AGENT_FLAG_BEACON);
-      }
+      if (b.ruined) continue;
+      const def = content.buildings.get(b.defId);
+      const flags =
+        b.constructionProgress >= 1 && def.isFogAnchor
+          ? AGENT_FLAG_BUILDING | AGENT_FLAG_BEACON
+          : AGENT_FLAG_BUILDING;
+      spatialHash.insert(b.id, b.tx + b.width * 0.5, b.ty + b.height * 0.5, flags, b.layer);
+    }
+    for (const obs of state.obstacles.values()) {
+      spatialHash.insert(obs.id, obs.tx + 0.5, obs.ty + 0.5, AGENT_FLAG_OBSTACLE, obs.layer);
     }
   }
 
@@ -470,7 +541,7 @@ export class SimulationEngine {
     const goals: Array<{ idx: number; seedCost: number }> = [];
 
     for (const b of state.buildings.values()) {
-      if (b.ruined) continue;
+      if (b.ruined || b.layer !== 0) continue;
       const def = content.buildings.get(b.defId);
       const isCabin = b.id === state.cabinBuildingId;
       const isPriorityDefense =
@@ -595,7 +666,6 @@ export class SimulationEngine {
     const { state, content, bus, systems } = this;
     if (state.phase === 'dawn_summary') return;
 
-    // Auto-collect any remaining battlefield loot on survival before Sunrise
     if (survived && state.drops.size > 0) {
       let embers = 0;
       let timber = 0;
@@ -647,26 +717,31 @@ export class SimulationEngine {
     });
   }
 
+  /**
+   * P1 BUG FIX: Invokes `onDayStart()` AT MOST ONCE per Dawn dismissal.
+   * When `dismissDawnSummary` has already mutated `state.phase` to `'day'` and run `onDayStart()`,
+   * we only refresh the daytime WaveForecast and dirty flags without double-firing `onDayStart()`.
+   */
   private transitionToDayAfterDawn(alreadyMutated: boolean): void {
     const { state, content, bus, systems } = this;
+
     state.phase = 'day';
     state.phaseElapsed = 0;
     state.clockHour = 6.0;
     state.lastDawnSummary = null;
 
-    systems.onDayStart(state, content, bus);
-    systems.buildWaveForecast(state, content, bus);
-
-    state.wardFieldDirty = true;
-    state.lightsDirty = true;
-    state.uiRevision++;
-
     if (!alreadyMutated) {
+      systems.onDayStart(state, content, bus);
       bus.emit('phase:changed', {
         phase: 'day',
         day: state.day,
         moonModifier: state.moonModifier,
       });
     }
+
+    systems.buildWaveForecast(state, content, bus);
+    state.wardFieldDirty = true;
+    state.lightsDirty = true;
+    state.uiRevision++;
   }
 }

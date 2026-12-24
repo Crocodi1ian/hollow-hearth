@@ -7,6 +7,7 @@ import {
 import type {
   BiomeId,
   BuildingId,
+  CavernBiomeId,
   CropId,
   DifficultyPreset,
   EnemyId,
@@ -19,9 +20,12 @@ import type {
   ShrineId,
   TraitId,
   VillagerArchetypeId,
+  WeatherId,
+  WildlifeId,
 } from '../core/types.ts';
 import type { BiomeDef } from './biomes.ts';
 import type { BuildingDef, CabinTierDef } from './buildings.ts';
+import type { CavernBiomeDef } from './caverns.ts';
 import type { CropDef } from './crops.ts';
 import type { EnemyDef } from './enemies.ts';
 import type { JobDef } from './jobs.ts';
@@ -37,6 +41,8 @@ import type { RecipeDef } from './recipes.ts';
 import type { ResourceDef } from './resources.ts';
 import type { ShrineDef } from './shrines.ts';
 import type { TraitDef, VillagerTemplateDef } from './villagers.ts';
+import type { WeatherDef } from './weathers.ts';
+import type { WildlifeDef } from './wildlife.ts';
 
 export interface BaseDef<Id extends string = string> {
   readonly id: Id;
@@ -53,7 +59,10 @@ export type ContentTableName =
   | 'villagers'
   | 'pets'
   | 'enemies'
-  | 'shrines';
+  | 'shrines'
+  | 'weathers'
+  | 'cavernBiomes'
+  | 'wildlife';
 
 export interface ContentPatch {
   readonly table: ContentTableName;
@@ -157,6 +166,9 @@ export interface ContentRegistries {
   readonly pets: ContentTable<PetId, PetDef>;
   readonly enemies: ContentTable<EnemyId, EnemyDef>;
   readonly shrines: ContentTable<ShrineId, ShrineDef>;
+  readonly weathers: ContentTable<WeatherId, WeatherDef>;
+  readonly cavernBiomes: ContentTable<CavernBiomeId, CavernBiomeDef>;
+  readonly wildlife: ContentTable<WildlifeId, WildlifeDef>;
   readonly cabinTiers: readonly Readonly<CabinTierDef>[];
   readonly obstacles: Readonly<Record<ObstacleKind, Readonly<ObstacleDef>>>;
   readonly reclamationTiers: readonly Readonly<ReclamationTierDef>[];
@@ -324,6 +336,25 @@ export function runCrossReferenceValidation(reg: ContentRegistries): string[] {
     for (const key of Object.keys(sh.cleanseCost)) {
       if (!reg.resources.has(key)) {
         errors.push(`shrine:${sh.id} cleanseCost references missing resource:${key}`);
+      }
+    }
+  }
+
+  for (const cb of reg.cavernBiomes.all()) {
+    for (const obs of cb.nativeObstacles) {
+      if (!(obs in reg.obstacles)) {
+        errors.push(`cavernBiome:${cb.id} references missing obstacle:${obs}`);
+      }
+    }
+    if (cb.forageResourceId !== null && !reg.resources.has(cb.forageResourceId)) {
+      errors.push(`cavernBiome:${cb.id} references missing forageResourceId:${cb.forageResourceId}`);
+    }
+  }
+
+  for (const w of reg.wildlife.all()) {
+    for (const bId of w.preferredBiomes) {
+      if (!reg.biomes.has(bId)) {
+        errors.push(`wildlife:${w.id} references missing biome:${bId}`);
       }
     }
   }

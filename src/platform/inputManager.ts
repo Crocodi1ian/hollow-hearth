@@ -4,6 +4,11 @@ export const TOUCH_HYSTERESIS_MS = 700;
 export const GAMEPAD_DEADZONE = 0.15;
 export const GAMEPAD_PAN_SPEED_PX = 540;
 export const GAMEPAD_ZOOM_SPEED = 1.65;
+export const GAMEPAD_ORBIT_SPEED_RAD = 1.85;
+
+export const MOUSE_ORBIT_YAW_RAD_PER_PX = 0.0065;
+export const MOUSE_ORBIT_PITCH_RAD_PER_PX = 0.004;
+export const TOUCH_TWIST_ACTIVATION_RAD = 0.06;
 
 const TOUCH_DRAG_THRESHOLD_PX = 14;
 const TOUCH_PAINT_HOLD_MS = 260;
@@ -14,26 +19,35 @@ const DPAD_INITIAL_REPEAT_DELAY = 0.35;
 const DPAD_REPEAT_INTERVAL = 0.14;
 
 /**
- * Standard W3C Gamepad mapping (Xbox / DualSense / Switch Pro / Steam Deck)
+ * Standard W3C Gamepad mapping (Xbox / DualSense / Switch Pro / Steam Deck).
+ * Note: Pressing LB (4) + RB (5) simultaneously fires `toggle_layer` (Surface <-> Cavern)
+ * without double-firing `orbit_left` / `orbit_right`.
  */
 export const GAMEPAD_BUTTON_MAP: Readonly<Record<number, InputAction>> = Object.freeze({
   0: 'primary_act', // A / Cross (switches to 'focus_confirm' when D-pad focus is active)
   1: 'cancel', // B / Circle
   2: 'toggle_build', // X / Square
   3: 'toggle_town', // Y / Triangle
-  4: 'toggle_cabin', // LB / L1
-  5: 'toggle_pets', // RB / R1
+  4: 'orbit_left', // LB / L1 (LB+RB chord -> toggle_layer)
+  5: 'orbit_right', // RB / R1 (LB+RB chord -> toggle_layer)
   6: 'zoom_out', // LT / L2
   7: 'zoom_in', // RT / R2
   8: 'toggle_minimap', // Select / Back / Share
   9: 'toggle_pause', // Start / Menu / Options
-  10: 'reset_camera', // L3
+  10: 'reset_camera', // L3 (Cabin Home + Reset Orbit)
   11: 'ring_dusk', // R3
   12: 'focus_up', // D-pad Up
   13: 'focus_down', // D-pad Down
   14: 'focus_left', // D-pad Left
   15: 'focus_right', // D-pad Right
 });
+
+export interface CachedStageRect {
+  readonly left: number;
+  readonly top: number;
+  readonly width: number;
+  readonly height: number;
+}
 
 export interface GamepadButtonLike {
   readonly pressed: boolean;
@@ -46,11 +60,21 @@ export interface GamepadLike {
   readonly buttons: readonly GamepadButtonLike[];
 }
 
+export interface ResizeObserverLike {
+  observe(target: Element): void;
+  disconnect(): void;
+}
+
+export type ResizeObserverCtorLike = new (
+  callback: (entries: ReadonlyArray<{ readonly contentRect?: DOMRectReadOnly }>) => void,
+) => ResizeObserverLike;
+
 export interface InputManagerOptions {
   readonly trackpadMode?: TrackpadMode;
   readonly globalTarget?: EventTarget | null;
   readonly now?: () => number;
   readonly getGamepads?: () => readonly (GamepadLike | null)[];
+  readonly resizeObserverCtor?: ResizeObserverCtorLike | null;
 }
 
 /**
@@ -87,6 +111,13 @@ function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
 }
 
+function wrapAngleDelta(rad: number): number {
+  let d = rad;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d < -Math.PI) d += Math.PI * 2;
+  return d;
+}
+
 function defaultGetGamepads(): readonly (GamepadLike | null)[] {
   try {
     if (typeof navigator !== 'undefined' && typeof navigator.getGamepads === 'function') {
@@ -104,15 +135,34 @@ function defaultNow(): number {
     : Date.now();
 }
 
+function defaultResizeObserverCtor(): ResizeObserverCtorLike | null {
+  try {
+    const g = globalThis as unknown as { ResizeObserver?: ResizeObserverCtorLike };
+    return typeof g.ResizeObserver === 'function' ? g.ResizeObserver : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Unified multi-device input controller handling:
- * - PointerEvents: 1-finger tap, 1-finger inertial pan, 1-finger hold-drag paint-tend,
- *   2-finger pinch-zoom, mouse click/paint-tend/right-drag-pan, stylus
- * - Laptop trackpad: ctrlKey pinch-zoom + 2-finger pan vs direct zoom mode
- * - Hybrid touch hysteresis (700ms) for OLED touchscreen laptops
- * - Keyboard hotkeys + Space-drag pan
- * - Gamepad API polling (0.15 radial deadzones, L-stick pan, R-stick zoom, D-pad UI focus,
- *   A/B/X/Y/LB/RB/LT/RT/Start/Select/L3/R3)
+ * Unified Rev 4.0 multi-device 3D diorama input controller:
+ * - Zero `getBoundingClientRect()` calls on `pointermove` / `wheel` / `pollGamepad`:
+ *   caches stage bounds once on attach and refreshes via `ResizeObserver` + `resize`/`scroll`.
+ * - PointerEvents: 1-finger tap/pan/fling/hold-drag paint-tend, 2-finger pinch-zoom + midpoint pan
+ *   + 2-finger twist orbital yaw, mouse left-click/paint-tend, right-drag 3D orbital yaw
+ *   (or right-click tap cancel; Shift+Right-Drag / Middle-Drag / Space+Left-Drag pan).
+ * - Laptop trackpad: ctrlKey pinch-zoom + 2-finger pan (`auto`) vs direct zoom (`zoom`).
+ * - Hybrid touch hysteresis (`700ms`) for OLED touchscreen laptops.
+ * - Collision-free keyboard hotkeys:
+ *   - Pan: `WASD` / `Arrow` keys
+ *   - 3D Orbital Yaw: `Q`/`E`, `[`/`]`, `Shift+A`/`Shift+D`, `Shift+ArrowLeft`/`Shift+ArrowRight`
+ *   - Reset Orbit: `Backspace` / `\`
+ *   - Camera Home + Reset Orbit: `R` / `Home` / `0` (fixes Rev 3 `[H]` vs `[R]` bug)
+ *   - Surface <-> Cavern Layer Toggle: `V` (fires `onToggleLayer` if supplied, else `onAction('toggle_layer')`)
+ *   - Field Guide / Almanac: `G` / `H` / `?`
+ *   - Drawers/Tools: `B` Build/Tend, `T` Town, `P` Pets, `C` Cabin, `M` Minimap, `O`/`,` Settings, `N` Dusk Bell, `F` Speed, `Space`/`Pause` Pause
+ * - Gamepad API polling (`0.15` radial deadzones): L-stick pan, R-stick Y zoom + R-stick X orbit,
+ *   LB/RB orbit yaw, LB+RB chord layer toggle, LT/RT zoom, L3 home, R3 dusk bell, D-pad focus nav.
  */
 export class InputManager {
   private readonly stageEl: HTMLElement;
@@ -124,6 +174,10 @@ export class InputManager {
   private trackpadMode: TrackpadMode;
   private disposed = false;
   private audioUnlocked = false;
+
+  // Cached stage bounding rect (eliminates forced layout reflows in pointermove/gamepad hot paths)
+  private cachedRect: CachedStageRect = { left: 0, top: 0, width: 1280, height: 800 };
+  private resizeObserver: ResizeObserverLike | null = null;
 
   // Hybrid touch hysteresis state
   private touchActive = false;
@@ -138,12 +192,16 @@ export class InputManager {
   private pinchActive = false;
   private prevPinchDist = 0;
   private prevPinchMid = { x: 0, y: 0 };
+  private prevPinchAngle = 0;
+  private pinchTwistAccum = 0;
+  private pinchTwistUnlocked = false;
 
   // Mouse / pen drag state
   private mouseDownButton: number | null = null;
   private mouseDownPos: { x: number; y: number } | null = null;
   private mouseLastPos: { x: number; y: number } | null = null;
   private mousePanning = false;
+  private mouseOrbiting = false;
   private mousePaintSweeping = false;
   private mouseMovedDist = 0;
 
@@ -156,10 +214,11 @@ export class InputManager {
   private spaceHeld = false;
   private spaceDragged = false;
 
-  // Gamepad rising-edge & D-pad repeat state
+  // Gamepad rising-edge, shoulder chord & D-pad repeat state
   private readonly prevButtons = new Array<boolean>(16).fill(false);
   private readonly dpadHoldTimers: Record<number, number> = { 12: 0, 13: 0, 14: 0, 15: 0 };
   private gamepadFocusActive = false;
+  private shoulderChordConsumed = false;
 
   constructor(stageEl: HTMLElement, callbacks: InputCallbacks, options?: InputManagerOptions) {
     this.stageEl = stageEl;
@@ -173,6 +232,24 @@ export class InputManager {
           : null;
     this.now = options?.now ?? defaultNow;
     this.getGamepads = options?.getGamepads ?? defaultGetGamepads;
+
+    // Seed cached DOMRect ONCE on setup (never inside pointermove!)
+    this.refreshStageRect();
+
+    const RoCtor =
+      options?.resizeObserverCtor !== undefined
+        ? options.resizeObserverCtor
+        : defaultResizeObserverCtor();
+    if (RoCtor) {
+      try {
+        this.resizeObserver = new RoCtor(() => {
+          this.refreshStageRect();
+        });
+        this.resizeObserver.observe(this.stageEl);
+      } catch {
+        this.resizeObserver = null;
+      }
+    }
 
     this.stageEl.addEventListener('pointerdown', this.onStagePointerDown);
     this.stageEl.addEventListener('pointermove', this.onStagePointerMove);
@@ -193,6 +270,11 @@ export class InputManager {
       });
       this.globalTarget.addEventListener('keydown', this.onKeyDown);
       this.globalTarget.addEventListener('keyup', this.onKeyUp);
+      this.globalTarget.addEventListener('resize', this.onLayoutBoundsDirty, { passive: true });
+      this.globalTarget.addEventListener('scroll', this.onLayoutBoundsDirty, {
+        capture: true,
+        passive: true,
+      });
     }
   }
 
@@ -202,6 +284,31 @@ export class InputManager {
 
   isTouchActive(): boolean {
     return this.touchActive;
+  }
+
+  /**
+   * Returns the ResizeObserver-cached stage bounding rect with zero DOM reflow.
+   */
+  getCachedStageRect(): CachedStageRect {
+    return this.cachedRect;
+  }
+
+  /**
+   * Converts viewport client coordinates into stage-local CSS pixels using the cached rect
+   * (zero `getBoundingClientRect()` reflow during hover/drag!).
+   */
+  clientToStageLocal(clientX: number, clientY: number): { readonly sx: number; readonly sy: number } {
+    return {
+      sx: clientX - this.cachedRect.left,
+      sy: clientY - this.cachedRect.top,
+    };
+  }
+
+  /**
+   * Explicitly refreshes the cached stage bounding rect (call only after programmatic layout shifts).
+   */
+  invalidateStageRect(): void {
+    this.refreshStageRect();
   }
 
   /**
@@ -220,6 +327,7 @@ export class InputManager {
     }
     if (!pad) {
       this.prevButtons.fill(false);
+      this.shoulderChordConsumed = false;
       return;
     }
 
@@ -236,12 +344,18 @@ export class InputManager {
       );
     }
 
-    // 2. Right Stick (axes 2, 3): smooth zoom around viewport center
+    // 2. Right Stick (axes 2, 3): smooth 3D orbit yaw (X) + zoom around cached viewport center (Y)
     const rightStick = applyRadialDeadzone(pad.axes[2] ?? 0, pad.axes[3] ?? 0, GAMEPAD_DEADZONE);
+    if (rightStick.x !== 0) {
+      this.unlockAudioOnce();
+      this.callbacks.onOrbitDelta?.({
+        yawRad: -rightStick.x * GAMEPAD_ORBIT_SPEED_RAD * safeDt,
+      });
+    }
     if (rightStick.y !== 0) {
       this.unlockAudioOnce();
       const factor = Math.exp(-rightStick.y * GAMEPAD_ZOOM_SPEED * safeDt);
-      const center = this.getStageCenter();
+      const center = this.getCachedStageCenter();
       this.callbacks.onZoomAtScreen(factor, center.x, center.y);
     }
 
@@ -269,11 +383,39 @@ export class InputManager {
       this.prevButtons[idx] = pressed;
     }
 
-    // 4. Face, shoulder, trigger & menu buttons (0..11) on rising edge
-    for (let idx = 0; idx <= 11; idx++) {
+    // 4. Shoulder chord detection: LB (4) + RB (5) together -> Surface <-> Cavern toggle
+    const isPressed = (idx: number): boolean => {
       const btn = pad.buttons[idx];
-      const pressed = Boolean(btn?.pressed || (typeof btn?.value === 'number' && btn.value > 0.5));
+      return Boolean(btn?.pressed || (typeof btn?.value === 'number' && btn.value > 0.5));
+    };
+    const lbNow = isPressed(4);
+    const rbNow = isPressed(5);
+    const lbPrev = this.prevButtons[4];
+    const rbPrev = this.prevButtons[5];
+
+    if (!lbNow && !rbNow) {
+      this.shoulderChordConsumed = false;
+    }
+
+    if (lbNow && rbNow) {
+      if (!this.shoulderChordConsumed && (!lbPrev || !rbPrev)) {
+        this.unlockAudioOnce();
+        this.shoulderChordConsumed = true;
+        this.triggerLayerToggle();
+      }
+    }
+
+    // 5. Face, shoulder, trigger & menu buttons (0..11) on rising edge
+    for (let idx = 0; idx <= 11; idx++) {
+      const pressed = isPressed(idx);
       const wasPressed = this.prevButtons[idx];
+
+      // Skip solo LB/RB actions while LB+RB chord is active or consumed
+      if ((idx === 4 || idx === 5) && ((lbNow && rbNow) || this.shoulderChordConsumed)) {
+        this.prevButtons[idx] = pressed;
+        continue;
+      }
+
       if (pressed && !wasPressed) {
         this.unlockAudioOnce();
         const mapped = GAMEPAD_BUTTON_MAP[idx];
@@ -295,6 +437,14 @@ export class InputManager {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+
+    try {
+      this.resizeObserver?.disconnect();
+    } catch {
+      // Ignore disconnect errors
+    }
+    this.resizeObserver = null;
+
     this.stageEl.removeEventListener('pointerdown', this.onStagePointerDown);
     this.stageEl.removeEventListener('pointermove', this.onStagePointerMove);
     this.stageEl.removeEventListener('pointerup', this.onStagePointerUp);
@@ -308,6 +458,8 @@ export class InputManager {
       this.globalTarget.removeEventListener('pointermove', this.onGlobalPointer, { capture: true });
       this.globalTarget.removeEventListener('keydown', this.onKeyDown);
       this.globalTarget.removeEventListener('keyup', this.onKeyUp);
+      this.globalTarget.removeEventListener('resize', this.onLayoutBoundsDirty);
+      this.globalTarget.removeEventListener('scroll', this.onLayoutBoundsDirty, { capture: true });
     }
 
     this.activeTouches.clear();
@@ -321,19 +473,43 @@ export class InputManager {
     }
   }
 
-  private getStageCenter(): { x: number; y: number } {
+  private triggerLayerToggle(): void {
+    if (this.callbacks.onToggleLayer) {
+      this.callbacks.onToggleLayer();
+    } else {
+      this.callbacks.onAction('toggle_layer');
+    }
+  }
+
+  private refreshStageRect(): void {
     try {
       if (typeof this.stageEl.getBoundingClientRect === 'function') {
         const rect = this.stageEl.getBoundingClientRect();
         if (rect.width > 0 && rect.height > 0) {
-          return { x: rect.left + rect.width * 0.5, y: rect.top + rect.height * 0.5 };
+          this.cachedRect = {
+            left: rect.left,
+            top: rect.top,
+            width: rect.width,
+            height: rect.height,
+          };
+          return;
         }
       }
     } catch {
-      // Fallback
+      // Keep previous cached bounds on failure
     }
-    return { x: 640, y: 400 };
   }
+
+  private getCachedStageCenter(): { readonly x: number; readonly y: number } {
+    return {
+      x: this.cachedRect.left + this.cachedRect.width * 0.5,
+      y: this.cachedRect.top + this.cachedRect.height * 0.5,
+    };
+  }
+
+  private readonly onLayoutBoundsDirty = (): void => {
+    this.refreshStageRect();
+  };
 
   private updateTouchHysteresis(pointerType: string): void {
     const t = this.now();
@@ -405,6 +581,8 @@ export class InputManager {
         this.touchDragged = false;
         this.touchPaintTend = false;
         this.pinchActive = false;
+        this.pinchTwistAccum = 0;
+        this.pinchTwistUnlocked = false;
         this.panVelX = 0;
         this.panVelY = 0;
         this.lastMoveTime = t;
@@ -421,6 +599,9 @@ export class InputManager {
           x: (pts[0].x + pts[1].x) * 0.5,
           y: (pts[0].y + pts[1].y) * 0.5,
         };
+        this.prevPinchAngle = Math.atan2(pts[1].y - pts[0].y, pts[1].x - pts[0].x);
+        this.pinchTwistAccum = 0;
+        this.pinchTwistUnlocked = false;
       }
       return;
     }
@@ -434,7 +615,14 @@ export class InputManager {
     this.panVelX = 0;
     this.panVelY = 0;
     this.lastMoveTime = t;
-    this.mousePanning = ev.button === 1 || ev.button === 2 || (ev.button === 0 && this.spaceHeld);
+
+    const wantsRightOrbit =
+      ev.button === 2 && !ev.shiftKey && typeof this.callbacks.onOrbitDelta === 'function';
+    this.mouseOrbiting = wantsRightOrbit;
+    this.mousePanning =
+      ev.button === 1 ||
+      (ev.button === 2 && !wantsRightOrbit) ||
+      (ev.button === 0 && this.spaceHeld);
   };
 
   private readonly onStagePointerMove = (rawEv: Event): void => {
@@ -448,7 +636,7 @@ export class InputManager {
       if (!prev) return;
       this.activeTouches.set(ev.pointerId, { x, y });
 
-      // 2-finger pinch-zoom + midpoint pan
+      // 2-finger pinch-zoom + midpoint pan + 2-finger twist orbital yaw
       if (this.activeTouches.size >= 2) {
         this.pinchActive = true;
         this.touchDragged = true;
@@ -459,16 +647,34 @@ export class InputManager {
           x: (pts[0].x + pts[1].x) * 0.5,
           y: (pts[0].y + pts[1].y) * 0.5,
         };
+        const angle = Math.atan2(pts[1].y - pts[0].y, pts[1].x - pts[0].x);
         const dxMid = mid.x - this.prevPinchMid.x;
         const dyMid = mid.y - this.prevPinchMid.y;
         if (dxMid !== 0 || dyMid !== 0) {
           this.callbacks.onPanScreen(dxMid, dyMid);
         }
         if (this.prevPinchDist > 8 && dist > 8) {
-          this.callbacks.onZoomAtScreen(dist / this.prevPinchDist, mid.x, mid.y);
+          const factor = dist / this.prevPinchDist;
+          if (Math.abs(factor - 1) > 0.001) {
+            this.callbacks.onZoomAtScreen(factor, mid.x, mid.y);
+          }
+        }
+        const dAngle = wrapAngleDelta(angle - this.prevPinchAngle);
+        if (Math.abs(dAngle) > 0.0005 && dist > 16) {
+          if (!this.pinchTwistUnlocked) {
+            this.pinchTwistAccum += dAngle;
+            if (Math.abs(this.pinchTwistAccum) >= TOUCH_TWIST_ACTIVATION_RAD) {
+              this.pinchTwistUnlocked = true;
+              this.callbacks.onOrbitDelta?.({ yawRad: this.pinchTwistAccum });
+              this.pinchTwistAccum = 0;
+            }
+          } else {
+            this.callbacks.onOrbitDelta?.({ yawRad: dAngle });
+          }
         }
         this.prevPinchDist = dist;
         this.prevPinchMid = mid;
+        this.prevPinchAngle = angle;
         return;
       }
 
@@ -504,7 +710,7 @@ export class InputManager {
       return;
     }
 
-    // Desktop Mouse / Pen
+    // Desktop Mouse / Pen (zero getBoundingClientRect calls!)
     this.callbacks.onHoverWorld(x, y);
 
     if (this.mouseDownPos && this.mouseLastPos) {
@@ -512,6 +718,16 @@ export class InputManager {
       const dy = y - this.mouseLastPos.y;
       this.mouseMovedDist = Math.hypot(x - this.mouseDownPos.x, y - this.mouseDownPos.y);
       this.mouseLastPos = { x, y };
+
+      if (this.mouseOrbiting) {
+        if (this.mouseMovedDist > RIGHT_CLICK_CANCEL_MAX_PX && (dx !== 0 || dy !== 0)) {
+          this.callbacks.onOrbitDelta?.({
+            yawRad: -dx * MOUSE_ORBIT_YAW_RAD_PER_PX,
+            pitchRad: dy * MOUSE_ORBIT_PITCH_RAD_PER_PX,
+          });
+        }
+        return;
+      }
 
       if (this.mousePanning) {
         if (this.spaceHeld && this.mouseMovedDist > 5) {
@@ -568,6 +784,8 @@ export class InputManager {
         this.touchDragged = false;
         this.touchPaintTend = false;
         this.pinchActive = false;
+        this.pinchTwistAccum = 0;
+        this.pinchTwistUnlocked = false;
         this.panVelX = 0;
         this.panVelY = 0;
       }
@@ -577,6 +795,7 @@ export class InputManager {
     // Desktop Mouse / Pen
     const btn = this.mouseDownButton;
     const wasPanning = this.mousePanning;
+    const wasOrbiting = this.mouseOrbiting;
     const wasPainting = this.mousePaintSweeping;
     const moved = this.mouseMovedDist;
 
@@ -584,10 +803,20 @@ export class InputManager {
     this.mouseDownPos = null;
     this.mouseLastPos = null;
     this.mousePanning = false;
+    this.mouseOrbiting = false;
     this.mousePaintSweeping = false;
     this.mouseMovedDist = 0;
 
     if (cancelled || btn === null) {
+      this.panVelX = 0;
+      this.panVelY = 0;
+      return;
+    }
+
+    if (wasOrbiting) {
+      if (btn === 2 && moved <= RIGHT_CLICK_CANCEL_MAX_PX) {
+        this.callbacks.onAction('cancel');
+      }
       this.panVelX = 0;
       this.panVelY = 0;
       return;
@@ -665,7 +894,7 @@ export class InputManager {
       return;
     }
 
-    const action = this.mapKeyToAction(ev.key, ev.code);
+    const action = this.mapKeyToAction(ev.key, ev.code, Boolean(ev.shiftKey));
     if (!action) return;
 
     if (
@@ -674,9 +903,18 @@ export class InputManager {
       action === 'pan_left' ||
       action === 'pan_right' ||
       action === 'zoom_in' ||
-      action === 'zoom_out'
+      action === 'zoom_out' ||
+      action === 'orbit_left' ||
+      action === 'orbit_right' ||
+      action === 'reset_orbit' ||
+      (action === 'reset_camera' && ev.key === 'Home')
     ) {
       ev.preventDefault();
+    }
+
+    if (action === 'toggle_layer') {
+      this.triggerLayerToggle();
+      return;
     }
 
     this.callbacks.onAction(action);
@@ -694,7 +932,7 @@ export class InputManager {
     }
   };
 
-  private mapKeyToAction(key: string, code: string): InputAction | null {
+  private mapKeyToAction(key: string, code: string, shiftKey: boolean): InputAction | null {
     switch (key) {
       case 'ArrowUp':
       case 'w':
@@ -707,11 +945,25 @@ export class InputManager {
       case 'ArrowLeft':
       case 'a':
       case 'A':
-        return 'pan_left';
+        return shiftKey ? 'orbit_left' : 'pan_left';
       case 'ArrowRight':
       case 'd':
       case 'D':
-        return 'pan_right';
+        return shiftKey ? 'orbit_right' : 'pan_right';
+      case 'q':
+      case 'Q':
+      case '[':
+        return 'orbit_left';
+      case 'e':
+      case 'E':
+      case ']':
+        return 'orbit_right';
+      case 'Backspace':
+      case '\\':
+        return 'reset_orbit';
+      case 'v':
+      case 'V':
+        return 'toggle_layer';
       case '+':
       case '=':
         return 'zoom_in';

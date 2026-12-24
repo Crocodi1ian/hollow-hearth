@@ -6,17 +6,22 @@ import type {
   EntityId,
   ResourceCost,
   TowerTargeting,
+  WorldLayer,
 } from '../../core/types.ts';
 import {
   DIRTY_NAV,
   DIRTY_TERRAIN,
   MOVE_COST_BUILDING_BREACH,
+  MOVE_COST_NORMAL,
   MOVE_COST_PATH,
   MOVE_COST_ROUGH,
   MOVE_COST_WALL_BREACH,
+  TerrainId,
   TILE_FLAG_PATH,
+  TILE_FLAG_TILLED,
 } from '../../world/types.ts';
-import type { BuildingEntity, SimState } from '../state.ts';
+import type { BuildingEntity, SimState } from '../types.ts';
+import { recomputeCavernLightField } from './cavernSystem.ts';
 import {
   applyTimberBuildDiscount,
   canAfford,
@@ -26,11 +31,28 @@ import {
   spendResources,
   upgradeCabin,
 } from './economySystem.ts';
-import { chunkIndexForTile, getBaseTerrainMoveCost } from './farmingSystem.ts';
+import {
+  chunkIndexForTile,
+  getBaseTerrainMoveCost,
+  isFreshwaterTile,
+} from './farmingSystem.ts';
 import { markOnboardingFlag } from './onboardingSystem.ts';
 import { advanceCozyFavor } from './relationshipSystem.ts';
 
 export const BEACON_DAISY_CHAIN_TILES = 3.5;
+export const MAX_BUILD_SLOPE = 0.44;
+
+function getIntactBuildingMoveCost(
+  defId: BuildingId,
+  content: ContentRegistries,
+): number {
+  const def = content.buildings.get(defId);
+  if (def.isBridge || def.isPathFlag) return MOVE_COST_PATH;
+  if (defId === 'glowcap_bed') return MOVE_COST_NORMAL;
+  if (def.walkableTrap) return MOVE_COST_ROUGH;
+  if (def.isWall) return MOVE_COST_WALL_BREACH;
+  return MOVE_COST_BUILDING_BREACH;
+}
 
 export function getBuildingBedCount(
   building: BuildingEntity,
@@ -54,6 +76,47 @@ export function getBuildingJobSlots(
       ? 1
       : 0;
   return def.jobSlots + extraT2;
+}
+
+export function getCavernLanternSpeedMultAt(
+  state: SimState,
+  wx: number,
+  wy: number,
+): number {
+  const pipistrelleAdopted = state.pets.get('pipistrelle_bat')?.adopted === true;
+  for (const b of state.buildings.values()) {
+    if (b.ruined || b.layer !== 1 || b.defId !== 'cavern_lantern' || b.constructionProgress < 1) {
+      continue;
+    }
+    const radius =
+      9 +
+      (b.overbright ? 2 : 0) +
+      (b.level > 1 ? 2 : 0) +
+      (pipistrelleAdopted ? 2 : 0);
+    const dx = wx - (b.tx + 0.5);
+    const dy = wy - (b.ty + 0.5);
+    if (dx * dx + dy * dy <= radius * radius) {
+      return 1.25;
+    }
+  }
+  return 1.0;
+}
+
+export function applyCrystalLensToBuilding(
+  state: SimState,
+  building: BuildingEntity,
+): boolean {
+  if (building.ruined || building.layer !== 0) return false;
+  if (building.defId !== 'hearth_beacon' && building.defId !== 'lantern_spire') return false;
+  if (building.crystalLensInstalled) return false;
+
+  building.crystalLensInstalled = true;
+  building.overbright = true;
+  state.wardFieldDirty = true;
+  state.lightsDirty = true;
+  state.cozinessDirty = true;
+  state.uiRevision++;
+  return true;
 }
 
 export function computeTinkerRepairCost(
@@ -133,6 +196,7 @@ export function placeBuilding(
   defId: BuildingId,
   tx: number,
   ty: number,
+  layer: WorldLayer = 0,
 ): CommandResult {
   if (state.phase === 'dawn_summary') {
     return { ok: false, reason: 'dawn_summary_active' };
@@ -148,12 +212,16 @@ export function placeBuilding(
   if (defId === 'grand_lighthouse') {
     return { ok: false, reason: 'lighthouse_requirements_unmet' };
   }
+  if (!def.allowBothLayers && def.layer !== layer) {
+    return { ok: false, reason: 'wrong_layer' };
+  }
   if (def.unlockTier > state.reclamationTier) {
     return { ok: false, reason: 'tier_locked' };
   }
 
   const [w, h] = def.size;
   const grid = state.world.grid;
+  const cavern = state.world.cavern;
 
   for (let dy = 0; dy < h; dy++) {
     for (let dx = 0; dx < w; dx++) {
@@ -162,15 +230,57 @@ export function placeBuilding(
       if (!state.world.inBounds(px, py)) {
         return { ok: false, reason: 'out_of_bounds' };
       }
-      if (!state.world.isWalkableTerrain(px, py)) {
-        return { ok: false, reason: 'invalid_terrain' };
-      }
       const idx = state.world.tileIndex(px, py);
+
+      if (layer === 1) {
+        if (
+          cavern.solid[idx] !== 0 ||
+          cavern.waterDepth[idx] >= 0.25 ||
+          !state.world.isWalkableOnLayer(px, py, 1)
+        ) {
+          return { ok: false, reason: 'invalid_terrain' };
+        }
+        if (
+          cavern.buildingAt[idx] !== 0 ||
+          cavern.obstacleAt[idx] !== 0 ||
+          cavern.shrineAt[idx] !== 0 ||
+          cavern.cropAt[idx] !== 0 ||
+          cavern.portalAt[idx] !== 0
+        ) {
+          return { ok: false, reason: 'occupied' };
+        }
+        if (def.isPathFlag && (cavern.tileFlags[idx] & TILE_FLAG_PATH) !== 0) {
+          return { ok: false, reason: 'occupied' };
+        }
+        continue;
+      }
+
+      // Layer 0 (Surface Island) validation
+      if (def.requiresWater) {
+        if (!isFreshwaterTile(state, idx)) {
+          return { ok: false, reason: 'requires_water' };
+        }
+      } else {
+        if (!state.world.isWalkableTerrain(px, py) || isFreshwaterTile(state, idx)) {
+          return { ok: false, reason: 'invalid_terrain' };
+        }
+        // Enforce reasonable terrain build slope (<= 0.44) except on paths, bridges, and switchback ramps
+        if (
+          !def.isPathFlag &&
+          !def.isBridge &&
+          grid.terrainId[idx] !== TerrainId.SWITCHBACK_RAMP &&
+          grid.slope[idx] > MAX_BUILD_SLOPE
+        ) {
+          return { ok: false, reason: 'invalid_terrain' };
+        }
+      }
+
       if (
         grid.buildingAt[idx] !== 0 ||
         grid.obstacleAt[idx] !== 0 ||
         grid.shrineAt[idx] !== 0 ||
-        grid.cropAt[idx] !== 0
+        grid.cropAt[idx] !== 0 ||
+        grid.cavePortalAt[idx] !== 0
       ) {
         return { ok: false, reason: 'occupied' };
       }
@@ -196,10 +306,17 @@ export function placeBuilding(
 
   // Cobblestone Path: writes TILE_FLAG_PATH + moveCost=1 WITHOUT occupying buildingAt[]
   if (def.isPathFlag) {
-    state.world.setTileFlag(tx, ty, TILE_FLAG_PATH, true);
-    state.world.updateMoveCostAt(tx, ty, MOVE_COST_PATH);
-    state.world.recomputePathWallMaskAround(tx, ty);
-    state.flowFieldDirty = true;
+    if (layer === 1) {
+      const idx = state.world.tileIndex(tx, ty);
+      cavern.tileFlags[idx] |= TILE_FLAG_PATH;
+      state.world.updateMoveCostOnLayer(tx, ty, 1, MOVE_COST_PATH);
+      state.world.markCavernDirty(tx, ty);
+    } else {
+      state.world.setTileFlag(tx, ty, TILE_FLAG_PATH, true);
+      state.world.updateMoveCostOnLayer(tx, ty, 0, MOVE_COST_PATH);
+      state.world.recomputePathWallMaskAround(tx, ty);
+      state.flowFieldDirty = true;
+    }
     state.cozinessDirty = true;
     state.uiRevision++;
 
@@ -209,8 +326,9 @@ export function placeBuilding(
       ty,
       chunkIdx: chunkIndexForTile(state, tx, ty),
       reason: 'path',
+      layer,
     });
-    bus.emit('building:placed', { entityId: 0, defId, tx, ty });
+    bus.emit('building:placed', { entityId: 0, defId, tx, ty, layer });
     return { ok: true, reason: 'ok' };
   }
 
@@ -228,7 +346,11 @@ export function placeBuilding(
   }
 
   const id = state.nextEntityId++;
-  const instantBuild = def.unlockTier === 0 || def.isFogAnchor;
+  const instantBuild =
+    def.unlockTier === 0 ||
+    def.isFogAnchor ||
+    def.isBridge ||
+    defId === 'cavern_lantern';
   const overbright =
     def.isFogAnchor &&
     def.overbrightBonus > 0 &&
@@ -241,6 +363,7 @@ export function placeBuilding(
     ty,
     width: w,
     height: h,
+    layer,
     level: 1,
     hp: maxHp,
     maxHp,
@@ -255,30 +378,65 @@ export function placeBuilding(
   };
   state.buildings.set(id, entity);
 
-  // Move costs: bramble_snare stays walkable (moveCost=3), briar_wall=18, normal building=24
-  const tileMoveCost = def.walkableTrap
-    ? MOVE_COST_ROUGH
-    : def.isWall
-      ? MOVE_COST_WALL_BREACH
-      : MOVE_COST_BUILDING_BREACH;
+  const tileMoveCost = getIntactBuildingMoveCost(defId, content);
+
+  // Auto-level minor terrain bumpiness beneath surface non-bridge structures so 3D buildings sit cleanly
+  if (layer === 0 && !def.isBridge && !def.isPathFlag) {
+    let minElev = Infinity;
+    let maxElev = -Infinity;
+    let sumElev = 0;
+    const tileCount = w * h;
+    for (let dy = 0; dy < h; dy++) {
+      for (let dx = 0; dx < w; dx++) {
+        const elev = grid.elevation[state.world.tileIndex(tx + dx, ty + dy)];
+        if (elev < minElev) minElev = elev;
+        if (elev > maxElev) maxElev = elev;
+        sumElev += elev;
+      }
+    }
+    if (tileCount > 0 && maxElev - minElev > 0.01) {
+      const avgElev = sumElev / tileCount;
+      for (let dy = 0; dy < h; dy++) {
+        for (let dx = 0; dx < w; dx++) {
+          const idx = state.world.tileIndex(tx + dx, ty + dy);
+          grid.elevation[idx] = avgElev;
+          grid.slope[idx] = Math.min(grid.slope[idx], 0.08);
+        }
+      }
+    }
+  }
 
   for (let dy = 0; dy < h; dy++) {
     for (let dx = 0; dx < w; dx++) {
       const px = tx + dx;
       const py = ty + dy;
       const idx = state.world.tileIndex(px, py);
-      grid.buildingAt[idx] = id;
-      state.world.updateMoveCostAt(px, py, tileMoveCost);
-      state.world.markChunkDirty(px, py, DIRTY_TERRAIN | DIRTY_NAV);
-      if (def.isWall) {
-        state.world.recomputePathWallMaskAround(px, py);
+      if (layer === 1) {
+        cavern.buildingAt[idx] = id;
+        if (defId === 'glowcap_bed') {
+          cavern.tileFlags[idx] |= TILE_FLAG_TILLED;
+        }
+        state.world.updateMoveCostOnLayer(px, py, 1, tileMoveCost);
+        state.world.markCavernDirty(px, py);
+      } else {
+        grid.buildingAt[idx] = id;
+        state.world.updateMoveCostOnLayer(px, py, 0, tileMoveCost);
+        state.world.markChunkDirty(px, py, DIRTY_TERRAIN | DIRTY_NAV);
+        if (def.isWall) {
+          state.world.recomputePathWallMaskAround(px, py);
+        }
       }
     }
   }
 
-  state.flowFieldDirty = true;
+  if (layer === 0) {
+    state.flowFieldDirty = true;
+  }
   state.cozinessDirty = true;
-  if (def.fogPushRadius > 0 || def.isFogAnchor) {
+  if (layer === 1 && (defId === 'cavern_lantern' || def.fogPushRadius > 0)) {
+    recomputeCavernLightField(state, content);
+    state.lightsDirty = true;
+  } else if (def.fogPushRadius > 0 || def.isFogAnchor) {
     state.wardFieldDirty = true;
     state.lightsDirty = true;
   }
@@ -292,12 +450,13 @@ export function placeBuilding(
   }
   advanceCozyFavor(state, 'place_building', defId, 1);
 
-  bus.emit('building:placed', { entityId: id, defId, tx, ty });
+  bus.emit('building:placed', { entityId: id, defId, tx, ty, layer });
   bus.emit('tile:changed', {
     tx,
     ty,
     chunkIdx: chunkIndexForTile(state, tx, ty),
     reason: 'building',
+    layer,
   });
   return { ok: true, reason: 'ok', entityId: id };
 }
@@ -339,25 +498,30 @@ export function upgradeBuilding(
   b.constructionProgress = 1;
 
   if (wasRuined) {
-    const tileMoveCost = def.walkableTrap
-      ? MOVE_COST_ROUGH
-      : def.isWall
-        ? MOVE_COST_WALL_BREACH
-        : MOVE_COST_BUILDING_BREACH;
+    const tileMoveCost = getIntactBuildingMoveCost(b.defId, content);
     for (let dy = 0; dy < b.height; dy++) {
       for (let dx = 0; dx < b.width; dx++) {
-        state.world.updateMoveCostAt(b.tx + dx, b.ty + dy, tileMoveCost);
-        state.world.markChunkDirty(b.tx + dx, b.ty + dy, DIRTY_TERRAIN | DIRTY_NAV);
-        if (def.isWall) {
-          state.world.recomputePathWallMaskAround(b.tx + dx, b.ty + dy);
+        state.world.updateMoveCostOnLayer(b.tx + dx, b.ty + dy, b.layer, tileMoveCost);
+        if (b.layer === 1) {
+          state.world.markCavernDirty(b.tx + dx, b.ty + dy);
+        } else {
+          state.world.markChunkDirty(b.tx + dx, b.ty + dy, DIRTY_TERRAIN | DIRTY_NAV);
+          if (def.isWall) {
+            state.world.recomputePathWallMaskAround(b.tx + dx, b.ty + dy);
+          }
         }
       }
     }
-    state.flowFieldDirty = true;
+    if (b.layer === 0) {
+      state.flowFieldDirty = true;
+    }
   }
 
   state.cozinessDirty = true;
-  if (def.fogPushRadius > 0 || def.isFogAnchor || b.defId === 'lantern_workshop') {
+  if (b.layer === 1 && b.defId === 'cavern_lantern') {
+    recomputeCavernLightField(state, content);
+    state.lightsDirty = true;
+  } else if (def.fogPushRadius > 0 || def.isFogAnchor || b.defId === 'lantern_workshop') {
     state.wardFieldDirty = true;
     state.lightsDirty = true;
   }
@@ -369,6 +533,7 @@ export function upgradeBuilding(
     newLevel: b.level,
     tx: b.tx,
     ty: b.ty,
+    layer: b.layer,
   });
   return { ok: true, reason: 'ok', entityId: b.id };
 }
@@ -393,25 +558,29 @@ export function repairBuilding(
   b.hp = b.maxHp;
   b.constructionProgress = 1;
 
-  // Ensure moveCost reflects intact structure
-  const tileMoveCost = def.walkableTrap
-    ? MOVE_COST_ROUGH
-    : def.isWall
-      ? MOVE_COST_WALL_BREACH
-      : MOVE_COST_BUILDING_BREACH;
+  const tileMoveCost = getIntactBuildingMoveCost(b.defId, content);
   for (let dy = 0; dy < b.height; dy++) {
     for (let dx = 0; dx < b.width; dx++) {
-      state.world.updateMoveCostAt(b.tx + dx, b.ty + dy, tileMoveCost);
-      state.world.markChunkDirty(b.tx + dx, b.ty + dy, DIRTY_TERRAIN | DIRTY_NAV);
-      if (def.isWall) {
-        state.world.recomputePathWallMaskAround(b.tx + dx, b.ty + dy);
+      state.world.updateMoveCostOnLayer(b.tx + dx, b.ty + dy, b.layer, tileMoveCost);
+      if (b.layer === 1) {
+        state.world.markCavernDirty(b.tx + dx, b.ty + dy);
+      } else {
+        state.world.markChunkDirty(b.tx + dx, b.ty + dy, DIRTY_TERRAIN | DIRTY_NAV);
+        if (def.isWall) {
+          state.world.recomputePathWallMaskAround(b.tx + dx, b.ty + dy);
+        }
       }
     }
   }
 
-  state.flowFieldDirty = true;
+  if (b.layer === 0) {
+    state.flowFieldDirty = true;
+  }
   state.cozinessDirty = true;
-  if (def.fogPushRadius > 0 || def.isFogAnchor) {
+  if (b.layer === 1 && b.defId === 'cavern_lantern') {
+    recomputeCavernLightField(state, content);
+    state.lightsDirty = true;
+  } else if (def.fogPushRadius > 0 || def.isFogAnchor) {
     state.wardFieldDirty = true;
     state.lightsDirty = true;
   }
@@ -510,28 +679,48 @@ export function salvageBuilding(
   }
 
   const grid = state.world.grid;
+  const cavern = state.world.cavern;
   for (let dy = 0; dy < b.height; dy++) {
     for (let dx = 0; dx < b.width; dx++) {
       const px = b.tx + dx;
       const py = b.ty + dy;
       if (!state.world.inBounds(px, py)) continue;
       const idx = state.world.tileIndex(px, py);
-      if (grid.buildingAt[idx] === b.id) {
-        grid.buildingAt[idx] = 0;
-      }
-      const baseCost = getBaseTerrainMoveCost(grid.terrainId[idx], grid.tileFlags[idx]);
-      state.world.updateMoveCostAt(px, py, baseCost);
-      state.world.markChunkDirty(px, py, DIRTY_TERRAIN | DIRTY_NAV);
-      if (def.isWall) {
-        state.world.recomputePathWallMaskAround(px, py);
+      if (b.layer === 1) {
+        if (cavern.buildingAt[idx] === b.id) {
+          cavern.buildingAt[idx] = 0;
+        }
+        const baseCost =
+          (cavern.tileFlags[idx] & TILE_FLAG_PATH) !== 0 ? MOVE_COST_PATH : MOVE_COST_NORMAL;
+        state.world.updateMoveCostOnLayer(px, py, 1, baseCost);
+        state.world.markCavernDirty(px, py);
+      } else {
+        if (grid.buildingAt[idx] === b.id) {
+          grid.buildingAt[idx] = 0;
+        }
+        const baseCost = getBaseTerrainMoveCost(
+          grid.terrainId[idx],
+          grid.tileFlags[idx],
+          grid.waterDepth[idx],
+        );
+        state.world.updateMoveCostOnLayer(px, py, 0, baseCost);
+        state.world.markChunkDirty(px, py, DIRTY_TERRAIN | DIRTY_NAV);
+        if (def.isWall) {
+          state.world.recomputePathWallMaskAround(px, py);
+        }
       }
     }
   }
 
   state.buildings.delete(b.id);
-  state.flowFieldDirty = true;
+  if (b.layer === 0) {
+    state.flowFieldDirty = true;
+  }
   state.cozinessDirty = true;
-  if (def.fogPushRadius > 0 || def.isFogAnchor) {
+  if (b.layer === 1 && b.defId === 'cavern_lantern') {
+    recomputeCavernLightField(state, content);
+    state.lightsDirty = true;
+  } else if (def.fogPushRadius > 0 || def.isFogAnchor) {
     state.wardFieldDirty = true;
     state.lightsDirty = true;
   }
@@ -542,12 +731,14 @@ export function salvageBuilding(
     defId: b.defId,
     tx: b.tx,
     ty: b.ty,
+    layer: b.layer,
   });
   bus.emit('tile:changed', {
     tx: b.tx,
     ty: b.ty,
     chunkIdx: chunkIndexForTile(state, b.tx, b.ty),
     reason: 'building',
+    layer: b.layer,
   });
   return { ok: true, reason: 'ok', entityId: b.id };
 }
@@ -587,7 +778,10 @@ export function stepBuildingAutoRepair(
       if (b.constructionProgress >= 1) {
         const def = content.buildings.get(b.defId);
         state.cozinessDirty = true;
-        if (def.fogPushRadius > 0 || def.isFogAnchor) {
+        if (b.layer === 1 && b.defId === 'cavern_lantern') {
+          recomputeCavernLightField(state, content);
+          state.lightsDirty = true;
+        } else if (def.fogPushRadius > 0 || def.isFogAnchor) {
           state.wardFieldDirty = true;
           state.lightsDirty = true;
         }

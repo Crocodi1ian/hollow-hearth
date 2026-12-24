@@ -9,14 +9,22 @@ import {
   TerrainId,
   TILE_FLAG_RECLAIMED_EVER,
 } from '../../world/types.ts';
-import { getWarmthTier, type BuildingEntity, type SimState } from '../state.ts';
+import { getWarmthTier } from '../state.ts';
+import type { BuildingEntity, SimState } from '../types.ts';
+import { recomputeCavernLightField } from './cavernSystem.ts';
 import {
   applyTimberBuildDiscount,
-  getPetScaledValue,
   spendResources,
 } from './economySystem.ts';
 import { waterCropTile } from './farmingSystem.ts';
+import { getPoeScoutBonus, SHRINE_DISCOVERY_BASE_RADIUS } from './fogSystem.ts';
 import { spawnVillagerFromArchetype, tryEnqueueFerryVisitor } from './villagerSystem.ts';
+
+export { SHRINE_DISCOVERY_BASE_RADIUS };
+
+function isSurfaceLandTerrain(terrain: number): boolean {
+  return terrain >= TerrainId.SHOALS_BEACH;
+}
 
 export function countCleansedBiomeShrines(
   state: SimState,
@@ -66,6 +74,11 @@ export function evaluateReclamationTier(
   }
 }
 
+/**
+ * Single authoritative 1 Hz shrine discovery & reclamation progression pass.
+ * Fixes the P1 dual-shrine-radius bug by using ONE constant (`SHRINE_DISCOVERY_BASE_RADIUS`)
+ * across both surface Shrines and the optional subterranean Deepheart Crystal Sanctum.
+ */
 export function stepProgression1Hz(
   state: SimState,
   content: ContentRegistries,
@@ -73,14 +86,52 @@ export function stepProgression1Hz(
 ): void {
   if (state.phase === 'dawn_summary') return;
 
-  const poeBonus = getPetScaledValue(state, content, 'poe_raven');
-  const discoverChainDist = 4.5 + poeBonus;
+  const poeBonus = getPoeScoutBonus(state, content);
+  const discoverChainDist = SHRINE_DISCOVERY_BASE_RADIUS + poeBonus;
+  const cavernDiscoverRSq = (SHRINE_DISCOVERY_BASE_RADIUS + 2) ** 2;
 
   for (const sh of state.shrines.values()) {
     if (sh.pulseTimer > 0) {
       sh.pulseTimer = Math.max(0, sh.pulseTimer - 1);
     }
-    if (!sh.discovered && state.world.isWithinSafeHavenChain(sh.tx, sh.ty, discoverChainDist)) {
+    if (sh.discovered) continue;
+
+    let spotted = false;
+    if (sh.layer === 1) {
+      // Subterranean Deepheart Sanctum discovery via cavern exploration, Cavern Lanterns, or Pipistrelle
+      if (state.discoveredPortalsCount > 0) {
+        const idx = state.world.tileIndex(sh.tx, sh.ty);
+        if (state.world.cavern.lightField[idx] >= 0.9) {
+          spotted = true;
+        }
+        if (!spotted) {
+          for (const v of state.villagers.values()) {
+            if (v.layer !== 1) continue;
+            const dx = v.x - (sh.tx + 0.5);
+            const dy = v.y - (sh.ty + 0.5);
+            if (dx * dx + dy * dy <= cavernDiscoverRSq) {
+              spotted = true;
+              break;
+            }
+          }
+        }
+        if (!spotted) {
+          for (const b of state.buildings.values()) {
+            if (b.ruined || b.layer !== 1 || b.defId !== 'cavern_lantern') continue;
+            const dx = b.tx + 0.5 - (sh.tx + 0.5);
+            const dy = b.ty + 0.5 - (sh.ty + 0.5);
+            if (dx * dx + dy * dy <= 144) {
+              spotted = true;
+              break;
+            }
+          }
+        }
+      }
+    } else {
+      spotted = state.world.isWithinSafeHavenChain(sh.tx, sh.ty, discoverChainDist);
+    }
+
+    if (spotted) {
       sh.discovered = true;
       state.lightsDirty = true;
       state.uiRevision++;
@@ -88,6 +139,7 @@ export function stepProgression1Hz(
         shrineId: sh.shrineId,
         tx: sh.tx,
         ty: sh.ty,
+        layer: sh.layer,
       });
     }
   }
@@ -116,8 +168,7 @@ function clearMiasmaBurst(
       const dy = y - cy;
       if (dx * dx + dy * dy > rSq) continue;
       const idx = state.world.tileIndex(x, y);
-      const t = grid.terrainId[idx];
-      const isLand = t >= TerrainId.SHOALS_BEACH && t <= TerrainId.CLIFF_ROCK;
+      const isLand = isSurfaceLandTerrain(grid.terrainId[idx]);
       if (grid.islandMiasma[idx] >= 0.35 && isLand) {
         newlyCleared++;
       }
@@ -129,8 +180,7 @@ function clearMiasmaBurst(
 
   let totalReclaimed = 0;
   for (let i = 0; i < grid.islandMiasma.length; i++) {
-    const t = grid.terrainId[i];
-    if (t >= TerrainId.SHOALS_BEACH && t <= TerrainId.CLIFF_ROCK && grid.islandMiasma[i] < 0.35) {
+    if (isSurfaceLandTerrain(grid.terrainId[i]) && grid.islandMiasma[i] < 0.35) {
       totalReclaimed++;
     }
   }
@@ -139,7 +189,7 @@ function clearMiasmaBurst(
     state.world.totalLandTiles > 0
       ? Math.min(100, (totalReclaimed / state.world.totalLandTiles) * 100)
       : 100;
-  grid.fogVersion++;
+  grid.miasmaVersion++;
   return newlyCleared;
 }
 
@@ -168,12 +218,20 @@ export function cleanseShrine(
     return { ok: false, reason: 'already_done_today' };
   }
 
-  const idx = state.world.tileIndex(sh.tx, sh.ty);
-  const reachable =
-    state.world.grid.islandMiasma[idx] < 0.35 ||
-    state.world.isWithinSafeHavenChain(sh.tx, sh.ty, 4.5);
-  if (!reachable) {
-    return { ok: false, reason: 'in_fog' };
+  if (sh.layer === 1) {
+    // Subterranean Deepheart Crystal Sanctum requires cave portal access or discovery
+    const reachableCave = sh.discovered || state.discoveredPortalsCount > 0;
+    if (!reachableCave) {
+      return { ok: false, reason: 'portal_undiscovered' };
+    }
+  } else {
+    const idx = state.world.tileIndex(sh.tx, sh.ty);
+    const reachable =
+      state.world.grid.islandMiasma[idx] < 0.35 ||
+      state.world.isWithinSafeHavenChain(sh.tx, sh.ty, SHRINE_DISCOVERY_BASE_RADIUS);
+    if (!reachable) {
+      return { ok: false, reason: 'in_fog' };
+    }
   }
 
   if (!spendResources(state.wallet, def.cleanseCost)) {
@@ -188,7 +246,17 @@ export function cleanseShrine(
     state.ferryPierRestored = true;
   }
 
-  const newlyCleared = clearMiasmaBurst(state, sh.tx, sh.ty, def.fogPushRadius);
+  let newlyCleared = 0;
+  if (sh.layer === 1) {
+    if (shrineId === 'deepheart_sanctum') {
+      state.deepheartCleansed = true;
+      state.buffs.deepheartShieldToday = true;
+    }
+    recomputeCavernLightField(state, content);
+    state.world.markCavernDirty(sh.tx, sh.ty);
+  } else {
+    newlyCleared = clearMiasmaBurst(state, sh.tx, sh.ty, def.fogPushRadius);
+  }
 
   let rescuedVillagerId: number | undefined;
   if (def.rescuesVillagerId !== null) {
@@ -237,6 +305,7 @@ export function cleanseShrine(
     ty: sh.ty,
     rescuedVillagerId,
     unlockedPetId: def.unlocksPetId ?? undefined,
+    layer: sh.layer,
   });
 
   evaluateReclamationTier(state, content, bus);
@@ -277,7 +346,7 @@ export function useShrineBlessing(
     case 'forgotten_wishing_well':
       for (const crop of state.crops.values()) {
         if (!crop.wateredToday) {
-          waterCropTile(state, bus, crop.tx, crop.ty);
+          waterCropTile(state, bus, crop.tx, crop.ty, undefined, crop.layer);
         }
       }
       break;
@@ -303,7 +372,7 @@ export function useShrineBlessing(
       break;
     case 'sunken_lighthouse_cape': {
       state.world.grid.seaFogCurr.fill(0);
-      state.world.grid.fogVersion++;
+      state.world.grid.seaFogVersion++;
       state.cabinWarmth = Math.min(state.cabinMaxWarmth, state.cabinWarmth + 10);
       for (const b of state.buildings.values()) {
         const def = content.buildings.get(b.defId);
@@ -313,6 +382,12 @@ export function useShrineBlessing(
       }
       state.wardFieldDirty = true;
       state.lightsDirty = true;
+      break;
+    }
+    case 'deepheart_sanctum': {
+      state.wallet.witchstone += 2;
+      state.buffs.deepheartShieldToday = true;
+      state.cabinWarmth = Math.min(state.cabinMaxWarmth, state.cabinWarmth + 10);
       break;
     }
   }
@@ -347,6 +422,7 @@ export function lightGrandLighthouse(
   const capeReclaimed = state.world.grid.islandMiasma[capeIdx] < 0.35;
   const cleansedSix = countCleansedBiomeShrines(state, content);
 
+  // Preserves exact 6-Surface-Shrine / 80%-Reclaimed Grand Harbor Lighthouse requirement!
   if (!capeReclaimed || (cleansedSix < 6 && state.reclaimedPct < 80)) {
     return { ok: false, reason: 'lighthouse_requirements_unmet' };
   }
@@ -383,6 +459,7 @@ export function lightGrandLighthouse(
       ty,
       width: lhDef.size[0],
       height: lhDef.size[1],
+      layer: 0,
       level: 1,
       hp: lhDef.maxHp,
       maxHp: lhDef.maxHp,
@@ -396,7 +473,7 @@ export function lightGrandLighthouse(
       assignedVillagerIds: [],
     };
     state.buildings.set(id, lhEntity);
-    state.world.updateMoveCostAt(cape.tx, cape.ty, MOVE_COST_BUILDING_BREACH);
+    state.world.updateMoveCostOnLayer(cape.tx, cape.ty, 0, MOVE_COST_BUILDING_BREACH);
     state.world.markChunkDirty(cape.tx, cape.ty, DIRTY_TERRAIN | DIRTY_NAV | DIRTY_FOG);
   }
 
@@ -404,8 +481,7 @@ export function lightGrandLighthouse(
   const grid = state.world.grid;
   let newlyCleared = 0;
   for (let i = 0; i < grid.islandMiasma.length; i++) {
-    const t = grid.terrainId[i];
-    const isLand = t >= TerrainId.SHOALS_BEACH && t <= TerrainId.CLIFF_ROCK;
+    const isLand = isSurfaceLandTerrain(grid.terrainId[i]);
     if (isLand && grid.islandMiasma[i] >= 0.35) {
       newlyCleared++;
     }
@@ -419,13 +495,16 @@ export function lightGrandLighthouse(
   for (let i = 0; i < grid.chunkDirty.length; i++) {
     grid.chunkDirty[i] |= DIRTY_TERRAIN | DIRTY_FOG;
   }
-  grid.fogVersion++;
+  grid.miasmaVersion++;
+  grid.seaFogVersion++;
 
   state.world.reclaimedLandTiles = state.world.totalLandTiles;
   state.reclaimedPct = 100;
 
   for (const sh of state.shrines.values()) {
-    sh.discovered = true;
+    if (sh.layer === 0) {
+      sh.discovered = true;
+    }
   }
 
   state.wardFieldDirty = true;

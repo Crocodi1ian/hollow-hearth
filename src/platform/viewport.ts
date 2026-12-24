@@ -1,3 +1,4 @@
+import type { RenderQualityPreset } from '../core/types.ts';
 import type {
   LayoutTier,
   QualityTier,
@@ -98,8 +99,7 @@ export function computeCanvasBudget(
 }
 
 /**
- * Classifies the host viewport into one of the exact 5 OLED device profiles
- * (6 LayoutTiers) per Master Spec §7.1:
+ * Classifies the host viewport into all 6 Multi-OLED LayoutTiers:
  * - mobile-compact-landscape (h < 560 && w >= 560)
  * - mobile-portrait ((w < 900 && h >= 560) || w < 560)
  * - ultrawide-32-9 (w >= 2400 && w / h > 2.0, 1920px safe zone)
@@ -187,17 +187,58 @@ export function computeHudInsetX(profile: ViewportProfile): number {
   return 12;
 }
 
+function resolveHardwareConcurrency(hardwareConcurrency?: number): number {
+  if (typeof hardwareConcurrency === 'number' && Number.isFinite(hardwareConcurrency)) {
+    return Math.max(1, Math.floor(hardwareConcurrency));
+  }
+  if (typeof navigator !== 'undefined' && typeof navigator.hardwareConcurrency === 'number') {
+    return Math.max(1, Math.floor(navigator.hardwareConcurrency));
+  }
+  return 4;
+}
+
 export function detectDefaultQualityTier(
   profile: ViewportProfile,
   hardwareConcurrency?: number,
 ): QualityTier {
-  const cores =
-    typeof hardwareConcurrency === 'number' && Number.isFinite(hardwareConcurrency)
-      ? hardwareConcurrency
-      : typeof navigator !== 'undefined' && typeof navigator.hardwareConcurrency === 'number'
-        ? navigator.hardwareConcurrency
-        : 4;
+  const cores = resolveHardwareConcurrency(hardwareConcurrency);
   return !profile.isCompact && cores >= 4 ? 'desktop-rich' : 'mobile-crisp';
+}
+
+/**
+ * Recommends a default Rev 4.0 3D RenderQualityPreset (`ultra` | `high` | `balanced` | `battery`)
+ * from the active Multi-OLED viewport profile and CPU core count.
+ */
+export function detectDefaultRenderQuality(
+  profile: ViewportProfile,
+  hardwareConcurrency?: number,
+): RenderQualityPreset {
+  const cores = resolveHardwareConcurrency(hardwareConcurrency);
+
+  if (profile.isCompact) {
+    // Phones & compact mobile OLEDs: favor smooth 60 FPS and thermals
+    return cores >= 6 ? 'balanced' : 'battery';
+  }
+
+  if (profile.layoutTier === 'touch-laptop') {
+    if (cores >= 8) return 'high';
+    if (cores >= 4) return 'balanced';
+    return 'battery';
+  }
+
+  // Desktop standard, 32:9 ultrawide OLED, and 4K OLED TV
+  if (cores >= 12) return 'ultra';
+  if (cores >= 6) return 'high';
+  if (cores >= 4) return 'balanced';
+  return 'battery';
+}
+
+export function renderQualityToLegacyTier(preset: RenderQualityPreset): QualityTier {
+  return preset === 'ultra' || preset === 'high' ? 'desktop-rich' : 'mobile-crisp';
+}
+
+export function legacyTierToRenderQuality(tier: QualityTier): RenderQualityPreset {
+  return tier === 'desktop-rich' ? 'high' : 'balanced';
 }
 
 function parseCssPx(raw: string | null | undefined): number {
@@ -248,5 +289,116 @@ export function readSafeAreaInsets(doc?: Document | null): SafeAreaInsets {
     return insets;
   } catch {
     return ZERO_SAFE_AREA;
+  }
+}
+
+export interface ViewportManagerOptions {
+  readonly uiScalePref?: UiScalePref;
+  readonly getMetrics?: () => {
+    readonly cssWidth: number;
+    readonly cssHeight: number;
+    readonly dpr: number;
+    readonly isCoarsePointer: boolean;
+  };
+  readonly readSafeArea?: () => SafeAreaInsets;
+}
+
+function readBrowserMetrics(): {
+  readonly cssWidth: number;
+  readonly cssHeight: number;
+  readonly dpr: number;
+  readonly isCoarsePointer: boolean;
+} {
+  const cssWidth = typeof window !== 'undefined' ? window.innerWidth : 1280;
+  const cssHeight = typeof window !== 'undefined' ? window.innerHeight : 800;
+  const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+  let isCoarsePointer = false;
+  try {
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      isCoarsePointer = window.matchMedia('(pointer: coarse)').matches;
+    }
+  } catch {
+    isCoarsePointer = false;
+  }
+  return { cssWidth, cssHeight, dpr, isCoarsePointer };
+}
+
+/**
+ * Stateful Multi-OLED ViewportManager that caches safe-area insets and only probes
+ * CSS `env(safe-area-inset-*)` on explicit layout/orientation updates — eliminating
+ * DOM probe reflows during steady-state `getProfile()` reads.
+ */
+export class ViewportManager {
+  private readonly getMetrics: () => {
+    readonly cssWidth: number;
+    readonly cssHeight: number;
+    readonly dpr: number;
+    readonly isCoarsePointer: boolean;
+  };
+  private readonly readSafeAreaFn: () => SafeAreaInsets;
+  private readonly listeners = new Set<(profile: ViewportProfile) => void>();
+
+  private uiScalePref: UiScalePref;
+  private touchActive = false;
+  private cachedSafeArea: SafeAreaInsets;
+  private cachedProfile: ViewportProfile;
+
+  constructor(options?: ViewportManagerOptions) {
+    this.getMetrics = options?.getMetrics ?? readBrowserMetrics;
+    this.readSafeAreaFn = options?.readSafeArea ?? (() => readSafeAreaInsets());
+    this.uiScalePref = options?.uiScalePref ?? 'auto';
+    this.cachedSafeArea = this.readSafeAreaFn();
+    this.cachedProfile = this.computeProfile();
+  }
+
+  getProfile(): ViewportProfile {
+    return this.cachedProfile;
+  }
+
+  getRecommendedRenderQuality(hardwareConcurrency?: number): RenderQualityPreset {
+    return detectDefaultRenderQuality(this.cachedProfile, hardwareConcurrency);
+  }
+
+  setUiScalePref(pref: UiScalePref): ViewportProfile {
+    if (this.uiScalePref === pref) return this.cachedProfile;
+    this.uiScalePref = pref;
+    return this.refresh(false);
+  }
+
+  setTouchActive(active: boolean): ViewportProfile {
+    if (this.touchActive === active) return this.cachedProfile;
+    this.touchActive = active;
+    return this.refresh(false);
+  }
+
+  refresh(reprobeSafeArea = true): ViewportProfile {
+    if (reprobeSafeArea) {
+      this.cachedSafeArea = this.readSafeAreaFn();
+    }
+    this.cachedProfile = this.computeProfile();
+    for (const cb of this.listeners) {
+      cb(this.cachedProfile);
+    }
+    return this.cachedProfile;
+  }
+
+  subscribe(cb: (profile: ViewportProfile) => void): () => void {
+    this.listeners.add(cb);
+    return () => {
+      this.listeners.delete(cb);
+    };
+  }
+
+  private computeProfile(): ViewportProfile {
+    const metrics = this.getMetrics();
+    return classifyViewport({
+      cssWidth: metrics.cssWidth,
+      cssHeight: metrics.cssHeight,
+      dpr: metrics.dpr,
+      uiScalePref: this.uiScalePref,
+      safeArea: this.cachedSafeArea,
+      isCoarsePointer: metrics.isCoarsePointer,
+      isTouchActive: this.touchActive,
+    });
   }
 }

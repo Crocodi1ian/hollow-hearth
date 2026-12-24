@@ -22,6 +22,8 @@ export interface RecipeDef {
   readonly clearsSpooked: boolean;
   readonly overbrightNights: number;
   readonly triggersFestival: boolean;
+  readonly stormShieldDays?: number;
+  readonly crystalLensBonus?: number;
   readonly description: string;
 }
 
@@ -43,6 +45,8 @@ export const RECIPE_DEF_SCHEMA: SchemaValidator<RecipeDef> = s.object({
   clearsSpooked: s.boolean(),
   overbrightNights: s.int({ min: 0, max: 10 }),
   triggersFestival: s.boolean(),
+  stormShieldDays: s.optional(s.int({ min: 0, max: 10 })),
+  crystalLensBonus: s.optional(s.int({ min: 0, max: 8 })),
   description: s.string({ minLength: 1 }),
 });
 
@@ -136,5 +140,37 @@ export const RECIPE_DEFS: readonly RecipeDef[] = [
     overbrightNights: 0,
     triggersFestival: true,
     description: 'Hosts a peaceful Lantern Festival tonight: zero raids, 2x friendship bonds & a bonus Ferry visitor!',
+  },
+  {
+    id: 'frostward_tea',
+    label: 'Spiced Frostward Tea',
+    icon: '🫖',
+    stationBuildingId: 'cabin_hearth',
+    inputs: { frostleaf_mint: 1, cinder_apple: 1 },
+    outputResourceId: 'frostward_tea',
+    outputAmount: 1,
+    warmthDelta: 30,
+    moraleDelta: 15,
+    clearsSpooked: false,
+    overbrightNights: 0,
+    triggersFestival: false,
+    stormShieldDays: 2,
+    description: 'Protects villagers from frost and thunderstorm chill for 2 days & grants +15 morale.',
+  },
+  {
+    id: 'crystal_lens',
+    label: 'Cavern Crystal Lens',
+    icon: '🔷',
+    stationBuildingId: 'lantern_workshop',
+    inputs: { witchstone: 2, glowcap_mushroom: 2 },
+    outputResourceId: 'crystal_lens',
+    outputAmount: 1,
+    warmthDelta: 0,
+    moraleDelta: 0,
+    clearsSpooked: false,
+    overbrightNights: 2,
+    triggersFestival: false,
+    crystalLensBonus: 2,
+    description: 'Upgrades a Hearth Beacon or Lantern Spire to pierce Mist & Thunderstorm fog penalties (+2 light range).',
   },
 ];

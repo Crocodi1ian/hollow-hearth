@@ -20,7 +20,8 @@ for (let i = 0; i < GRAD_COUNT; i++) {
 }
 
 /**
- * Pure TypeScript 2D OpenSimplex2S (SuperSimplex) noise with FBM and domain warping.
+ * Pure TypeScript 2D OpenSimplex2S (SuperSimplex) noise with FBM, domain warping,
+ * and Ridged Multifractal mountain synthesis.
  * C3-continuous across simplex boundaries with zero runtime heap allocations during sampling.
  */
 export class OpenSimplex2S {
@@ -131,6 +132,57 @@ export class OpenSimplex2S {
     const wx = this.fbm2D(x * warpFreq + 5.2, y * warpFreq + 1.3, 2, 2.0, 0.5) * warpAmp;
     const wy = this.fbm2D(x * warpFreq - 9.1, y * warpFreq + 7.4, 2, 2.0, 0.5) * warpAmp;
     return this.fbm2D((x + wx) * baseFreq, (y + wy) * baseFreq, octaves, lacunarity, persistence);
+  }
+
+  /**
+   * Musgrave Ridged Multifractal in [0, 1] for crisp stratified Obsidian Mountain spines
+   * and dramatic jagged highland crests.
+   */
+  ridged2D(
+    x: number,
+    y: number,
+    octaves = 4,
+    lacunarity = 2.05,
+    persistence = 0.5,
+    gain = 2.0,
+  ): number {
+    let sum = 0;
+    let amp = 1;
+    let freq = 1;
+    let weight = 1;
+    let maxAmp = 0;
+
+    for (let o = 0; o < octaves; o++) {
+      let signal = 1 - Math.abs(this.noise2D(x * freq + o * 37.1, y * freq - o * 23.9));
+      signal = signal * signal * weight;
+      weight = signal * gain;
+      if (weight > 1) weight = 1;
+      else if (weight < 0) weight = 0;
+
+      sum += signal * amp;
+      maxAmp += amp;
+      freq *= lacunarity;
+      amp *= persistence;
+    }
+
+    const v = maxAmp > 0 ? sum / maxAmp : 0;
+    return v < 0 ? 0 : v > 1 ? 1 : v;
+  }
+
+  /** Domain-warped Ridged Multifractal in [0, 1] for sinuous mountain ridges. */
+  warpedRidged2D(
+    x: number,
+    y: number,
+    baseFreq: number,
+    warpFreq: number,
+    warpAmp: number,
+    octaves = 4,
+    lacunarity = 2.05,
+    persistence = 0.5,
+  ): number {
+    const wx = this.fbm2D(x * warpFreq - 4.7, y * warpFreq + 8.3, 2, 2.0, 0.5) * warpAmp;
+    const wy = this.fbm2D(x * warpFreq + 11.4, y * warpFreq - 3.6, 2, 2.0, 0.5) * warpAmp;
+    return this.ridged2D((x + wx) * baseFreq, (y + wy) * baseFreq, octaves, lacunarity, persistence);
   }
 }
 

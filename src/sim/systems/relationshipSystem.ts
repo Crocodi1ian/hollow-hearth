@@ -7,8 +7,9 @@ import type {
   EntityId,
   ResourceId,
   SpeechTopic,
+  WorldLayer,
 } from '../../core/types.ts';
-import type { CozyFavor, SimState, VillagerEntity } from '../state.ts';
+import type { CozyFavor, SimState, VillagerEntity } from '../types.ts';
 
 const NEARBY_BUFFER = new Int32Array(32);
 
@@ -57,6 +58,33 @@ const FAVOR_TEMPLATES: readonly Omit<CozyFavor, 'progress'>[] = [
   },
 ];
 
+const REV4_FAVOR_TEMPLATES: readonly Omit<CozyFavor, 'progress'>[] = [
+  {
+    id: 'favor_bridge',
+    kind: 'place_building',
+    targetId: 'timber_bridge',
+    requiredCount: 1,
+    rewardEmbers: 18,
+    rewardFriendship: 30,
+  },
+  {
+    id: 'favor_cavern_lantern',
+    kind: 'place_building',
+    targetId: 'cavern_lantern',
+    requiredCount: 1,
+    rewardEmbers: 24,
+    rewardFriendship: 35,
+  },
+  {
+    id: 'favor_glowcaps',
+    kind: 'harvest_crop',
+    targetId: 'glowcap_mushroom',
+    requiredCount: 2,
+    rewardEmbers: 26,
+    rewardFriendship: 35,
+  },
+];
+
 export function getVillagerHearts(villager: Pick<VillagerEntity, 'playerFriendship'>): number {
   return Math.floor(Math.max(0, Math.min(500, villager.playerFriendship)) / 100);
 }
@@ -70,7 +98,7 @@ export function getBondTier(score: number): BondTier {
 
 export function hasGoodCompanyAura(state: SimState, villager: VillagerEntity): boolean {
   for (const other of state.villagers.values()) {
-    if (other.id === villager.id || other.indoors) continue;
+    if (other.id === villager.id || other.indoors || other.layer !== villager.layer) continue;
     if ((villager.bonds[other.id] ?? 0) < 55) continue;
     const dx = other.x - villager.x;
     const dy = other.y - villager.y;
@@ -153,6 +181,10 @@ export function generateCozyFavor(state: SimState, villager: VillagerEntity): Co
       rewardEmbers: 22,
       rewardFriendship: 30,
     };
+  }
+  if (state.discoveredPortalsCount > 0 && state.reclamationTier >= 1 && state.rngSim.chance(0.25)) {
+    const rev4Tmpl = state.rngSim.pick(REV4_FAVOR_TEMPLATES);
+    return { ...rev4Tmpl, progress: 0 };
   }
   const tmpl = state.rngSim.pick(FAVOR_TEMPLATES);
   return {
@@ -251,14 +283,23 @@ export function giftVillager(
   v.giftedToday = true;
 
   const favorite = v.favoriteGift === resourceId;
-  const pts = favorite ? 25 : Math.max(12, resDef.giftBasePoints);
+  const isTea = resourceId === 'frostward_tea';
+  const isStormOrFrost =
+    state.weather.current === 'thunderstorm' || state.weather.current === 'moonlit_frost';
 
-  if (favorite || resourceId === 'ghostberry_jam') {
+  let pts = favorite ? 25 : Math.max(12, resDef.giftBasePoints);
+  if (isTea) {
+    pts = Math.max(pts, isStormOrFrost ? 24 : 20);
+    v.warmth = Math.min(100, v.warmth + 20);
+    v.rest = Math.min(100, v.rest + 10);
+  }
+
+  if (favorite || resourceId === 'ghostberry_jam' || isTea) {
     v.spookedTimer = 0;
     if (v.mood === 'spooked') v.mood = 'cozy';
   }
-  v.social = Math.min(100, v.social + (favorite ? 20 : 12));
-  v.speechTopic = favorite ? 'bond_up' : 'cider';
+  v.social = Math.min(100, v.social + (favorite || isTea ? 20 : 12));
+  v.speechTopic = favorite || isTea ? 'bond_up' : 'cider';
   v.speechTimer = 4.0;
 
   if (v.activeFavor && v.activeFavor.kind === 'gift_item' && v.activeFavor.targetId === resourceId) {
@@ -351,11 +392,12 @@ function hasPropNear(
   state: SimState,
   x: number,
   y: number,
+  layer: WorldLayer,
   radiusSq: number,
   predicate: (defId: string, level: number) => boolean,
 ): boolean {
   for (const b of state.buildings.values()) {
-    if (b.ruined) continue;
+    if (b.ruined || b.layer !== layer) continue;
     if (!predicate(b.defId, b.level)) continue;
     const dx = b.tx + b.width * 0.5 - x;
     const dy = b.ty + b.height * 0.5 - y;
@@ -372,6 +414,11 @@ export function stepRelationships1Hz(
 ): void {
   if (state.phase === 'dawn_summary') return;
 
+  const isRainOrStorm =
+    state.weather.current === 'autumn_drizzle' ||
+    state.weather.current === 'thunderstorm' ||
+    state.weather.rainIntensity >= 0.3;
+
   for (const v of state.villagers.values()) {
     if (v.speechTimer > 0) {
       v.speechTimer = Math.max(0, v.speechTimer - 1);
@@ -379,9 +426,52 @@ export function stepRelationships1Hz(
         v.speechTopic = null;
       }
     }
+    // Cozy hearth-gathering lift for villagers sheltering indoors or inside caves during rain/storms
+    if (isRainOrStorm && (v.indoors || v.shelteredInCave)) {
+      v.social = Math.min(100, v.social + 0.5);
+      v.warmth = Math.min(100, v.warmth + 0.5);
+    }
   }
 
   if (state.villagers.size < 2) return;
+
+  // Indoor/cave storm-shelter hearth gathering bonds during rain/storms
+  if (isRainOrStorm) {
+    const sheltered = Array.from(state.villagers.values()).filter(
+      (v) => v.indoors || v.shelteredInCave,
+    );
+    for (let i = 0; i < sheltered.length; i++) {
+      const a = sheltered[i];
+      for (let j = i + 1; j < sheltered.length; j++) {
+        const b = sheltered[j];
+        const sameShelter =
+          (a.shelteredInCave && b.shelteredInCave) ||
+          (a.indoors && b.indoors && a.homeId === b.homeId);
+        if (!sameShelter) continue;
+        a.social = Math.min(100, a.social + 1.0);
+        b.social = Math.min(100, b.social + 1.0);
+        if (a.speechTimer === 0 && b.speechTimer === 0 && state.rngSim.chance(0.25)) {
+          const bondGain = state.buffs.frostwardDaysLeft > 0 ? 2 : 1;
+          const { newTier } = adjustVillagerBond(a, b, bondGain);
+          a.speechTopic = 'cider';
+          b.speechTopic = newTier ? 'bond_up' : 'cider';
+          a.speechTimer = 4;
+          b.speechTimer = 4;
+          if (newTier === 'hearthmate') state.cozinessDirty = true;
+          state.uiRevision++;
+          bus.emit('villager:socialized', {
+            aId: a.id,
+            bId: b.id,
+            topic: 'cider',
+            bondDelta: bondGain,
+            newTier,
+            wx: (a.x + b.x) * 0.5,
+            wy: (a.y + b.y) * 0.5,
+          });
+        }
+      }
+    }
+  }
 
   const useHash = spatialHash.count > 0;
   const allVillagers = useHash ? null : Array.from(state.villagers.values());
@@ -391,11 +481,18 @@ export function stepRelationships1Hz(
 
     let neighborCount = 0;
     if (useHash) {
-      neighborCount = spatialHash.queryRadius(a.x, a.y, 4.5, AGENT_FLAG_VILLAGER, NEARBY_BUFFER);
+      neighborCount = spatialHash.queryRadius(
+        a.x,
+        a.y,
+        4.5,
+        AGENT_FLAG_VILLAGER,
+        NEARBY_BUFFER,
+        a.layer,
+      );
     }
 
     const processPair = (b: VillagerEntity): void => {
-      if (b.id <= a.id || b.indoors) return;
+      if (b.id <= a.id || b.indoors || b.layer !== a.layer) return;
       const dx = b.x - a.x;
       const dy = b.y - a.y;
       if (dx * dx + dy * dy > 20.25) return; // 4.5^2
@@ -436,10 +533,16 @@ export function stepRelationships1Hz(
       if (state.isLanternNight || state.buffs.festivalActiveTonight) {
         delta *= 2;
       }
-      if (hasPropNear(state, midX, midY, 9, (id) => id === 'autumn_bench')) {
+      if (state.buffs.frostwardDaysLeft > 0) {
+        delta *= 1.2;
+      }
+      if (hasPropNear(state, midX, midY, a.layer, 9, (id) => id === 'autumn_bench')) {
         delta *= 1.25;
       }
-      if (hasPropNear(state, midX, midY, 36, (id, lvl) => id === 'hearth_bakery' && lvl >= 2)) {
+      if (
+        a.layer === 0 &&
+        hasPropNear(state, midX, midY, 0, 36, (id, lvl) => id === 'hearth_bakery' && lvl >= 2)
+      ) {
         delta *= 1.2;
       }
       if (

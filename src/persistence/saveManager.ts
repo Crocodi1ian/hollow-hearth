@@ -1,19 +1,22 @@
 import type { ContentRegistries } from '../content/registry.ts';
 import type { IStorageAdapter } from '../platform/types.ts';
-import type { SimState } from '../sim/state.ts';
+import type { SimState } from '../sim/types.ts';
 import type { WorldGeneratorFn, WorldStateFactoryFn } from '../world/types.ts';
 import {
-  encodeStateToV3Payload,
+  encodeStateToV4Payload,
   exportSaveCodeAsync,
   importSaveCodeAsync,
   parseAnySaveJson,
+  type MigratedSourceVersion,
 } from './codec.ts';
 import {
   LEGACY_BACKUP_KEY,
   LEGACY_SAVE_KEY_V1,
   LEGACY_SAVE_KEY_V2,
   SAVE_BACKUP_KEY_V3,
+  SAVE_BACKUP_KEY_V4,
   SAVE_KEY_V3,
+  SAVE_KEY_V4,
 } from './schema.ts';
 
 function looksLikeSavePayload(raw: string | null): boolean {
@@ -23,11 +26,11 @@ function looksLikeSavePayload(raw: string | null): boolean {
 }
 
 /**
- * Headless save manager operating strictly through IStorageAdapter.
- * Maintains a two-slot active + backup ring for v3 saves, transparently
- * auto-migrates legacy v2/v1 keys on boot with an archival safety backup,
- * and ensures clearActive() also removes legacy keys so Reset Homestead
- * never re-migrates on reload.
+ * Headless Rev 4.0 save manager operating strictly through IStorageAdapter.
+ * Maintains a crash-safe two-slot active + backup ring for v4 saves, transparently
+ * auto-migrates legacy v3/v2/v1 keys on boot with an archival safety backup,
+ * and ensures clearActive() removes v4, v3, v2, and v1 slots so Reset Homestead
+ * never resurrects an older save on next boot.
  */
 export class SaveManager {
   constructor(
@@ -39,30 +42,30 @@ export class SaveManager {
 
   async saveActive(state: SimState): Promise<boolean> {
     try {
-      const payload = encodeStateToV3Payload(state);
+      const payload = encodeStateToV4Payload(state);
       const serialized = JSON.stringify(payload);
 
       // Rotate previous active slot into backup ring before overwriting active
       try {
-        const previousActive = await this.storage.read(SAVE_KEY_V3);
+        const previousActive = await this.storage.read(SAVE_KEY_V4);
         if (looksLikeSavePayload(previousActive)) {
-          await this.storage.write(SAVE_BACKUP_KEY_V3, previousActive!);
+          await this.storage.write(SAVE_BACKUP_KEY_V4, previousActive!);
         }
       } catch {
         // Best-effort backup rotation; continue saving active slot
       }
 
-      await this.storage.write(SAVE_KEY_V3, serialized);
+      await this.storage.write(SAVE_KEY_V4, serialized);
       return true;
     } catch {
       return false;
     }
   }
 
-  async loadActive(): Promise<{ state: SimState; migratedFrom?: 1 | 2 } | null> {
-    // 1. Primary v3 active slot
+  async loadActive(): Promise<{ state: SimState; migratedFrom?: MigratedSourceVersion } | null> {
+    // 1. Primary v4 active slot
     try {
-      const rawActive = await this.storage.read(SAVE_KEY_V3);
+      const rawActive = await this.storage.read(SAVE_KEY_V4);
       if (rawActive !== null) {
         const parsed = parseAnySaveJson(
           rawActive,
@@ -76,9 +79,9 @@ export class SaveManager {
       // Fall through to backup slot
     }
 
-    // 2. Backup v3 ring slot (crash-safe recovery)
+    // 2. Backup v4 ring slot (crash-safe recovery)
     try {
-      const rawBackup = await this.storage.read(SAVE_BACKUP_KEY_V3);
+      const rawBackup = await this.storage.read(SAVE_BACKUP_KEY_V4);
       if (rawBackup !== null) {
         const parsed = parseAnySaveJson(
           rawBackup,
@@ -89,10 +92,30 @@ export class SaveManager {
         if (parsed) return parsed;
       }
     } catch {
-      // Fall through to legacy migration
+      // Fall through to v3/v2/v1 auto-migration
     }
 
-    // 3. Auto-migrate legacy v2 key on boot (sync store first, then async fallback)
+    // 3. Auto-migrate Rev 3.0 active & backup slots on boot
+    for (const v3Key of [SAVE_KEY_V3, SAVE_BACKUP_KEY_V3]) {
+      const rawV3 = await this.readLegacyKeySafe(v3Key);
+      if (rawV3 !== null) {
+        const migrated = parseAnySaveJson(
+          rawV3,
+          this.content,
+          this.generateWorld,
+          this.createWorld,
+        );
+        if (migrated) {
+          await this.backupLegacyAndPersistMigrated(rawV3, migrated.state);
+          return {
+            state: migrated.state,
+            migratedFrom: migrated.migratedFrom ?? 3,
+          };
+        }
+      }
+    }
+
+    // 4. Auto-migrate legacy v2 key on boot
     const legacyV2Raw = await this.readLegacyKeySafe(LEGACY_SAVE_KEY_V2);
     if (legacyV2Raw !== null) {
       const migrated = parseAnySaveJson(
@@ -110,7 +133,7 @@ export class SaveManager {
       }
     }
 
-    // 4. Auto-migrate legacy v1 key on boot
+    // 5. Auto-migrate legacy v1 key on boot
     const legacyV1Raw = await this.readLegacyKeySafe(LEGACY_SAVE_KEY_V1);
     if (legacyV1Raw !== null) {
       const migrated = parseAnySaveJson(
@@ -132,15 +155,12 @@ export class SaveManager {
   }
 
   async hasActiveSave(): Promise<boolean> {
-    try {
-      if (looksLikeSavePayload(await this.storage.read(SAVE_KEY_V3))) return true;
-    } catch {
-      // Continue probing
-    }
-    try {
-      if (looksLikeSavePayload(await this.storage.read(SAVE_BACKUP_KEY_V3))) return true;
-    } catch {
-      // Continue probing
+    for (const key of [SAVE_KEY_V4, SAVE_BACKUP_KEY_V4, SAVE_KEY_V3, SAVE_BACKUP_KEY_V3]) {
+      try {
+        if (looksLikeSavePayload(await this.storage.read(key))) return true;
+      } catch {
+        // Continue probing
+      }
     }
     if (looksLikeSavePayload(await this.readLegacyKeySafe(LEGACY_SAVE_KEY_V2))) return true;
     if (looksLikeSavePayload(await this.readLegacyKeySafe(LEGACY_SAVE_KEY_V1))) return true;
@@ -148,40 +168,34 @@ export class SaveManager {
   }
 
   /**
-   * Clears v3 active & backup slots AND removes legacy v2/v1 keys so
+   * Clears v4 & v3 active/backup slots AND removes legacy v2/v1 keys so
    * Reset Homestead never resurrects an old save on next boot.
    * Archival `hollow_hearth_legacy_backup` is intentionally preserved.
    */
   async clearActive(): Promise<void> {
-    try {
-      await this.storage.remove(SAVE_KEY_V3);
-    } catch {
-      // Ignore storage errors
+    const asyncKeys = [
+      SAVE_KEY_V4,
+      SAVE_BACKUP_KEY_V4,
+      SAVE_KEY_V3,
+      SAVE_BACKUP_KEY_V3,
+      LEGACY_SAVE_KEY_V2,
+      LEGACY_SAVE_KEY_V1,
+    ];
+    for (const key of asyncKeys) {
+      try {
+        await this.storage.remove(key);
+      } catch {
+        // Ignore storage errors
+      }
     }
-    try {
-      await this.storage.remove(SAVE_BACKUP_KEY_V3);
-    } catch {
-      // Ignore storage errors
-    }
-    try {
-      this.storage.removeLegacySync(LEGACY_SAVE_KEY_V2);
-    } catch {
-      // Ignore storage errors
-    }
-    try {
-      this.storage.removeLegacySync(LEGACY_SAVE_KEY_V1);
-    } catch {
-      // Ignore storage errors
-    }
-    try {
-      await this.storage.remove(LEGACY_SAVE_KEY_V2);
-    } catch {
-      // Ignore storage errors
-    }
-    try {
-      await this.storage.remove(LEGACY_SAVE_KEY_V1);
-    } catch {
-      // Ignore storage errors
+
+    const syncKeys = [SAVE_KEY_V3, SAVE_BACKUP_KEY_V3, LEGACY_SAVE_KEY_V2, LEGACY_SAVE_KEY_V1];
+    for (const key of syncKeys) {
+      try {
+        this.storage.removeLegacySync(key);
+      } catch {
+        // Ignore storage errors
+      }
     }
   }
 
@@ -189,7 +203,9 @@ export class SaveManager {
     return exportSaveCodeAsync(state);
   }
 
-  async importCode(code: string): Promise<{ state: SimState; migratedFrom?: 1 | 2 } | null> {
+  async importCode(
+    code: string,
+  ): Promise<{ state: SimState; migratedFrom?: MigratedSourceVersion } | null> {
     return importSaveCodeAsync(code, this.content, this.generateWorld, this.createWorld);
   }
 

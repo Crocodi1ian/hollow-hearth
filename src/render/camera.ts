@@ -1,14 +1,29 @@
-import type { EntityId } from '../core/types.ts';
-import type { CameraViewport, ICamera2D } from '../platform/types.ts';
-import { clamp } from './palette.ts';
+import * as THREE from 'three';
+import type { EntityId, WorldLayer } from '../core/types.ts';
+import type { CameraViewport, ICamera3D, ProjectedScreenPoint } from '../platform/types.ts';
+import { clamp, clamp01, lerp, smoothstep, type TerrainHeightSamplerImpl } from './heightSampler.ts';
 
-const MIN_ZOOM_FLOOR = 14;
-const MIN_MAX_ZOOM = 116;
-const SOFT_OVERSCROLL_TILES = 2.0;
-const MIN_WORLD_CENTER_MARGIN = 2.0;
-const MAX_FLING_TILES_PER_SEC = 36;
+const FOV_DEG = 30;
+const NEAR_PLANE = 0.5;
+const FAR_PLANE = 260;
 
-type CameraLayoutMode = 'desktop' | 'portrait' | 'compact-landscape';
+const MIN_DISTANCE = 12.0;
+const MAX_DISTANCE = 58.0;
+const MIN_PITCH_DEG = 28.0;
+const MAX_PITCH_DEG = 54.0;
+const DEG2RAD = Math.PI / 180;
+
+const LAYER_TRANSITION_DURATION = 0.55;
+const MAX_FLING_TILES_PER_SEC = 40;
+const SOFT_MARGIN_TILES = 2.0;
+const TITLE_ORBIT_SPEED_RAD = 0.085;
+
+function normalizeAngle(rad: number): number {
+  let a = rad;
+  while (a > Math.PI) a -= Math.PI * 2;
+  while (a < -Math.PI) a += Math.PI * 2;
+  return a;
+}
 
 export function isCompactCameraViewport(cssWidth: number, cssHeight: number): boolean {
   return cssWidth < 900 || cssHeight < 560;
@@ -19,53 +34,153 @@ export function isCompactLandscapeViewport(cssWidth: number, cssHeight: number):
 }
 
 /**
- * Dynamic-island 2D Camera supporting 64 / 80 / 96 / 128 islands with:
- * - minZoom = 14 px/tile for sweeping island overviews
- * - exponential damped focus transitions
- * - inertial touch/trackpad fling
- * - cursor-anchored & pinch zoom
- * - smooth entity-follow mode (villager / pet)
+ * Stylized Telephoto 3D Storybook Diorama Camera (`FOV = 30°`) implementing `ICamera3D`.
+ *
+ * Features:
+ * - Exponentially damped pan, fling, zoom (`12m..58m`) with auto-coupled pitch (`28°..54°`)
+ * - Smooth orbital yaw (`orbitYawBy`, `resetOrbit`) with yaw-aligned screen dragging
+ * - Smooth entity follow-cam (villager / pet)
+ * - `0.55s` animated cutaway camera dive for `transitionToLayer` (instant when `reducedMotion`)
+ * - Live Title Screen orbital showcase mode (`setTitleShowcaseMode`)
+ * - Zero-allocation O(1) analytical heightfield ray-marching picker (`screenToWorld` / `pickWorldTile`)
  */
-export class Camera2D implements ICamera2D {
+export class DioramaCamera3D implements ICamera3D {
+  public readonly threeCamera: THREE.PerspectiveCamera;
+  private readonly heightSampler: TerrainHeightSamplerImpl;
+
   private worldWidth = 80;
   private worldHeight = 80;
   private homeX = 40;
   private homeY = 40.35;
 
+  // Ground target in headless coordinates (wx -> +X, wy -> +Z)
   private x = 40;
   private y = 40.35;
-  private zoom = 54;
-
   private targetX = 40;
   private targetY = 40.35;
-  private targetZoom = 54;
 
+  // Smoothly tracked ground elevation in meters (+Y)
+  private groundY = 2.2;
+
+  // Spherical orbital rig
+  private distance = 29;
+  private targetDistance = 29;
+  private defaultDistance = 29;
+  private yaw = 0;
+  private targetYaw = 0;
+  private pitchRad = 40 * DEG2RAD;
+
+  // Velocity & focus state
   private vx = 0;
   private vy = 0;
   private animatingFocus = false;
-
   private followState: { entityId: EntityId; kind: 'villager' | 'pet' } | null = null;
 
+  // Surface <-> Cavern cutaway dive state
+  private activeLayer: WorldLayer = 0;
+  private layerBlend = 0; // 0 = Surface, 1 = Cavern
+  private layerFromBlend = 0;
+  private targetLayerBlend = 0;
+  private layerAnimElapsed = LAYER_TRANSITION_DURATION;
+
+  // Title Showcase Orbit state
+  private titleShowcaseActive = false;
+  private titleShowcaseTime = 0;
+  private reducedMotion = false;
+
+  // Viewport
   private cssWidth = 1280;
   private cssHeight = 800;
   private isCompact = false;
-  private layoutMode: CameraLayoutMode = 'desktop';
-  private minZoom = MIN_ZOOM_FLOOR;
-  private defaultZoom = 54;
-  private maxZoom = MIN_MAX_ZOOM;
   private initialized = false;
 
-  constructor(width = 80, height = 80, homeX = width * 0.5, homeY = height * 0.5) {
+  // Micro camera shake
+  private shakeX = 0;
+  private shakeY = 0;
+  private shakeZ = 0;
+
+  // Zero-allocation scratch vectors for ray-marching & projection
+  private readonly rayOrigin = new THREE.Vector3();
+  private readonly rayDir = new THREE.Vector3();
+  private readonly unprojVec = new THREE.Vector3();
+  private readonly projVec = new THREE.Vector3();
+  private readonly cornerScratch = { wx: 0, wy: 0 };
+
+  constructor(
+    heightSampler: TerrainHeightSamplerImpl,
+    width = 80,
+    height = 80,
+    homeX = width * 0.5,
+    homeY = height * 0.5,
+  ) {
+    this.heightSampler = heightSampler;
+    this.threeCamera = new THREE.PerspectiveCamera(FOV_DEG, 16 / 10, NEAR_PLANE, FAR_PLANE);
     this.setWorldBounds(width, height, homeX, homeY);
+    this.syncThreeCamera();
+  }
+
+  public getThreeCamera(): THREE.PerspectiveCamera {
+    return this.threeCamera;
+  }
+
+  public setReducedMotion(reduced: boolean): void {
+    this.reducedMotion = reduced;
+  }
+
+  public setTitleShowcaseMode(active: boolean): void {
+    this.threeCamera.userData.titleShowcaseActive = active;
+    if (this.titleShowcaseActive === active) return;
+    this.titleShowcaseActive = active;
+    if (active) {
+      this.titleShowcaseTime = 0;
+      this.followState = null;
+      this.vx = 0;
+      this.vy = 0;
+      this.targetX = this.homeX;
+      this.targetY = this.homeY;
+      this.targetDistance = clamp(this.defaultDistance * 0.94, 21, 34);
+      if (this.reducedMotion) {
+        this.yaw = 0.42;
+        this.targetYaw = 0.42;
+      }
+      this.syncThreeCamera();
+    } else {
+      this.targetYaw = 0;
+      this.targetDistance = this.defaultDistance;
+      this.targetX = this.homeX;
+      this.targetY = this.homeY;
+      this.animatingFocus = true;
+    }
+  }
+
+  public isTitleShowcaseMode(): boolean {
+    return this.titleShowcaseActive;
+  }
+
+  public getActiveLayer(): WorldLayer {
+    return this.activeLayer;
+  }
+
+  public getLayerBlend(): number {
+    return this.layerBlend;
+  }
+
+  public setShakeOffset(dx: number, dy: number, dz: number): void {
+    this.shakeX = dx;
+    this.shakeY = dy;
+    this.shakeZ = dz;
+  }
+
+  public getTargetWorldPosition(out: THREE.Vector3): THREE.Vector3 {
+    return out.set(this.x, this.groundY, this.y);
   }
 
   public setWorldBounds(width: number, height: number, homeX: number, homeY: number): void {
     this.worldWidth = Math.max(16, Math.round(width));
     this.worldHeight = Math.max(16, Math.round(height));
-    this.homeX = clamp(homeX, 1, this.worldWidth - 1);
-    this.homeY = clamp(homeY, 1, this.worldHeight - 1);
+    this.homeX = clamp(homeX, SOFT_MARGIN_TILES, this.worldWidth - SOFT_MARGIN_TILES);
+    this.homeY = clamp(homeY, SOFT_MARGIN_TILES, this.worldHeight - SOFT_MARGIN_TILES);
 
-    this.recomputeZoomLimits();
     this.x = this.homeX;
     this.y = this.homeY;
     this.targetX = this.homeX;
@@ -74,187 +189,334 @@ export class Camera2D implements ICamera2D {
     this.vy = 0;
     this.animatingFocus = false;
     this.followState = null;
-
-    const clamped = this.clampCenterForZoom(this.x, this.y, this.zoom);
-    this.x = clamped.x;
-    this.y = clamped.y;
-    this.targetX = clamped.x;
-    this.targetY = clamped.y;
+    this.groundY = this.computeDesiredGroundY(this.x, this.y);
+    this.recomputeDefaultDistance();
+    this.distance = this.defaultDistance;
+    this.targetDistance = this.defaultDistance;
+    this.syncThreeCamera();
   }
 
   public resize(cssWidth: number, cssHeight: number, isCompact?: boolean): void {
     this.cssWidth = Math.max(1, cssWidth);
     this.cssHeight = Math.max(1, cssHeight);
+    this.isCompact = isCompact ?? isCompactCameraViewport(this.cssWidth, this.cssHeight);
 
-    const compactLandscape = isCompactLandscapeViewport(this.cssWidth, this.cssHeight);
-    const compact = isCompact ?? isCompactCameraViewport(this.cssWidth, this.cssHeight);
-    this.isCompact = compact;
+    this.threeCamera.aspect = this.cssWidth / this.cssHeight;
+    this.threeCamera.updateProjectionMatrix();
 
-    const nextLayoutMode: CameraLayoutMode = compactLandscape
-      ? 'compact-landscape'
-      : compact
-        ? 'portrait'
-        : 'desktop';
-
-    const prevDefaultZoom = this.defaultZoom;
-    this.recomputeZoomLimits();
+    const prevDefault = this.defaultDistance;
+    this.recomputeDefaultDistance();
 
     if (!this.initialized) {
       this.initialized = true;
-      this.layoutMode = nextLayoutMode;
-      this.zoom = this.defaultZoom;
-      this.targetZoom = this.defaultZoom;
-      const clamped = this.clampCenterForZoom(this.homeX, this.homeY, this.zoom);
-      this.x = clamped.x;
-      this.y = clamped.y;
-      this.targetX = clamped.x;
-      this.targetY = clamped.y;
+      this.distance = this.defaultDistance;
+      this.targetDistance = this.defaultDistance;
+    } else if (prevDefault > 0 && Math.abs(this.defaultDistance - prevDefault) / prevDefault > 0.25) {
+      const ratio = clamp(this.distance / prevDefault, 0.72, 1.35);
+      this.distance = clamp(this.defaultDistance * ratio, MIN_DISTANCE, MAX_DISTANCE);
+      this.targetDistance = this.distance;
+    }
+
+    this.syncThreeCamera();
+  }
+
+  private recomputeDefaultDistance(): void {
+    const compactLandscape = isCompactLandscapeViewport(this.cssWidth, this.cssHeight);
+    const aspect = this.cssWidth / Math.max(1, this.cssHeight);
+    if (compactLandscape) {
+      this.defaultDistance = 26.5;
+    } else if (this.isCompact) {
+      // Narrow portrait needs slightly more pullback so horizontal clearing stays readable
+      this.defaultDistance = clamp(34.0 + (0.6 - Math.min(aspect, 0.6)) * 16, 30, 42);
+    } else if (aspect >= 2.4) {
+      // 32:9 super-ultrawide diorama framing
+      this.defaultDistance = 28.0;
+    } else {
+      this.defaultDistance = 30.0;
+    }
+  }
+
+  public orbitYawBy(deltaRad: number): void {
+    if (!Number.isFinite(deltaRad)) return;
+    this.titleShowcaseActive = false;
+    this.targetYaw = normalizeAngle(this.targetYaw + deltaRad);
+    if (this.reducedMotion) {
+      this.yaw = this.targetYaw;
+      this.syncThreeCamera();
+    }
+  }
+
+  public resetOrbit(): void {
+    this.targetYaw = 0;
+    if (this.reducedMotion) {
+      this.yaw = 0;
+      this.syncThreeCamera();
+    }
+  }
+
+  public getYaw(): number {
+    return this.yaw;
+  }
+
+  public getPitch(): number {
+    return this.pitchRad;
+  }
+
+  public getDistance(): number {
+    return this.distance;
+  }
+
+  public transitionToLayer(layer: WorldLayer, portalPos?: { wx: number; wy: number }): void {
+    const prevLayer = this.activeLayer;
+    this.activeLayer = layer;
+    this.targetLayerBlend = layer === 1 ? 1 : 0;
+
+    if (portalPos) {
+      const cx = clamp(portalPos.wx, SOFT_MARGIN_TILES, this.worldWidth - SOFT_MARGIN_TILES);
+      const cy = clamp(portalPos.wy, SOFT_MARGIN_TILES, this.worldHeight - SOFT_MARGIN_TILES);
+      this.targetX = cx;
+      this.targetY = cy;
+      this.vx = 0;
+      this.vy = 0;
+      this.animatingFocus = true;
+      if (this.reducedMotion) {
+        this.x = cx;
+        this.y = cy;
+      }
+    }
+
+    if (this.reducedMotion || prevLayer === layer) {
+      this.layerBlend = this.targetLayerBlend;
+      this.layerFromBlend = this.targetLayerBlend;
+      this.layerAnimElapsed = LAYER_TRANSITION_DURATION;
+      this.groundY = this.computeDesiredGroundY(this.x, this.y);
+      this.syncThreeCamera();
       return;
     }
 
-    const defaultShiftRatio =
-      prevDefaultZoom > 0 ? Math.abs(this.defaultZoom - prevDefaultZoom) / prevDefaultZoom : 0;
-    if (nextLayoutMode !== this.layoutMode || defaultShiftRatio > 0.28) {
-      const ratio = prevDefaultZoom > 0 ? this.zoom / prevDefaultZoom : 1;
-      this.layoutMode = nextLayoutMode;
-      this.zoom = clamp(this.defaultZoom * clamp(ratio, 0.72, 1.35), this.minZoom, this.maxZoom);
-      this.targetZoom = this.zoom;
-    } else {
-      this.zoom = clamp(this.zoom, this.minZoom, this.maxZoom);
-      this.targetZoom = clamp(this.targetZoom, this.minZoom, this.maxZoom);
-    }
-
-    const cur = this.clampCenterForZoom(this.x, this.y, this.zoom);
-    this.x = cur.x;
-    this.y = cur.y;
-    const tgt = this.clampCenterForZoom(this.targetX, this.targetY, this.targetZoom);
-    this.targetX = tgt.x;
-    this.targetY = tgt.y;
-  }
-
-  private recomputeZoomLimits(): void {
-    this.minZoom = MIN_ZOOM_FLOOR;
-
-    const compactLandscape = isCompactLandscapeViewport(this.cssWidth, this.cssHeight);
-    const rawDefault = compactLandscape
-      ? clamp(Math.min(this.cssWidth / 17.5, this.cssHeight / 8.8), 36, 54)
-      : this.isCompact
-        ? clamp(this.cssWidth / 9.5, 38, 54)
-        : clamp(Math.min(this.cssWidth / 22, this.cssHeight / 13.5), 44, 78);
-
-    this.maxZoom = Math.max(MIN_MAX_ZOOM, rawDefault * 2.1);
-    this.defaultZoom = clamp(rawDefault, this.minZoom, this.maxZoom);
+    this.layerFromBlend = this.layerBlend;
+    this.layerAnimElapsed = 0;
   }
 
   public update(dtSeconds: number, followTarget?: { x: number; y: number } | null): void {
-    const clampedDt = clamp(Number.isFinite(dtSeconds) ? dtSeconds : 0, 0, 0.08);
-    if (clampedDt <= 0) return;
-
-    // Entity-follow mode overrides idle/focus gently until cancelled by user pan
-    if (this.followState && followTarget) {
-      const clampedFollow = this.clampCenterForZoom(followTarget.x, followTarget.y, this.zoom);
-      const alpha = 1 - Math.exp(-clampedDt * 8.5);
-      this.x += (clampedFollow.x - this.x) * alpha;
-      this.y += (clampedFollow.y - this.y) * alpha;
-      this.targetX = clampedFollow.x;
-      this.targetY = clampedFollow.y;
-      if (this.animatingFocus) {
-        this.zoom += (this.targetZoom - this.zoom) * alpha;
-        if (Math.abs(this.targetZoom - this.zoom) < 0.08) {
-          this.zoom = this.targetZoom;
-          this.animatingFocus = false;
-        }
-      }
+    this.threeCamera.userData.titleShowcaseActive = this.titleShowcaseActive;
+    const dt = clamp(Number.isFinite(dtSeconds) ? dtSeconds : 0, 0, 0.08);
+    if (dt <= 0) {
+      this.syncThreeCamera();
       return;
     }
 
-    if (this.animatingFocus) {
-      const alpha = 1 - Math.exp(-clampedDt * 9.5);
-      this.zoom += (this.targetZoom - this.zoom) * alpha;
+    // 1. Cutaway Surface <-> Cavern transition (0.55s cubic ease-in-out)
+    if (this.layerAnimElapsed < LAYER_TRANSITION_DURATION) {
+      this.layerAnimElapsed = Math.min(LAYER_TRANSITION_DURATION, this.layerAnimElapsed + dt);
+      const t = this.layerAnimElapsed / LAYER_TRANSITION_DURATION;
+      const eased = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+      this.layerBlend = lerp(this.layerFromBlend, this.targetLayerBlend, eased);
+    } else {
+      this.layerBlend = this.targetLayerBlend;
+    }
+
+    // 2. Title Showcase Orbit Mode
+    if (this.titleShowcaseActive) {
+      this.titleShowcaseTime += dt;
+      const sway = this.reducedMotion ? 0 : Math.sin(this.titleShowcaseTime * 0.22) * 2.4;
+      const swayZ = this.reducedMotion ? 0 : Math.cos(this.titleShowcaseTime * 0.17) * 1.8;
+      this.targetX = clamp(this.homeX + sway, SOFT_MARGIN_TILES, this.worldWidth - SOFT_MARGIN_TILES);
+      this.targetY = clamp(this.homeY + swayZ, SOFT_MARGIN_TILES, this.worldHeight - SOFT_MARGIN_TILES);
+
+      if (!this.reducedMotion) {
+        this.targetYaw = normalizeAngle(this.targetYaw + TITLE_ORBIT_SPEED_RAD * dt);
+      }
+
+      const alphaPos = 1 - Math.exp(-dt * 2.8);
+      this.x += (this.targetX - this.x) * alphaPos;
+      this.y += (this.targetY - this.y) * alphaPos;
+      this.distance += (this.targetDistance - this.distance) * alphaPos;
+      this.yaw = normalizeAngle(this.yaw + normalizeAngle(this.targetYaw - this.yaw) * (1 - Math.exp(-dt * 5.0)));
+
+      const desiredY = this.computeDesiredGroundY(this.x, this.y);
+      this.groundY += (desiredY - this.groundY) * (1 - Math.exp(-dt * 5.5));
+      this.syncThreeCamera();
+      return;
+    }
+
+    // 3. Smooth orbital yaw damping
+    const yawDiff = normalizeAngle(this.targetYaw - this.yaw);
+    if (Math.abs(yawDiff) > 0.0005) {
+      this.yaw = normalizeAngle(this.yaw + yawDiff * (1 - Math.exp(-dt * 12)));
+    } else {
+      this.yaw = this.targetYaw;
+    }
+
+    // 4. Smooth zoom distance damping
+    const distDiff = this.targetDistance - this.distance;
+    if (Math.abs(distDiff) > 0.005) {
+      this.distance += distDiff * (1 - Math.exp(-dt * 11));
+    } else {
+      this.distance = this.targetDistance;
+    }
+
+    // 5. Entity follow / Focus animation / Inertial fling
+    if (this.followState && followTarget) {
+      const fx = clamp(followTarget.x, SOFT_MARGIN_TILES, this.worldWidth - SOFT_MARGIN_TILES);
+      const fy = clamp(followTarget.y, SOFT_MARGIN_TILES, this.worldHeight - SOFT_MARGIN_TILES);
+      const alpha = 1 - Math.exp(-dt * 8.5);
+      this.x += (fx - this.x) * alpha;
+      this.y += (fy - this.y) * alpha;
+      this.targetX = fx;
+      this.targetY = fy;
+    } else if (this.animatingFocus) {
+      const alpha = 1 - Math.exp(-dt * 9.5);
       this.x += (this.targetX - this.x) * alpha;
       this.y += (this.targetY - this.y) * alpha;
-
-      const clamped = this.clampCenterForZoom(this.x, this.y, this.zoom);
-      this.x = clamped.x;
-      this.y = clamped.y;
-
       if (
-        Math.abs(this.targetX - this.x) < 0.004 &&
-        Math.abs(this.targetY - this.y) < 0.004 &&
-        Math.abs(this.targetZoom - this.zoom) < Math.max(0.1, this.zoom * 0.002)
+        Math.abs(this.targetX - this.x) < 0.006 &&
+        Math.abs(this.targetY - this.y) < 0.006 &&
+        Math.abs(this.targetDistance - this.distance) < 0.04
       ) {
         this.x = this.targetX;
         this.y = this.targetY;
-        this.zoom = this.targetZoom;
+        this.distance = this.targetDistance;
         this.animatingFocus = false;
       }
-      return;
-    }
+    } else if (Math.abs(this.vx) > 0.02 || Math.abs(this.vy) > 0.02) {
+      const nextX = clamp(this.x + this.vx * dt, SOFT_MARGIN_TILES, this.worldWidth - SOFT_MARGIN_TILES);
+      const nextY = clamp(this.y + this.vy * dt, SOFT_MARGIN_TILES, this.worldHeight - SOFT_MARGIN_TILES);
+      if (Math.abs(nextX - (this.x + this.vx * dt)) > 1e-4) this.vx = 0;
+      if (Math.abs(nextY - (this.y + this.vy * dt)) > 1e-4) this.vy = 0;
+      this.x = nextX;
+      this.y = nextY;
+      this.targetX = nextX;
+      this.targetY = nextY;
 
-    if (Math.abs(this.vx) > 0.015 || Math.abs(this.vy) > 0.015) {
-      const nextX = this.x + this.vx * clampedDt;
-      const nextY = this.y + this.vy * clampedDt;
-      const clamped = this.clampCenterForZoom(nextX, nextY, this.zoom);
-
-      if (Math.abs(clamped.x - nextX) > 1e-4) this.vx = 0;
-      if (Math.abs(clamped.y - nextY) > 1e-4) this.vy = 0;
-
-      this.x = clamped.x;
-      this.y = clamped.y;
-      this.targetX = clamped.x;
-      this.targetY = clamped.y;
-
-      const decay = Math.exp(-clampedDt * 7.5);
+      const decay = Math.exp(-dt * 7.5);
       this.vx *= decay;
       this.vy *= decay;
-
-      if (Math.abs(this.vx) <= 0.015) this.vx = 0;
-      if (Math.abs(this.vy) <= 0.015) this.vy = 0;
+      if (Math.abs(this.vx) <= 0.02) this.vx = 0;
+      if (Math.abs(this.vy) <= 0.02) this.vy = 0;
     }
+
+    // 6. Smooth ground elevation tracking across hills, mountains, and cavern dives
+    const desiredGroundY = this.computeDesiredGroundY(this.x, this.y);
+    const elevAlpha = 1 - Math.exp(-dt * 7.5);
+    this.groundY += (desiredGroundY - this.groundY) * elevAlpha;
+
+    this.syncThreeCamera();
+  }
+
+  private computeDesiredGroundY(wx: number, wy: number): number {
+    const surfY = Math.max(0.0, this.heightSampler.sampleSurfaceHeight(wx, wy));
+    if (this.layerBlend <= 0.001) return surfY;
+    const cavY = this.heightSampler.sampleCavernFloor(wx, wy);
+    if (this.layerBlend >= 0.999) return cavY;
+    return lerp(surfY, cavY, this.layerBlend);
+  }
+
+  private computeAutoPitchRad(dist: number): number {
+    const t = clamp01((dist - MIN_DISTANCE) / (MAX_DISTANCE - MIN_DISTANCE));
+    const deg = lerp(MIN_PITCH_DEG, MAX_PITCH_DEG, smoothstep(t));
+    // Slightly steeper readability inside subterranean caverns so cutaway walls never block aisles
+    const cavernBonusDeg = this.layerBlend * 5.0;
+    return clamp(deg + cavernBonusDeg, MIN_PITCH_DEG, 58.0) * DEG2RAD;
+  }
+
+  private syncThreeCamera(): void {
+    // Subtle dive arc zoom-in at midpoint of 0.55s Surface <-> Cavern transition
+    const diveMid = Math.sin(this.layerBlend * Math.PI);
+    const diveDistOffset = this.reducedMotion ? 0 : -diveMid * 4.2;
+    const effDist = clamp(this.distance + diveDistOffset, MIN_DISTANCE * 0.85, MAX_DISTANCE);
+
+    this.pitchRad = this.computeAutoPitchRad(effDist);
+
+    const horiz = effDist * Math.cos(this.pitchRad);
+    const vert = effDist * Math.sin(this.pitchRad);
+    const sinYaw = Math.sin(this.yaw);
+    const cosYaw = Math.cos(this.yaw);
+
+    const lookX = this.x + this.shakeX;
+    const lookY = this.groundY + this.shakeY;
+    const lookZ = this.y + this.shakeZ;
+
+    this.threeCamera.position.set(
+      lookX + sinYaw * horiz,
+      lookY + vert,
+      lookZ + cosYaw * horiz,
+    );
+    this.threeCamera.up.set(0, 1, 0);
+    this.threeCamera.lookAt(lookX, lookY, lookZ);
+    this.threeCamera.updateMatrixWorld();
+  }
+
+  private getMetersPerCssPixel(): number {
+    const halfVertRad = (FOV_DEG * 0.5) * DEG2RAD;
+    const visibleHeightMeters = 2 * this.distance * Math.tan(halfVertRad);
+    return visibleHeightMeters / Math.max(1, this.cssHeight);
   }
 
   public panByScreenDelta(dxPx: number, dyPx: number): void {
-    if (this.zoom <= 0) return;
+    this.titleShowcaseActive = false;
     this.animatingFocus = false;
     this.followState = null;
     this.vx = 0;
     this.vy = 0;
-    const next = this.clampCenterForZoom(
-      this.x - dxPx / this.zoom,
-      this.y - dyPx / this.zoom,
-      this.zoom,
-    );
-    this.x = next.x;
-    this.y = next.y;
-    this.targetX = next.x;
-    this.targetY = next.y;
-    this.targetZoom = this.zoom;
+
+    const mpp = this.getMetersPerCssPixel();
+    const sinPitch = Math.max(0.35, Math.sin(this.pitchRad));
+    const rightStep = -dxPx * mpp;
+    const downStep = (-dyPx * mpp) / sinPitch;
+
+    const cosY = Math.cos(this.yaw);
+    const sinY = Math.sin(this.yaw);
+    const dWx = rightStep * cosY + downStep * sinY;
+    const dWy = -rightStep * sinY + downStep * cosY;
+
+    this.x = clamp(this.x + dWx, SOFT_MARGIN_TILES, this.worldWidth - SOFT_MARGIN_TILES);
+    this.y = clamp(this.y + dWy, SOFT_MARGIN_TILES, this.worldHeight - SOFT_MARGIN_TILES);
+    this.targetX = this.x;
+    this.targetY = this.y;
+    this.syncThreeCamera();
   }
 
   public panByWorldDelta(dxWorld: number, dyWorld: number): void {
+    this.titleShowcaseActive = false;
     this.animatingFocus = false;
     this.followState = null;
     this.vx = 0;
     this.vy = 0;
-    const next = this.clampCenterForZoom(this.x + dxWorld, this.y + dyWorld, this.zoom);
-    this.x = next.x;
-    this.y = next.y;
-    this.targetX = next.x;
-    this.targetY = next.y;
-    this.targetZoom = this.zoom;
+
+    // Interpret WASD / arrow screen-aligned world deltas in camera yaw frame
+    const cosY = Math.cos(this.yaw);
+    const sinY = Math.sin(this.yaw);
+    const rx = dxWorld * cosY + dyWorld * sinY;
+    const ry = -dxWorld * sinY + dyWorld * cosY;
+
+    this.x = clamp(this.x + rx, SOFT_MARGIN_TILES, this.worldWidth - SOFT_MARGIN_TILES);
+    this.y = clamp(this.y + ry, SOFT_MARGIN_TILES, this.worldHeight - SOFT_MARGIN_TILES);
+    this.targetX = this.x;
+    this.targetY = this.y;
+    this.syncThreeCamera();
   }
 
   public fling(vxPxPerSec: number, vyPxPerSec: number): void {
-    if (this.zoom <= 0) return;
+    this.titleShowcaseActive = false;
     this.animatingFocus = false;
     this.followState = null;
-    const rawVx = -vxPxPerSec / this.zoom;
-    const rawVy = -vyPxPerSec / this.zoom;
+
+    const mpp = this.getMetersPerCssPixel();
+    const sinPitch = Math.max(0.35, Math.sin(this.pitchRad));
+    const rightVel = -vxPxPerSec * mpp;
+    const downVel = (-vyPxPerSec * mpp) / sinPitch;
+
+    const cosY = Math.cos(this.yaw);
+    const sinY = Math.sin(this.yaw);
+    const rawVx = rightVel * cosY + downVel * sinY;
+    const rawVy = -rightVel * sinY + downVel * cosY;
+
     const speed = Math.hypot(rawVx, rawVy);
     if (speed > MAX_FLING_TILES_PER_SEC) {
-      const scale = MAX_FLING_TILES_PER_SEC / speed;
-      this.vx = rawVx * scale;
-      this.vy = rawVy * scale;
+      const s = MAX_FLING_TILES_PER_SEC / speed;
+      this.vx = rawVx * s;
+      this.vy = rawVy * s;
     } else {
       this.vx = rawVx;
       this.vy = rawVy;
@@ -263,69 +525,88 @@ export class Camera2D implements ICamera2D {
 
   public zoomAtScreenPoint(factor: number, sx: number, sy: number): void {
     if (!Number.isFinite(factor) || factor <= 0) return;
-    const prevZoom = this.zoom;
-    const nextZoom = clamp(prevZoom * factor, this.minZoom, this.maxZoom);
-    if (Math.abs(nextZoom - prevZoom) < 1e-5) return;
+    this.titleShowcaseActive = false;
 
-    const anchorWorldX = (sx - this.cssWidth * 0.5) / prevZoom + this.x;
-    const anchorWorldY = (sy - this.cssHeight * 0.5) / prevZoom + this.y;
+    const prevDist = this.distance;
+    const nextDist = clamp(prevDist / factor, MIN_DISTANCE, MAX_DISTANCE);
+    if (Math.abs(nextDist - prevDist) < 1e-4) return;
+
+    const anchorBefore = this.screenToWorld(sx, sy);
 
     this.animatingFocus = false;
     this.vx = 0;
     this.vy = 0;
-    this.zoom = nextZoom;
-    this.targetZoom = nextZoom;
+    this.distance = nextDist;
+    this.targetDistance = nextDist;
+    this.syncThreeCamera();
 
-    const rawX = anchorWorldX - (sx - this.cssWidth * 0.5) / nextZoom;
-    const rawY = anchorWorldY - (sy - this.cssHeight * 0.5) / nextZoom;
-    const clamped = this.clampCenterForZoom(rawX, rawY, nextZoom);
-    this.x = clamped.x;
-    this.y = clamped.y;
-    this.targetX = clamped.x;
-    this.targetY = clamped.y;
+    const anchorAfter = this.screenToWorld(sx, sy);
+    const shiftX = anchorBefore.wx - anchorAfter.wx;
+    const shiftY = anchorBefore.wy - anchorAfter.wy;
+    // Clamp cursor-anchor shift to prevent horizon-grazing jumps
+    const shiftLen = Math.hypot(shiftX, shiftY);
+    const maxShift = 18;
+    const scale = shiftLen > maxShift ? maxShift / shiftLen : 1;
+
+    this.x = clamp(this.x + shiftX * scale, SOFT_MARGIN_TILES, this.worldWidth - SOFT_MARGIN_TILES);
+    this.y = clamp(this.y + shiftY * scale, SOFT_MARGIN_TILES, this.worldHeight - SOFT_MARGIN_TILES);
+    this.targetX = this.x;
+    this.targetY = this.y;
+    this.syncThreeCamera();
   }
 
   public zoomStep(sign: 1 | -1): void {
-    const base = this.animatingFocus ? this.targetZoom : this.zoom;
-    const stepFactor = sign > 0 ? 1.24 : 1 / 1.24;
-    const nextZoom = clamp(base * stepFactor, this.minZoom, this.maxZoom);
-    const focusX = this.animatingFocus ? this.targetX : this.x;
-    const focusY = this.animatingFocus ? this.targetY : this.y;
-    this.focusOn(focusX, focusY, nextZoom);
+    this.titleShowcaseActive = false;
+    const base = this.animatingFocus ? this.targetDistance : this.distance;
+    const nextDist = clamp(sign > 0 ? base * 0.8 : base * 1.25, MIN_DISTANCE, MAX_DISTANCE);
+    this.targetDistance = nextDist;
+    this.targetX = this.animatingFocus ? this.targetX : this.x;
+    this.targetY = this.animatingFocus ? this.targetY : this.y;
+    this.animatingFocus = true;
+    if (this.reducedMotion) {
+      this.distance = nextDist;
+      this.syncThreeCamera();
+    }
   }
 
-  public focusOn(wx: number, wy: number, zoom?: number): void {
-    const nextZoom =
-      zoom !== undefined
-        ? clamp(zoom, this.minZoom, this.maxZoom)
-        : this.animatingFocus
-          ? this.targetZoom
-          : this.zoom;
-    const clamped = this.clampCenterForZoom(wx, wy, nextZoom);
-    this.targetX = clamped.x;
-    this.targetY = clamped.y;
-    this.targetZoom = nextZoom;
+  public focusOn(wx: number, wy: number, distance?: number): void {
+    this.titleShowcaseActive = false;
+    this.targetX = clamp(wx, SOFT_MARGIN_TILES, this.worldWidth - SOFT_MARGIN_TILES);
+    this.targetY = clamp(wy, SOFT_MARGIN_TILES, this.worldHeight - SOFT_MARGIN_TILES);
+    if (distance !== undefined) {
+      this.targetDistance = clamp(distance, MIN_DISTANCE, MAX_DISTANCE);
+    }
     this.vx = 0;
     this.vy = 0;
     this.animatingFocus = true;
+    if (this.reducedMotion) {
+      this.x = this.targetX;
+      this.y = this.targetY;
+      this.distance = this.targetDistance;
+      this.animatingFocus = false;
+      this.groundY = this.computeDesiredGroundY(this.x, this.y);
+      this.syncThreeCamera();
+    }
   }
 
   public setCenterImmediate(wx: number, wy: number): void {
+    this.titleShowcaseActive = false;
     this.animatingFocus = false;
     this.followState = null;
     this.vx = 0;
     this.vy = 0;
-    const next = this.clampCenterForZoom(wx, wy, this.zoom);
-    this.x = next.x;
-    this.y = next.y;
-    this.targetX = next.x;
-    this.targetY = next.y;
-    this.targetZoom = this.zoom;
+    this.x = clamp(wx, SOFT_MARGIN_TILES, this.worldWidth - SOFT_MARGIN_TILES);
+    this.y = clamp(wy, SOFT_MARGIN_TILES, this.worldHeight - SOFT_MARGIN_TILES);
+    this.targetX = this.x;
+    this.targetY = this.y;
+    this.groundY = this.computeDesiredGroundY(this.x, this.y);
+    this.syncThreeCamera();
   }
 
   public resetToHome(): void {
     this.followState = null;
-    this.focusOn(this.homeX, this.homeY, this.defaultZoom);
+    this.resetOrbit();
+    this.focusOn(this.homeX, this.homeY, this.defaultDistance);
   }
 
   public follow(entityId: EntityId | null, kind: 'villager' | 'pet' | null): void {
@@ -333,6 +614,7 @@ export class Camera2D implements ICamera2D {
       this.followState = null;
       return;
     }
+    this.titleShowcaseActive = false;
     this.followState = { entityId, kind };
     this.vx = 0;
     this.vy = 0;
@@ -342,33 +624,178 @@ export class Camera2D implements ICamera2D {
     return this.followState ? { ...this.followState } : null;
   }
 
+  /**
+   * O(1) Analytical Heightfield Ray-Marching Picker (zero BVH overhead, zero allocations).
+   */
+  private pickWorldPointInto(
+    sx: number,
+    sy: number,
+    layer: WorldLayer,
+    out: { wx: number; wy: number },
+  ): void {
+    const ndcX = (sx / Math.max(1, this.cssWidth)) * 2 - 1;
+    const ndcY = 1 - (sy / Math.max(1, this.cssHeight)) * 2;
+
+    this.rayOrigin.copy(this.threeCamera.position);
+    this.unprojVec.set(ndcX, ndcY, 0.5).unproject(this.threeCamera);
+    this.rayDir.copy(this.unprojVec).sub(this.rayOrigin).normalize();
+
+    const dy = this.rayDir.y;
+    const fallbackPlaneY = layer === 1 ? -6.0 : Math.max(0, this.heightSampler.getTideHeight());
+
+    if (dy >= -1e-4) {
+      out.wx = this.x;
+      out.wy = this.y;
+      return;
+    }
+
+    if (!this.heightSampler.isBound()) {
+      const tPlane = (this.groundY - this.rayOrigin.y) / dy;
+      out.wx = this.rayOrigin.x + this.rayDir.x * tPlane;
+      out.wy = this.rayOrigin.z + this.rayDir.z * tPlane;
+      return;
+    }
+
+    const yMax = layer === 1 ? -2.0 : 17.5;
+    const yMin = layer === 1 ? -9.5 : -3.5;
+    const tEnter = Math.max(NEAR_PLANE, (yMax - this.rayOrigin.y) / dy);
+    const tExit = Math.min(FAR_PLANE, (yMin - this.rayOrigin.y) / dy);
+
+    if (tExit <= tEnter) {
+      const tPlane = (fallbackPlaneY - this.rayOrigin.y) / dy;
+      out.wx = this.rayOrigin.x + this.rayDir.x * tPlane;
+      out.wy = this.rayOrigin.z + this.rayDir.z * tPlane;
+      return;
+    }
+
+    const tideY = this.heightSampler.getTideHeight();
+    const steps = 28;
+    const stepT = (tExit - tEnter) / steps;
+    let prevT = tEnter;
+
+    for (let i = 0; i <= steps; i++) {
+      const t = tEnter + i * stepT;
+      const rx = this.rayOrigin.x + this.rayDir.x * t;
+      const ry = this.rayOrigin.y + this.rayDir.y * t;
+      const rz = this.rayOrigin.z + this.rayDir.z * t;
+
+      const h =
+        layer === 1
+          ? this.heightSampler.sampleCavernFloor(rx, rz)
+          : Math.max(tideY, this.heightSampler.sampleSurfaceHeight(rx, rz));
+
+      if (ry <= h) {
+        // 5-iteration binary refinement for sub-centimeter terrain intersection accuracy
+        let lo = prevT;
+        let hi = t;
+        for (let b = 0; b < 5; b++) {
+          const mid = (lo + hi) * 0.5;
+          const mx = this.rayOrigin.x + this.rayDir.x * mid;
+          const my = this.rayOrigin.y + this.rayDir.y * mid;
+          const mz = this.rayOrigin.z + this.rayDir.z * mid;
+          const mh =
+            layer === 1
+              ? this.heightSampler.sampleCavernFloor(mx, mz)
+              : Math.max(tideY, this.heightSampler.sampleSurfaceHeight(mx, mz));
+          if (my <= mh) hi = mid;
+          else lo = mid;
+        }
+        const hitT = (lo + hi) * 0.5;
+        out.wx = this.rayOrigin.x + this.rayDir.x * hitT;
+        out.wy = this.rayOrigin.z + this.rayDir.z * hitT;
+        return;
+      }
+      prevT = t;
+    }
+
+    const tFallback = (fallbackPlaneY - this.rayOrigin.y) / dy;
+    out.wx = this.rayOrigin.x + this.rayDir.x * tFallback;
+    out.wy = this.rayOrigin.z + this.rayDir.z * tFallback;
+  }
+
   public screenToWorld(sx: number, sy: number): { wx: number; wy: number } {
-    const safeZoom = Math.max(1e-3, this.zoom);
-    return {
-      wx: (sx - this.cssWidth * 0.5) / safeZoom + this.x,
-      wy: (sy - this.cssHeight * 0.5) / safeZoom + this.y,
-    };
+    const out = { wx: this.x, wy: this.y };
+    this.pickWorldPointInto(sx, sy, this.activeLayer, out);
+    return out;
+  }
+
+  public pickWorldTile(
+    sx: number,
+    sy: number,
+    layer?: WorldLayer,
+  ): { wx: number; wy: number; tx: number; ty: number } | null {
+    const useLayer = layer ?? this.activeLayer;
+    const hit = { wx: 0, wy: 0 };
+    this.pickWorldPointInto(sx, sy, useLayer, hit);
+    const tx = Math.floor(hit.wx);
+    const ty = Math.floor(hit.wy);
+    if (tx < 0 || ty < 0 || tx >= this.worldWidth || ty >= this.worldHeight) {
+      return null;
+    }
+    return { wx: hit.wx, wy: hit.wy, tx, ty };
+  }
+
+  public projectWorldToScreen(
+    wx: number,
+    wy: number,
+    wz: number,
+    out: ProjectedScreenPoint,
+  ): void {
+    // Shared 3D convention: headless (wx, wy) -> Three.js (+X, +Z); wz (elevation/altitude) -> +Y
+    this.projVec.set(wx, wz, wy).project(this.threeCamera);
+    const sx = (this.projVec.x * 0.5 + 0.5) * this.cssWidth;
+    const sy = (-this.projVec.y * 0.5 + 0.5) * this.cssHeight;
+    const inFront = this.projVec.z >= -1 && this.projVec.z <= 1;
+    out.sx = sx;
+    out.sy = sy;
+    out.visible =
+      inFront &&
+      sx >= -64 &&
+      sx <= this.cssWidth + 64 &&
+      sy >= -64 &&
+      sy <= this.cssHeight + 64;
   }
 
   public worldToScreen(wx: number, wy: number): { sx: number; sy: number } {
-    return {
-      sx: this.cssWidth * 0.5 + (wx - this.x) * this.zoom,
-      sy: this.cssHeight * 0.5 + (wy - this.y) * this.zoom,
-    };
+    const wz = this.heightSampler.isBound()
+      ? this.heightSampler.sampleHeight(wx, wy, this.activeLayer)
+      : this.groundY;
+    const tmp: ProjectedScreenPoint = { sx: 0, sy: 0, visible: false };
+    this.projectWorldToScreen(wx, wy, wz, tmp);
+    return { sx: tmp.sx, sy: tmp.sy };
   }
 
   public getViewport(): CameraViewport {
-    const originX = this.cssWidth * 0.5 - this.x * this.zoom;
-    const originY = this.cssHeight * 0.5 - this.y * this.zoom;
-    const minCol = clamp(Math.floor((0 - originX) / this.zoom), 0, this.worldWidth - 1);
-    const maxCol = clamp(Math.ceil((this.cssWidth - originX) / this.zoom), 0, this.worldWidth - 1);
-    const minRow = clamp(Math.floor((0 - originY) / this.zoom), 0, this.worldHeight - 1);
-    const maxRow = clamp(Math.ceil((this.cssHeight - originY) / this.zoom), 0, this.worldHeight - 1);
+    // Compute ground-plane projection of the 4 screen corners for accurate Minimap viewport framing
+    let minWx = Infinity;
+    let maxWx = -Infinity;
+    let minWy = Infinity;
+    let maxWy = -Infinity;
+
+    const corners: readonly [number, number][] = [
+      [0, 0],
+      [this.cssWidth, 0],
+      [this.cssWidth, this.cssHeight],
+      [0, this.cssHeight],
+    ];
+    for (let i = 0; i < 4; i++) {
+      this.pickWorldPointInto(corners[i][0], corners[i][1], this.activeLayer, this.cornerScratch);
+      if (this.cornerScratch.wx < minWx) minWx = this.cornerScratch.wx;
+      if (this.cornerScratch.wx > maxWx) maxWx = this.cornerScratch.wx;
+      if (this.cornerScratch.wy < minWy) minWy = this.cornerScratch.wy;
+      if (this.cornerScratch.wy > maxWy) maxWy = this.cornerScratch.wy;
+    }
+
+    const eqZoom = 1 / Math.max(1e-4, this.getMetersPerCssPixel());
+    const minCol = clamp(Math.floor(minWx), 0, this.worldWidth - 1);
+    const maxCol = clamp(Math.ceil(maxWx), 0, this.worldWidth - 1);
+    const minRow = clamp(Math.floor(minWy), 0, this.worldHeight - 1);
+    const maxRow = clamp(Math.ceil(maxWy), 0, this.worldHeight - 1);
 
     return {
       x: this.x,
       y: this.y,
-      zoom: this.zoom,
+      zoom: eqZoom,
       cssWidth: this.cssWidth,
       cssHeight: this.cssHeight,
       minCol,
@@ -379,65 +806,7 @@ export class Camera2D implements ICamera2D {
   }
 
   public getHalfVisibleCols(): number {
-    return (this.cssWidth * 0.5) / Math.max(1, this.zoom);
-  }
-
-  public getOrigin(): { originX: number; originY: number } {
-    return {
-      originX: this.cssWidth * 0.5 - this.x * this.zoom,
-      originY: this.cssHeight * 0.5 - this.y * this.zoom,
-    };
-  }
-
-  public getMinZoom(): number {
-    return this.minZoom;
-  }
-
-  public getDefaultZoom(): number {
-    return this.defaultZoom;
-  }
-
-  public getMaxZoom(): number {
-    return this.maxZoom;
-  }
-
-  public getWorldBounds(): { width: number; height: number; homeX: number; homeY: number } {
-    return {
-      width: this.worldWidth,
-      height: this.worldHeight,
-      homeX: this.homeX,
-      homeY: this.homeY,
-    };
-  }
-
-  private clampCenterForZoom(cx: number, cy: number, zoom: number): { x: number; y: number } {
-    const halfW = (this.cssWidth * 0.5) / Math.max(1, zoom);
-    const halfH = (this.cssHeight * 0.5) / Math.max(1, zoom);
-
-    let clampedX: number;
-    if (halfW >= this.worldWidth * 0.5 + SOFT_OVERSCROLL_TILES * 0.5) {
-      clampedX = this.worldWidth * 0.5;
-    } else {
-      const minX = Math.max(MIN_WORLD_CENTER_MARGIN, halfW - SOFT_OVERSCROLL_TILES);
-      const maxX = Math.min(
-        this.worldWidth - MIN_WORLD_CENTER_MARGIN,
-        this.worldWidth - halfW + SOFT_OVERSCROLL_TILES,
-      );
-      clampedX = minX <= maxX ? clamp(cx, minX, maxX) : this.worldWidth * 0.5;
-    }
-
-    let clampedY: number;
-    if (halfH >= this.worldHeight * 0.5 + SOFT_OVERSCROLL_TILES * 0.5) {
-      clampedY = this.worldHeight * 0.5;
-    } else {
-      const minY = Math.max(MIN_WORLD_CENTER_MARGIN, halfH - SOFT_OVERSCROLL_TILES);
-      const maxY = Math.min(
-        this.worldHeight - MIN_WORLD_CENTER_MARGIN,
-        this.worldHeight - halfH + SOFT_OVERSCROLL_TILES,
-      );
-      clampedY = minY <= maxY ? clamp(cy, minY, maxY) : this.worldHeight * 0.5;
-    }
-
-    return { x: clampedX, y: clampedY };
+    const mpp = this.getMetersPerCssPixel();
+    return Math.max(4, (this.cssWidth * 0.5) * mpp);
   }
 }

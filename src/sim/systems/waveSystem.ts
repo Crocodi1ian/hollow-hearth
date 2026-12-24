@@ -9,6 +9,7 @@ import {
   DIRTY_FOG,
   MOVE_COST_IMPASSABLE,
   TerrainId,
+  type FlowSample,
 } from '../../world/types.ts';
 import type {
   EnemyEntity,
@@ -16,7 +17,8 @@ import type {
   WaveForecast,
   WaveForecastSector,
   WaveSpawnEntry,
-} from '../state.ts';
+} from '../types.ts';
+import { computeMoonModifierForDay } from './timeSystem.ts';
 
 const SECTOR_DIRECTIONS: readonly WaveForecastSector['direction'][] = [
   'east',
@@ -31,6 +33,27 @@ const SECTOR_DIRECTIONS: readonly WaveForecastSector['direction'][] = [
 
 const MIN_SPAWN_SEA_FOG = 0.45;
 const MAX_SPAWN_WARD = 0.25;
+const FLOW_INF_THRESHOLD = 0x3ffffff0;
+const FLOW_CHECK_SCRATCH: FlowSample = { vx: 0, vy: 0, dist: 0 };
+
+function isFlowFieldInitialized(state: SimState): boolean {
+  const px = state.world.porchCoord.tx + 0.5;
+  const py = state.world.porchCoord.ty + 0.5;
+  state.world.sampleFlowInto(px, py, FLOW_CHECK_SCRATCH);
+  if (FLOW_CHECK_SCRATCH.dist < FLOW_INF_THRESHOLD) return true;
+  const cx = state.world.cabinAnchor.tx + 1.5;
+  const cy = state.world.cabinAnchor.ty + 1.5;
+  state.world.sampleFlowInto(cx, cy, FLOW_CHECK_SCRATCH);
+  return FLOW_CHECK_SCRATCH.dist < FLOW_INF_THRESHOLD;
+}
+
+function isTileReachableByGround(state: SimState, tileIdx: number): boolean {
+  const width = state.world.grid.width;
+  const tx = tileIdx % width;
+  const ty = Math.floor(tileIdx / width);
+  state.world.sampleFlowInto(tx + 0.5, ty + 0.5, FLOW_CHECK_SCRATCH);
+  return FLOW_CHECK_SCRATCH.dist < FLOW_INF_THRESHOLD;
+}
 
 export function getSectorIndexForTile(
   tx: number,
@@ -39,10 +62,13 @@ export function getSectorIndexForTile(
   centerY: number,
 ): number {
   const angle = Math.atan2(ty - centerY, tx - centerX); // -PI..PI
-  const normalized = ((angle + Math.PI * 2 + Math.PI / 8) % (Math.PI * 2));
+  const normalized = (angle + Math.PI * 2 + Math.PI / 8) % (Math.PI * 2);
   return Math.floor(normalized / (Math.PI / 4)) & 7;
 }
 
+/**
+ * Single unified Moon Modifier authority (eliminates Rev 3 day%6 vs day%7 divergence!).
+ */
 export function resolveEffectiveMoonModifier(
   state: SimState,
   forcedModifier?: MoonModifier,
@@ -57,10 +83,12 @@ export function resolveEffectiveMoonModifier(
   ) {
     return state.moonModifier;
   }
-  if (state.day >= 10 && state.day % 10 === 0) return 'blood_moon';
-  if (state.day >= 5 && state.day % 5 === 0) return 'harvest_moon';
-  if (state.day >= 4 && state.reclamationTier >= 2 && state.day % 7 === 0) return 'sea_squall';
-  return 'none';
+  return computeMoonModifierForDay(
+    state.day,
+    state.peacefulMode,
+    state.buffs.festivalActiveTonight,
+    state.reclamationTier,
+  );
 }
 
 function collectCoastalAnchorsBySector(
@@ -73,17 +101,26 @@ function collectCoastalAnchorsBySector(
   const grid = state.world.grid;
   const cx = state.world.cabinAnchor.tx + 1.5;
   const cy = state.world.cabinAnchor.ty + 1.5;
+  const checkFlow = isFlowFieldInitialized(state);
 
   for (let ty = 0; ty < grid.height; ty++) {
     const rowOff = ty * grid.width;
     for (let tx = 0; tx < grid.width; tx++) {
       const idx = rowOff + tx;
       const coastalDist = grid.coastalDist[idx];
+      const terrain = grid.terrainId[idx];
+      const isWalkableCoast =
+        terrain > TerrainId.SHALLOW_WATER &&
+        terrain !== TerrainId.CLIFF_ROCK &&
+        terrain !== TerrainId.FRESHWATER_POND &&
+        (terrain !== TerrainId.FRESHWATER_STREAM || grid.waterDepth[idx] < 0.25);
+
       if (
         coastalDist >= 1 &&
         coastalDist <= 4 &&
         grid.moveCost[idx] < MOVE_COST_IMPASSABLE &&
-        grid.terrainId[idx] > TerrainId.SHALLOW_WATER
+        isWalkableCoast &&
+        (!checkFlow || isTileReachableByGround(state, idx))
       ) {
         const sec = getSectorIndexForTile(tx, ty, cx, cy);
         buckets[sec].push({ tx, ty, idx });
@@ -97,7 +134,7 @@ function collectCoastalAnchorsBySector(
 /**
  * Ensures outer unwarded shoreline tiles carry active coastal sea-fog (>= 0.45)
  * if night starts immediately (e.g. Dusk Bell / Coastal Raid) before 4 Hz diffusion
- * has ramped up from ocean tiles. Never places sea-fog inside active Safe Haven tiles.
+ * has ramped up from ocean tiles. Bumps ONLY `seaFogVersion` (never `miasmaVersion`).
  */
 function primeCoastalSeaFogSurge(state: SimState): void {
   const grid = state.world.grid;
@@ -120,7 +157,7 @@ function primeCoastalSeaFogSurge(state: SimState): void {
     }
   }
   if (updated) {
-    grid.fogVersion++;
+    grid.seaFogVersion++;
   }
 }
 
@@ -332,8 +369,7 @@ function pickSpawnTileForSector(
 
 /**
  * Fallback when every coastal land tile has been heavily warded: surges sea-fog
- * along the outermost coastalDist === 1 beach edge so coastal waves never stall
- * or fall back to stale interior/warded tile indices.
+ * along the outermost coastalDist === 1 beach edge so coastal waves never stall.
  */
 function findOutermostCoastalFallbackTiles(state: SimState): number[] {
   const grid = state.world.grid;
@@ -345,14 +381,15 @@ function findOutermostCoastalFallbackTiles(state: SimState): number[] {
     }
   }
   if (fallback.length > 0) {
-    grid.fogVersion++;
+    grid.seaFogVersion++;
   }
   return fallback;
 }
 
 /**
  * Starts tonight's coastal Sea-Fog wave by building WaveSpawnEntries strictly
- * on deep sea-fog tiles (seaFog >= 0.45) outside the Safe Haven Perimeter (wardStrength <= 0.25).
+ * on deep surface sea-fog tiles (seaFog >= 0.45) outside Safe Haven (wardStrength <= 0.25).
+ * Enemies strictly spawn on layer = 0 (caverns remain safe sanctuaries).
  */
 export function startNightWave(
   state: SimState,
@@ -388,28 +425,36 @@ export function startNightWave(
     return;
   }
 
+  const flowReady = isFlowFieldInitialized(state);
+  const filterReachable = (tiles: number[]): number[] =>
+    flowReady ? tiles.filter((idx) => isTileReachableByGround(state, idx)) : tiles;
+
   let validTiles = state.world.findCoastalSpawnTiles(
     MIN_SPAWN_SEA_FOG,
     MAX_SPAWN_WARD,
-    256,
+    512,
   );
-  if (validTiles.length === 0) {
+  let reachableTiles = filterReachable(validTiles);
+  if (reachableTiles.length === 0) {
     primeCoastalSeaFogSurge(state);
     validTiles = state.world.findCoastalSpawnTiles(
       MIN_SPAWN_SEA_FOG,
       MAX_SPAWN_WARD,
-      256,
+      512,
     );
+    reachableTiles = filterReachable(validTiles);
   }
 
-  if (validTiles.length === 0) {
-    // Edge case: player warded literally every coastal beach tile; allow fog surge on outermost coastalDist=1 edge
-    validTiles = findOutermostCoastalFallbackTiles(state);
+  if (reachableTiles.length === 0) {
+    const fallback = findOutermostCoastalFallbackTiles(state);
+    if (validTiles.length === 0) validTiles = fallback;
+    reachableTiles = filterReachable(fallback);
   }
 
   if (validTiles.length === 0) {
     return;
   }
+  const groundPool = reachableTiles.length > 0 ? reachableTiles : validTiles;
 
   const entries: WaveSpawnEntry[] = [];
   let indexInWave = 0;
@@ -417,12 +462,14 @@ export function startNightWave(
   for (const sector of forecast.sectors) {
     const enemyEntries = Object.entries(sector.counts) as Array<[EnemyId, number]>;
     for (const [enemyDefId, count] of enemyEntries) {
+      const def = content.enemies.get(enemyDefId);
+      const tilePool = def.flying ? validTiles : groundPool;
       for (let i = 0; i < count; i++) {
-        const isBoss = content.enemies.get(enemyDefId).isBoss;
+        const isBoss = def.isBoss;
         const baseDelay = isBoss
           ? 6.0
           : 1.0 + Math.floor(indexInWave / Math.max(1, forecast.sectors.length)) * 1.35 + (i % 3) * 0.35;
-        const spawnTileIdx = pickSpawnTileForSector(state, sector.sectorIdx, validTiles);
+        const spawnTileIdx = pickSpawnTileForSector(state, sector.sectorIdx, tilePool);
         entries.push({
           delay: baseDelay,
           enemyDefId,
@@ -463,6 +510,7 @@ export function spawnEnemyEntity(
   const entity: EnemyEntity = {
     id,
     defId: def.id,
+    layer: 0,
     x: wx,
     y: wy,
     prevX: wx,
@@ -503,7 +551,7 @@ export function spawnEnemyEntity(
 
 /**
  * Drains due entries from state.waveQueue and materializes them strictly on deep
- * Sea-Fog tiles (>= 0.45) outside Safe Haven (wardStrength <= 0.25).
+ * Sea-Fog tiles (>= 0.45) outside Safe Haven (wardStrength <= 0.25) on layer = 0.
  */
 export function stepWaveSpawning(
   state: SimState,
@@ -514,8 +562,10 @@ export function stepWaveSpawning(
   if (state.waveQueue.length === 0) return 0;
 
   const grid = state.world.grid;
+  const flowReady = isFlowFieldInitialized(state);
   let spawnedCount = 0;
   let cachedValidTiles: number[] | null = null;
+  let cachedReachableTiles: number[] | null = null;
   const remaining: WaveSpawnEntry[] = [];
 
   for (let i = 0; i < state.waveQueue.length; i++) {
@@ -526,35 +576,52 @@ export function stepWaveSpawning(
       continue;
     }
 
+    const def = content.enemies.get(entry.enemyDefId);
     let tileIdx = entry.spawnTileIdx;
     const isTileStillValid =
       tileIdx >= 0 &&
       tileIdx < grid.seaFogCurr.length &&
       grid.moveCost[tileIdx] < MOVE_COST_IMPASSABLE &&
       grid.seaFogCurr[tileIdx] >= MIN_SPAWN_SEA_FOG &&
-      grid.wardStrength[tileIdx] <= MAX_SPAWN_WARD;
+      grid.wardStrength[tileIdx] <= MAX_SPAWN_WARD &&
+      (def.flying || !flowReady || isTileReachableByGround(state, tileIdx));
 
     if (!isTileStillValid) {
       if (cachedValidTiles === null) {
         cachedValidTiles = state.world.findCoastalSpawnTiles(
           MIN_SPAWN_SEA_FOG,
           MAX_SPAWN_WARD,
-          256,
+          512,
         );
-        if (cachedValidTiles.length === 0) {
+        cachedReachableTiles = flowReady
+          ? cachedValidTiles.filter((idx) => isTileReachableByGround(state, idx))
+          : cachedValidTiles;
+
+        if (cachedReachableTiles.length === 0) {
           primeCoastalSeaFogSurge(state);
           cachedValidTiles = state.world.findCoastalSpawnTiles(
             MIN_SPAWN_SEA_FOG,
             MAX_SPAWN_WARD,
-            256,
+            512,
           );
+          cachedReachableTiles = flowReady
+            ? cachedValidTiles.filter((idx) => isTileReachableByGround(state, idx))
+            : cachedValidTiles;
         }
-        if (cachedValidTiles.length === 0) {
-          cachedValidTiles = findOutermostCoastalFallbackTiles(state);
+        if (cachedReachableTiles.length === 0) {
+          const fallback = findOutermostCoastalFallbackTiles(state);
+          if (cachedValidTiles.length === 0) cachedValidTiles = fallback;
+          cachedReachableTiles = flowReady
+            ? fallback.filter((idx) => isTileReachableByGround(state, idx))
+            : fallback;
         }
       }
-      if (cachedValidTiles.length > 0) {
-        tileIdx = pickSpawnTileForSector(state, entry.sectorIdx, cachedValidTiles);
+      const pool =
+        !def.flying && cachedReachableTiles && cachedReachableTiles.length > 0
+          ? cachedReachableTiles
+          : cachedValidTiles;
+      if (pool.length > 0) {
+        tileIdx = pickSpawnTileForSector(state, entry.sectorIdx, pool);
       } else {
         continue;
       }

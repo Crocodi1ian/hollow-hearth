@@ -13,18 +13,23 @@ import {
   createEmptySeeds,
   createEmptyWallet,
   rebuildStaticLightCache,
-  type BuildingEntity,
-  type CropEntity,
-  type DropEntity,
-  type EnemyEntity,
-  type ObstacleEntity,
-  type PetEntity,
-  type ProjectileEntity,
-  type ShrineEntity,
-  type SimState,
-  type VillagerEntity,
+  recomputeCavernLightField,
 } from '../sim/state.ts';
+import type {
+  BuildingEntity,
+  CropEntity,
+  DropEntity,
+  EnemyEntity,
+  ObstacleEntity,
+  PetEntity,
+  ProjectileEntity,
+  ShrineEntity,
+  SimState,
+  VillagerEntity,
+  WildlifeEntity,
+} from '../sim/types.ts';
 import {
+  DIRTY_CAVERN,
   DIRTY_FOG,
   DIRTY_NAV,
   DIRTY_TERRAIN,
@@ -34,6 +39,7 @@ import {
   MOVE_COST_NORMAL,
   MOVE_COST_PATH,
   MOVE_COST_ROUGH,
+  MOVE_COST_SHALLOW_FORD,
   MOVE_COST_WALL_BREACH,
   TerrainId,
   TILE_FLAG_PATH,
@@ -46,23 +52,36 @@ import {
   type WorldGeneratorFn,
   type WorldStateFactoryFn,
 } from '../world/types.ts';
-import { migrateV1ToV3, migrateV2ToV3 } from './migrations.ts';
+import { migrateV1ToV4, migrateV2ToV4, migrateV3ToV4 } from './migrations.ts';
 import {
+  decodeQuantizedRle,
   decodeReclaimedRle,
+  encodeQuantizedRle,
   encodeReclaimedRle,
   HH1_CODE_PREFIX,
+  HH1_DOT_PREFIX,
   HH2_CODE_PREFIX,
+  HH2_DOT_PREFIX,
   HH3_COMPRESSED_PREFIX,
   HH3_UNCOMPRESSED_PREFIX,
+  HH4_COMPRESSED_PREFIX,
+  HH4_UNCOMPRESSED_PREFIX,
   SAVE_VERSION,
   validateLegacyV1State,
   validateLegacyV2State,
   validateSavePayloadV3,
+  validateSavePayloadV4,
   type AddedObstacleRecord,
   type PartialFogRecord,
-  type SavePayloadV3,
+  type SavePayloadV4,
   type TileDeltaRecord,
 } from './schema.ts';
+import {
+  applySurfaceTerrainOverrides,
+  applyV4MigrationTerracing,
+  getRecordedTerraceOverrides,
+  type TerracingFootprint,
+} from './terracing.ts';
 
 const DYNAMIC_TILE_FLAG_MASK =
   TILE_FLAG_PATH |
@@ -74,13 +93,18 @@ const DYNAMIC_TILE_FLAG_MASK =
 
 const MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024;
 
-function terrainNativeMoveCost(terrain: number): number {
+export type MigratedSourceVersion = 1 | 2 | 3;
+
+function terrainNativeMoveCost(terrain: number, waterDepth = 0): number {
   switch (terrain) {
     case TerrainId.MARSH_BOG:
       return MOVE_COST_BOG;
     case TerrainId.SHOALS_BEACH:
     case TerrainId.BASALT_CRAG:
       return MOVE_COST_ROUGH;
+    case TerrainId.FRESHWATER_STREAM:
+      return waterDepth < 0.25 ? MOVE_COST_SHALLOW_FORD : MOVE_COST_IMPASSABLE;
+    case TerrainId.FRESHWATER_POND:
     case TerrainId.DEEP_OCEAN:
     case TerrainId.SHALLOW_WATER:
     case TerrainId.CLIFF_ROCK:
@@ -88,6 +112,10 @@ function terrainNativeMoveCost(terrain: number): number {
     default:
       return MOVE_COST_NORMAL;
   }
+}
+
+function isLandTerrain(terrain: number): boolean {
+  return terrain !== TerrainId.DEEP_OCEAN && terrain !== TerrainId.SHALLOW_WATER;
 }
 
 // ─── Zero-Dependency Base64url Codec ─────────────────────────────────────────
@@ -265,10 +293,10 @@ async function decompressDeflateRawSafe(input: Uint8Array): Promise<Uint8Array |
   }
 }
 
-// ─── Seed + Sparse Delta Extractor ───────────────────────────────────────────
-export function encodeStateToV3Payload(state: SimState): SavePayloadV3 {
+// ─── Rev 4.0 Seed + Multi-Layer Sparse Delta Extractor ───────────────────────
+export function encodeStateToV4Payload(state: SimState): SavePayloadV4 {
   const { world } = state;
-  const { grid, config } = world;
+  const { grid, cavern, config } = world;
   const tileCount = grid.width * grid.height;
 
   // Sparse non-zero wallet & seed records
@@ -281,11 +309,13 @@ export function encodeStateToV3Payload(state: SimState): SavePayloadV3 {
     if (state.seeds[id] !== 0) sparseSeeds[id] = state.seeds[id];
   }
 
-  // Reclaimed bitset RLE + sparse fractional miasma/seaFog deltas for exact checksum parity
+  // Reclaimed bitset RLE + sparse fractional miasma/seaFog + compact wetness RLE
   const reclaimedRle = encodeReclaimedRle(grid.islandMiasma, 0.35);
   const partialMiasma: PartialFogRecord[] = [];
   const seaFogDeltas: PartialFogRecord[] = [];
   const tileFlagDeltas: TileDeltaRecord[] = [];
+  const cavernTileFlagDeltas: TileDeltaRecord[] = [];
+  let hasAnyWetness = false;
 
   for (let i = 0; i < tileCount; i++) {
     const m = grid.islandMiasma[i];
@@ -296,59 +326,102 @@ export function encodeStateToV3Payload(state: SimState): SavePayloadV3 {
     if (sf > 0.0005) {
       seaFogDeltas.push([i, Math.round(sf * 1000)]);
     }
+    if (!hasAnyWetness && grid.wetness[i] > 0.0005) {
+      hasAnyWetness = true;
+    }
     const dynFlags = grid.tileFlags[i] & DYNAMIC_TILE_FLAG_MASK;
     if (dynFlags !== 0) {
       tileFlagDeltas.push([i, dynFlags]);
     }
+    const cavDynFlags = cavern.tileFlags[i] & DYNAMIC_TILE_FLAG_MASK;
+    if (cavDynFlags !== 0) {
+      cavernTileFlagDeltas.push([i, cavDynFlags]);
+    }
   }
 
-  // Obstacle deltas relative to deterministic world.initialObstacles
-  const initialObsByIdx = new Map<number, { kind: ObstacleEntity['kind']; hp: number }>();
+  // Surface (layer 0) & Cavern (layer 1) obstacle deltas relative to world.initialObstacles
+  const initSurfaceObs = new Map<number, { kind: ObstacleEntity['kind']; hp: number }>();
+  const initCavernObs = new Map<number, { kind: ObstacleEntity['kind']; hp: number }>();
   for (const initObs of world.initialObstacles) {
-    if (world.inBounds(initObs.tx, initObs.ty)) {
-      initialObsByIdx.set(world.tileIndex(initObs.tx, initObs.ty), {
-        kind: initObs.kind,
-        hp: initObs.hp,
-      });
+    if (!world.inBounds(initObs.tx, initObs.ty)) continue;
+    const idx = world.tileIndex(initObs.tx, initObs.ty);
+    if ((initObs.layer ?? 0) === 1) {
+      initCavernObs.set(idx, { kind: initObs.kind, hp: initObs.hp });
+    } else {
+      initSurfaceObs.set(idx, { kind: initObs.kind, hp: initObs.hp });
     }
   }
 
-  const currentObsByIdx = new Map<number, ObstacleEntity>();
+  const curSurfaceObs = new Map<number, ObstacleEntity>();
+  const curCavernObs = new Map<number, ObstacleEntity>();
   for (const obs of state.obstacles.values()) {
-    if (world.inBounds(obs.tx, obs.ty)) {
-      currentObsByIdx.set(world.tileIndex(obs.tx, obs.ty), obs);
+    if (!world.inBounds(obs.tx, obs.ty)) continue;
+    const idx = world.tileIndex(obs.tx, obs.ty);
+    if (obs.layer === 1) {
+      curCavernObs.set(idx, obs);
+    } else {
+      curSurfaceObs.set(idx, obs);
     }
   }
 
-  const clearedObstacleTiles: number[] = [];
-  const addedObstacles: AddedObstacleRecord[] = [];
-
-  for (const [idx, initObs] of initialObsByIdx.entries()) {
-    const cur = currentObsByIdx.get(idx);
-    if (!cur) {
-      clearedObstacleTiles.push(idx);
-    } else if (cur.kind !== initObs.kind || cur.hp !== initObs.hp) {
-      clearedObstacleTiles.push(idx);
-      addedObstacles.push([cur.tx, cur.ty, cur.kind, cur.hp]);
+  const computeObstacleDelta = (
+    initMap: Map<number, { kind: ObstacleEntity['kind']; hp: number }>,
+    curMap: Map<number, ObstacleEntity>,
+  ): { cleared: number[]; added: AddedObstacleRecord[] } => {
+    const cleared: number[] = [];
+    const added: AddedObstacleRecord[] = [];
+    for (const [idx, initObs] of initMap.entries()) {
+      const cur = curMap.get(idx);
+      if (!cur) {
+        cleared.push(idx);
+      } else if (cur.kind !== initObs.kind || cur.hp !== initObs.hp) {
+        cleared.push(idx);
+        added.push([cur.tx, cur.ty, cur.kind, cur.hp]);
+      }
     }
-  }
-  for (const [idx, cur] of currentObsByIdx.entries()) {
-    if (!initialObsByIdx.has(idx)) {
-      addedObstacles.push([cur.tx, cur.ty, cur.kind, cur.hp]);
+    for (const [idx, cur] of curMap.entries()) {
+      if (!initMap.has(idx)) {
+        added.push([cur.tx, cur.ty, cur.kind, cur.hp]);
+      }
     }
+    return { cleared, added };
+  };
+
+  const surfaceObsDelta = computeObstacleDelta(initSurfaceObs, curSurfaceObs);
+  const cavernObsDelta = computeObstacleDelta(initCavernObs, curCavernObs);
+
+  const discoveredPortalIds: number[] = [];
+  for (const portal of world.portals) {
+    if (portal.discovered) discoveredPortalIds.push(portal.id);
   }
 
-  const rngState = state.rngSim.getState();
+  const rngSimState = state.rngSim.getState();
+  const rngWeatherState = state.rngWeather.getState();
+  const rngEcologyState = state.rngEcology.getState();
+  const deepheartCleansed =
+    state.deepheartCleansed || Boolean(state.shrines.get('deepheart_sanctum')?.cleansed);
 
-  const payload: SavePayloadV3 = {
+  const payload: SavePayloadV4 = {
     version: SAVE_VERSION,
     worldConfig: {
       seed: config.seed,
       width: config.width,
       height: config.height,
-      generatorVersion: 3,
+      generatorVersion: 4,
     },
-    rngSimState: [rngState[0], rngState[1], rngState[2], rngState[3]],
+    rngSimState: [rngSimState[0], rngSimState[1], rngSimState[2], rngSimState[3]],
+    rngWeatherState: [
+      rngWeatherState[0],
+      rngWeatherState[1],
+      rngWeatherState[2],
+      rngWeatherState[3],
+    ],
+    rngEcologyState: [
+      rngEcologyState[0],
+      rngEcologyState[1],
+      rngEcologyState[2],
+      rngEcologyState[3],
+    ],
     tick: state.tick,
     nextEntityId: state.nextEntityId,
     day: state.day,
@@ -363,6 +436,13 @@ export function encodeStateToV3Payload(state: SimState): SavePayloadV3 {
     peacefulMode: state.peacefulMode,
     moonModifier: state.moonModifier,
     isLanternNight: state.isLanternNight,
+
+    activeLayer: state.activeLayer,
+    weather: { ...state.weather },
+    frostwardDaysRemaining: state.buffs.frostwardDaysLeft,
+    discoveredPortalIds,
+    deepheartCleansed,
+
     wallet: sparseWallet,
     seeds: sparseSeeds,
     selectedSeed: state.selectedSeed,
@@ -400,32 +480,44 @@ export function encodeStateToV3Payload(state: SimState): SavePayloadV3 {
           })),
         }
       : null,
+
     reclaimedRle,
     tileFlagDeltas,
-    clearedObstacleTiles,
-    addedObstacles,
-    buildings: Array.from(state.buildings.values()).map((b) => ({
-      id: b.id,
-      defId: b.defId,
-      tx: b.tx,
-      ty: b.ty,
-      level: b.level,
-      hp: b.hp,
-      maxHp: b.maxHp,
-      ruined: b.ruined,
-      constructionProgress: b.constructionProgress,
-      overbright: b.overbright,
-      cooldown: b.cooldown,
-      lastAngle: b.lastAngle,
-      pulseTimer: b.pulseTimer,
-      targeting: b.targeting,
-      assignedVillagerIds: [...b.assignedVillagerIds],
-    })),
+    clearedObstacleTiles: surfaceObsDelta.cleared,
+    addedObstacles: surfaceObsDelta.added,
+    cavernDelta: {
+      tileFlagDeltas: cavernTileFlagDeltas,
+      clearedObstacleTiles: cavernObsDelta.cleared,
+      addedObstacles: cavernObsDelta.added,
+    },
+
+    buildings: Array.from(state.buildings.values()).map((b) => {
+      const rec = {
+        id: b.id,
+        defId: b.defId,
+        tx: b.tx,
+        ty: b.ty,
+        layer: b.layer,
+        level: b.level,
+        hp: b.hp,
+        maxHp: b.maxHp,
+        ruined: b.ruined,
+        constructionProgress: b.constructionProgress,
+        overbright: b.overbright,
+        cooldown: b.cooldown,
+        lastAngle: b.lastAngle,
+        pulseTimer: b.pulseTimer,
+        targeting: b.targeting,
+        assignedVillagerIds: [...b.assignedVillagerIds],
+      };
+      return b.crystalLensInstalled ? { ...rec, crystalLensInstalled: true } : rec;
+    }),
     crops: Array.from(state.crops.values()).map((c) => ({
       id: c.id,
       cropId: c.cropId,
       tx: c.tx,
       ty: c.ty,
+      layer: c.layer,
       growth: c.growth,
       wateredToday: c.wateredToday,
       wateredBonus: c.wateredBonus,
@@ -437,6 +529,7 @@ export function encodeStateToV3Payload(state: SimState): SavePayloadV3 {
       biomeId: sh.biomeId,
       tx: sh.tx,
       ty: sh.ty,
+      layer: sh.layer,
       discovered: sh.discovered,
       cleansed: sh.cleansed,
       usedToday: sh.usedToday,
@@ -456,6 +549,7 @@ export function encodeStateToV3Payload(state: SimState): SavePayloadV3 {
         traits: [v.traits[0], v.traits[1]],
         preferredJob: v.preferredJob,
         favoriteGift: v.favoriteGift,
+        layer: v.layer,
         x: v.x,
         y: v.y,
         facingX: v.facingX,
@@ -468,6 +562,8 @@ export function encodeStateToV3Payload(state: SimState): SavePayloadV3 {
         taskTargetY: v.taskTargetY,
         taskTimer: v.taskTimer,
         indoors: v.indoors,
+        wearingCloak: v.wearingCloak,
+        shelteredInCave: v.shelteredInCave,
         warmth: v.warmth,
         rest: v.rest,
         social: v.social,
@@ -491,6 +587,7 @@ export function encodeStateToV3Payload(state: SimState): SavePayloadV3 {
       id: p.id,
       petId: p.petId,
       adopted: p.adopted,
+      layer: p.layer,
       x: p.x,
       y: p.y,
       homeX: p.homeX,
@@ -503,9 +600,26 @@ export function encodeStateToV3Payload(state: SimState): SavePayloadV3 {
       behaviorTimer: p.behaviorTimer,
       perkCooldown: p.perkCooldown,
     })),
+    wildlife: Array.from(state.wildlife.values()).map((wl) => ({
+      id: wl.id,
+      kind: wl.kind,
+      herdId: wl.herdId,
+      layer: wl.layer,
+      x: wl.x,
+      y: wl.y,
+      z: wl.z,
+      vx: wl.vx,
+      vy: wl.vy,
+      state: wl.state,
+      stateTimer: Math.max(0, wl.stateTimer),
+      homeX: wl.homeX,
+      homeY: wl.homeY,
+    })),
+    floraBlooms: state.floraBlooms.map((fb) => ({ ...fb })),
     enemies: Array.from(state.enemies.values()).map((e) => ({
       id: e.id,
       defId: e.defId,
+      layer: e.layer,
       x: e.x,
       y: e.y,
       facingX: e.facingX,
@@ -527,6 +641,7 @@ export function encodeStateToV3Payload(state: SimState): SavePayloadV3 {
     projectiles: Array.from(state.projectiles.values()).map((pr) => ({
       id: pr.id,
       kind: pr.kind,
+      layer: pr.layer,
       x: pr.x,
       y: pr.y,
       targetX: pr.targetX,
@@ -541,6 +656,7 @@ export function encodeStateToV3Payload(state: SimState): SavePayloadV3 {
     })),
     drops: Array.from(state.drops.values()).map((d) => ({
       id: d.id,
+      layer: d.layer,
       x: d.x,
       y: d.y,
       embers: d.embers,
@@ -554,23 +670,37 @@ export function encodeStateToV3Payload(state: SimState): SavePayloadV3 {
 
   if (partialMiasma.length > 0) payload.partialMiasma = partialMiasma;
   if (seaFogDeltas.length > 0) payload.seaFogDeltas = seaFogDeltas;
+  if (hasAnyWetness) payload.wetnessRle = encodeQuantizedRle(grid.wetness, 1000);
+
+  const terraceOverrides = getRecordedTerraceOverrides(grid);
+  if (terraceOverrides.length > 0) {
+    payload.surfaceTerrainOverrides = terraceOverrides;
+  }
 
   return payload;
 }
 
-// ─── Seed + Sparse Delta Hydrator ────────────────────────────────────────────
-export function hydrateV3PayloadToState(
-  payload: SavePayloadV3,
+/** Backward-compatible alias for Rev 4 encoding. */
+export const encodeStateToV3Payload = encodeStateToV4Payload;
+
+// ─── Rev 4.0 Seed + Multi-Layer Sparse Delta Hydrator ────────────────────────
+export function hydrateV4PayloadToState(
+  payload: SavePayloadV4,
   content: ContentRegistries,
   generateWorld: WorldGeneratorFn,
   createWorld: WorldStateFactoryFn,
 ): SimState {
   const generated = generateWorld(payload.worldConfig, content);
   const world = createWorld(generated);
-  const { grid } = world;
+  const { grid, cavern } = world;
   const tileCount = grid.width * grid.height;
 
-  // Reset occupancy tables before applying persisted entities & deltas
+  // 0. Replay recorded auto-terracing terrain overrides first
+  if (payload.surfaceTerrainOverrides && payload.surfaceTerrainOverrides.length > 0) {
+    applySurfaceTerrainOverrides(world, payload.surfaceTerrainOverrides);
+  }
+
+  // Reset occupancy tables on BOTH layers before applying persisted entities & deltas
   grid.buildingAt.fill(0);
   grid.obstacleAt.fill(0);
   grid.cropAt.fill(0);
@@ -578,7 +708,12 @@ export function hydrateV3PayloadToState(
   grid.seaFogCurr.fill(0);
   grid.seaFogNext.fill(0);
 
-  // 1. Apply reclaimed RLE bitset + exact partial miasma & seaFog deltas
+  cavern.buildingAt.fill(0);
+  cavern.obstacleAt.fill(0);
+  cavern.cropAt.fill(0);
+  cavern.shrineAt.fill(0);
+
+  // 1. Apply reclaimed RLE bitset + exact partial miasma, seaFog & wetness deltas
   const reclaimedBits = decodeReclaimedRle(payload.reclaimedRle, tileCount);
   if (reclaimedBits) {
     for (let i = 0; i < tileCount; i++) {
@@ -589,8 +724,8 @@ export function hydrateV3PayloadToState(
         grid.islandMiasma[i] = 1;
         grid.tileFlags[i] &= ~TILE_FLAG_RECLAIMED_EVER;
       }
-      // Clear dynamic flags before re-applying sparse tileFlagDeltas
       grid.tileFlags[i] &= ~DYNAMIC_TILE_FLAG_MASK;
+      cavern.tileFlags[i] &= ~DYNAMIC_TILE_FLAG_MASK;
     }
   }
 
@@ -610,17 +745,39 @@ export function hydrateV3PayloadToState(
     }
   }
 
+  if (payload.wetnessRle !== undefined) {
+    const decodedWet = decodeQuantizedRle(payload.wetnessRle, tileCount, 1000);
+    if (decodedWet) {
+      for (let i = 0; i < tileCount; i++) {
+        grid.wetness[i] = decodedWet[i] / 1000;
+      }
+    }
+  } else if (payload.wetnessDeltas) {
+    grid.wetness.fill(0);
+    for (const [idx, val1000] of payload.wetnessDeltas) {
+      if (idx >= 0 && idx < tileCount) {
+        grid.wetness[idx] = val1000 / 1000;
+      }
+    }
+  }
+
   let reclaimedLand = 0;
   for (let i = 0; i < tileCount; i++) {
-    const t = grid.terrainId[i];
-    const isLand = t >= TerrainId.SHOALS_BEACH && t <= TerrainId.CLIFF_ROCK;
-    if (isLand && grid.islandMiasma[i] < 0.35) {
+    if (isLandTerrain(grid.terrainId[i]) && grid.islandMiasma[i] < 0.35) {
       reclaimedLand++;
     }
   }
   world.reclaimedLandTiles = reclaimedLand;
 
-  // 2. Apply sparse dynamic tile flags (paths, tilled soil, watered, piers)
+  // 2. Restore discovered CavePortal IDs
+  const discoveredPortals = new Set<number>(payload.discoveredPortalIds);
+  let discoveredPortalsCount = 0;
+  for (const portal of world.portals) {
+    portal.discovered = discoveredPortals.has(portal.id);
+    if (portal.discovered) discoveredPortalsCount++;
+  }
+
+  // 3. Apply sparse dynamic tile flags on Surface & Cavern
   const pathCoords: Array<{ tx: number; ty: number }> = [];
   for (const [idx, flags] of payload.tileFlagDeltas) {
     if (idx < 0 || idx >= tileCount) continue;
@@ -637,7 +794,16 @@ export function hydrateV3PayloadToState(
     world.recomputePathWallMaskAround(pt.tx, pt.ty);
   }
 
-  // 3. Reconstruct wallet & seeds from sparse maps
+  for (const [idx, flags] of payload.cavernDelta.tileFlagDeltas) {
+    if (idx < 0 || idx >= tileCount) continue;
+    const masked = flags & DYNAMIC_TILE_FLAG_MASK;
+    cavern.tileFlags[idx] |= masked;
+    if ((masked & TILE_FLAG_PATH) !== 0 && cavern.solid[idx] === 0) {
+      cavern.moveCost[idx] = MOVE_COST_PATH;
+    }
+  }
+
+  // 4. Reconstruct wallet & seeds from sparse maps
   const wallet = createEmptyWallet();
   for (const id of RESOURCE_IDS) {
     const v = payload.wallet[id];
@@ -649,8 +815,10 @@ export function hydrateV3PayloadToState(
     if (typeof v === 'number') seeds[id] = v;
   }
 
-  // 4. Hydrate Buildings
+  // 5. Hydrate Buildings across Layer 0 (Surface) & Layer 1 (Cavern)
   const buildings = new Map<EntityId, BuildingEntity>();
+  const safetyTerraceFootprints: TerracingFootprint[] = [];
+
   for (const sb of payload.buildings) {
     const def = content.buildings.get(sb.defId);
     const entity: BuildingEntity = {
@@ -660,12 +828,14 @@ export function hydrateV3PayloadToState(
       ty: sb.ty,
       width: def.size[0],
       height: def.size[1],
+      layer: sb.layer,
       level: sb.level,
       hp: sb.hp,
       maxHp: sb.maxHp,
       ruined: sb.ruined,
       constructionProgress: sb.constructionProgress,
       overbright: sb.overbright,
+      crystalLensInstalled: Boolean(sb.crystalLensInstalled),
       cooldown: sb.cooldown,
       lastAngle: sb.lastAngle,
       pulseTimer: sb.pulseTimer,
@@ -673,19 +843,37 @@ export function hydrateV3PayloadToState(
       assignedVillagerIds: [...sb.assignedVillagerIds],
     };
     buildings.set(entity.id, entity);
-    const tileMoveCost = def.isPathFlag
-      ? MOVE_COST_PATH
-      : def.walkableTrap
-        ? MOVE_COST_ROUGH
-        : def.isWall
-          ? MOVE_COST_WALL_BREACH
-          : MOVE_COST_BUILDING_BREACH;
+
+    if (entity.layer === 0 && !def.requiresWater && !def.isBridge) {
+      safetyTerraceFootprints.push({
+        tx: entity.tx,
+        ty: entity.ty,
+        width: entity.width,
+        height: entity.height,
+      });
+    }
+
+    const tileMoveCost =
+      def.isPathFlag || def.isBridge
+        ? MOVE_COST_PATH
+        : def.walkableTrap
+          ? MOVE_COST_ROUGH
+          : def.isWall
+            ? MOVE_COST_WALL_BREACH
+            : MOVE_COST_BUILDING_BREACH;
+
     for (let dy = 0; dy < entity.height; dy++) {
       for (let dx = 0; dx < entity.width; dx++) {
         const px = entity.tx + dx;
         const py = entity.ty + dy;
-        if (world.inBounds(px, py)) {
-          const idx = world.tileIndex(px, py);
+        if (!world.inBounds(px, py)) continue;
+        const idx = world.tileIndex(px, py);
+        if (entity.layer === 1) {
+          if (!def.isPathFlag) cavern.buildingAt[idx] = entity.id;
+          if (!entity.ruined && cavern.solid[idx] === 0) {
+            cavern.moveCost[idx] = tileMoveCost;
+          }
+        } else {
           if (!def.isPathFlag) grid.buildingAt[idx] = entity.id;
           if (!entity.ruined) {
             grid.moveCost[idx] = tileMoveCost;
@@ -696,28 +884,43 @@ export function hydrateV3PayloadToState(
     }
   }
 
-  // 5. Hydrate Shrines
+  // 6. Hydrate Shrines across Surface & Cavern (including deepheart_sanctum on layer 1)
   const shrines = new Map<ShrineId, ShrineEntity>();
   for (const sh of payload.shrines) {
     const entity: ShrineEntity = { ...sh };
     shrines.set(entity.shrineId, entity);
     if (world.inBounds(entity.tx, entity.ty)) {
-      grid.shrineAt[world.tileIndex(entity.tx, entity.ty)] = entity.id;
+      const idx = world.tileIndex(entity.tx, entity.ty);
+      if (entity.layer === 1) {
+        cavern.shrineAt[idx] = entity.id;
+      } else {
+        grid.shrineAt[idx] = entity.id;
+      }
     }
   }
 
-  // 6. Hydrate Crops
+  // 7. Hydrate Crops across Surface & Cavern
   const crops = new Map<EntityId, CropEntity>();
   for (const c of payload.crops) {
     const entity: CropEntity = { ...c };
     crops.set(entity.id, entity);
     if (world.inBounds(entity.tx, entity.ty)) {
-      grid.cropAt[world.tileIndex(entity.tx, entity.ty)] = entity.id;
+      const idx = world.tileIndex(entity.tx, entity.ty);
+      if (entity.layer === 1) {
+        cavern.cropAt[idx] = entity.id;
+      } else {
+        grid.cropAt[idx] = entity.id;
+        safetyTerraceFootprints.push({ tx: entity.tx, ty: entity.ty, width: 1, height: 1, isCrop: true });
+      }
     }
   }
 
-  // 7. Reconstruct Obstacles from procedural baseline minus cleared + added
-  // Allocate into unused positive IDs so repeated save/load cycles never inflate nextEntityId
+  // Safety-net terracing (no-op for valid native Rev 4 placements; guards manually edited payloads)
+  if (!payload.surfaceTerrainOverrides && safetyTerraceFootprints.length > 0) {
+    applyV4MigrationTerracing(world, safetyTerraceFootprints);
+  }
+
+  // 8. Reconstruct Surface & Cavern Obstacles into unused positive IDs (never inflates nextEntityId!)
   const usedIds = new Set<number>();
   for (const b of payload.buildings) usedIds.add(b.id);
   for (const c of payload.crops) usedIds.add(c.id);
@@ -725,6 +928,7 @@ export function hydrateV3PayloadToState(
   for (const v of payload.villagers) usedIds.add(v.id);
   for (const pv of payload.pendingVisitors) usedIds.add(pv.id);
   for (const p of payload.pets) usedIds.add(p.id);
+  for (const wl of payload.wildlife) usedIds.add(wl.id);
   for (const e of payload.enemies) usedIds.add(e.id);
   for (const pr of payload.projectiles) usedIds.add(pr.id);
   for (const d of payload.drops) usedIds.add(d.id);
@@ -739,28 +943,51 @@ export function hydrateV3PayloadToState(
     return id;
   };
 
-  const clearedSet = new Set<number>(payload.clearedObstacleTiles);
+  const clearedSurfaceSet = new Set<number>(payload.clearedObstacleTiles);
+  const clearedCavernSet = new Set<number>(payload.cavernDelta.clearedObstacleTiles);
   const obstacles = new Map<EntityId, ObstacleEntity>();
 
   for (const initObs of world.initialObstacles) {
     if (!world.inBounds(initObs.tx, initObs.ty)) continue;
+    const layer = initObs.layer ?? 0;
     const idx = world.tileIndex(initObs.tx, initObs.ty);
-    if (clearedSet.has(idx)) continue;
-    if (grid.buildingAt[idx] !== 0 || grid.shrineAt[idx] !== 0 || grid.cropAt[idx] !== 0) {
-      continue;
+    if (layer === 1) {
+      if (clearedCavernSet.has(idx)) continue;
+      if (cavern.buildingAt[idx] !== 0 || cavern.shrineAt[idx] !== 0 || cavern.cropAt[idx] !== 0) {
+        continue;
+      }
+      const id = allocObstacleId();
+      const def = content.obstacles[initObs.kind];
+      obstacles.set(id, {
+        id,
+        kind: initObs.kind,
+        tx: initObs.tx,
+        ty: initObs.ty,
+        layer: 1,
+        hp: initObs.hp,
+        maxHp: def.maxHp,
+      });
+      cavern.obstacleAt[idx] = id;
+      cavern.moveCost[idx] = MOVE_COST_IMPASSABLE;
+    } else {
+      if (clearedSurfaceSet.has(idx)) continue;
+      if (grid.buildingAt[idx] !== 0 || grid.shrineAt[idx] !== 0 || grid.cropAt[idx] !== 0) {
+        continue;
+      }
+      const id = allocObstacleId();
+      const def = content.obstacles[initObs.kind];
+      obstacles.set(id, {
+        id,
+        kind: initObs.kind,
+        tx: initObs.tx,
+        ty: initObs.ty,
+        layer: 0,
+        hp: initObs.hp,
+        maxHp: def.maxHp,
+      });
+      grid.obstacleAt[idx] = id;
+      grid.moveCost[idx] = MOVE_COST_IMPASSABLE;
     }
-    const id = allocObstacleId();
-    const def = content.obstacles[initObs.kind];
-    obstacles.set(id, {
-      id,
-      kind: initObs.kind,
-      tx: initObs.tx,
-      ty: initObs.ty,
-      hp: initObs.hp,
-      maxHp: def.maxHp,
-    });
-    grid.obstacleAt[idx] = id;
-    grid.moveCost[idx] = MOVE_COST_IMPASSABLE;
   }
 
   for (const [tx, ty, kind, hp] of payload.addedObstacles) {
@@ -771,20 +998,26 @@ export function hydrateV3PayloadToState(
     if (prevObs !== 0) obstacles.delete(prevObs);
     const id = allocObstacleId();
     const def = content.obstacles[kind];
-    obstacles.set(id, {
-      id,
-      kind,
-      tx,
-      ty,
-      hp,
-      maxHp: def.maxHp,
-    });
+    obstacles.set(id, { id, kind, tx, ty, layer: 0, hp, maxHp: def.maxHp });
     grid.obstacleAt[idx] = id;
     grid.moveCost[idx] = MOVE_COST_IMPASSABLE;
   }
 
+  for (const [tx, ty, kind, hp] of payload.cavernDelta.addedObstacles) {
+    if (!world.inBounds(tx, ty)) continue;
+    const idx = world.tileIndex(tx, ty);
+    if (cavern.buildingAt[idx] !== 0 || cavern.shrineAt[idx] !== 0) continue;
+    const prevObs = cavern.obstacleAt[idx];
+    if (prevObs !== 0) obstacles.delete(prevObs);
+    const id = allocObstacleId();
+    const def = content.obstacles[kind];
+    obstacles.set(id, { id, kind, tx, ty, layer: 1, hp, maxHp: def.maxHp });
+    cavern.obstacleAt[idx] = id;
+    cavern.moveCost[idx] = MOVE_COST_IMPASSABLE;
+  }
+
   // Restore terrain-native moveCost on cleared obstacle tiles without buildings/obstacles/paths
-  for (const idx of clearedSet) {
+  for (const idx of clearedSurfaceSet) {
     if (
       idx >= 0 &&
       idx < tileCount &&
@@ -793,21 +1026,31 @@ export function hydrateV3PayloadToState(
       (grid.tileFlags[idx] & TILE_FLAG_PATH) === 0
     ) {
       const t = grid.terrainId[idx];
-      if (t >= TerrainId.SHOALS_BEACH && t <= TerrainId.BASALT_CRAG) {
-        grid.moveCost[idx] = terrainNativeMoveCost(t);
+      if (isLandTerrain(t) && t !== TerrainId.CLIFF_ROCK) {
+        grid.moveCost[idx] = terrainNativeMoveCost(t, grid.waterDepth[idx]);
       }
     }
   }
+  for (const idx of clearedCavernSet) {
+    if (
+      idx >= 0 &&
+      idx < tileCount &&
+      cavern.solid[idx] === 0 &&
+      cavern.buildingAt[idx] === 0 &&
+      cavern.obstacleAt[idx] === 0 &&
+      (cavern.tileFlags[idx] & TILE_FLAG_PATH) === 0
+    ) {
+      cavern.moveCost[idx] = MOVE_COST_NORMAL;
+    }
+  }
 
-  // 8. Hydrate Villagers, Pets, Enemies, Projectiles, Drops
+  // 9. Hydrate Villagers, Pets, Wildlife, Enemies, Projectiles, Drops
   const villagers = new Map<EntityId, VillagerEntity>();
   for (const sv of payload.villagers) {
     const bonds: Record<EntityId, number> = {};
     for (const [k, val] of Object.entries(sv.bonds)) {
       const numKey = Number(k);
-      if (Number.isInteger(numKey) && numKey >= 1) {
-        bonds[numKey] = val;
-      }
+      if (Number.isInteger(numKey) && numKey >= 1) bonds[numKey] = val;
     }
     villagers.set(sv.id, {
       id: sv.id,
@@ -818,6 +1061,7 @@ export function hydrateV3PayloadToState(
       traits: [sv.traits[0], sv.traits[1]],
       preferredJob: sv.preferredJob,
       favoriteGift: sv.favoriteGift,
+      layer: sv.layer,
       x: sv.x,
       y: sv.y,
       prevX: sv.x,
@@ -836,6 +1080,8 @@ export function hydrateV3PayloadToState(
       pendingPath: null,
       reservedKey: null,
       indoors: sv.indoors,
+      wearingCloak: sv.wearingCloak,
+      shelteredInCave: sv.shelteredInCave,
       warmth: sv.warmth,
       rest: sv.rest,
       social: sv.social,
@@ -858,6 +1104,7 @@ export function hydrateV3PayloadToState(
       id: sp.id,
       petId: sp.petId,
       adopted: sp.adopted,
+      layer: sp.layer,
       x: sp.x,
       y: sp.y,
       prevX: sp.x,
@@ -871,6 +1118,17 @@ export function hydrateV3PayloadToState(
       behaviorState: sp.behaviorState,
       behaviorTimer: sp.behaviorTimer,
       perkCooldown: sp.perkCooldown,
+    });
+  }
+
+  const wildlife = new Map<EntityId, WildlifeEntity>();
+  for (const wl of payload.wildlife) {
+    wildlife.set(wl.id, {
+      ...wl,
+      stateTimer: Math.max(0, wl.stateTimer),
+      prevX: wl.x,
+      prevY: wl.y,
+      prevZ: wl.z,
     });
   }
 
@@ -898,8 +1156,15 @@ export function hydrateV3PayloadToState(
   }
 
   grid.chunkDirty.fill(DIRTY_TERRAIN | DIRTY_FOG | DIRTY_NAV);
+  cavern.chunkDirty.fill(DIRTY_CAVERN);
   grid.navVersion++;
-  grid.fogVersion++;
+  grid.miasmaVersion++;
+  grid.seaFogVersion++;
+  cavern.cavernVersion++;
+
+  const frostwardDaysLeft = Math.max(payload.buffs.frostwardDaysLeft, payload.frostwardDaysRemaining);
+  const deepheartCleansed =
+    payload.deepheartCleansed || Boolean(shrines.get('deepheart_sanctum')?.cleansed);
 
   const state: SimState = {
     saveVersion: SAVE_VERSION,
@@ -907,6 +1172,8 @@ export function hydrateV3PayloadToState(
     nextEntityId: Math.max(payload.nextEntityId, maxUsedObsId + 1),
     world,
     rngSim: new SeededRng(payload.rngSimState),
+    rngWeather: new SeededRng(payload.rngWeatherState),
+    rngEcology: new SeededRng(payload.rngEcologyState),
     day: payload.day,
     phase: payload.phase,
     clockHour: payload.clockHour,
@@ -919,6 +1186,10 @@ export function hydrateV3PayloadToState(
     peacefulMode: payload.peacefulMode,
     moonModifier: payload.moonModifier,
     isLanternNight: payload.isLanternNight,
+    activeLayer: payload.activeLayer,
+    weather: { ...payload.weather },
+    discoveredPortalsCount,
+    deepheartCleansed,
     wallet,
     seeds,
     selectedSeed: payload.selectedSeed,
@@ -943,6 +1214,8 @@ export function hydrateV3PayloadToState(
       traits: [pv.traits[0], pv.traits[1]] as const,
     })),
     pets,
+    wildlife,
+    floraBlooms: payload.floraBlooms.map((fb) => ({ ...fb })),
     enemies,
     projectiles,
     drops,
@@ -957,7 +1230,10 @@ export function hydrateV3PayloadToState(
       : null,
     waveQueue: payload.waveQueue.map((w) => ({ ...w })),
     nightStats: { ...payload.nightStats },
-    buffs: { ...payload.buffs },
+    buffs: {
+      ...payload.buffs,
+      frostwardDaysLeft,
+    },
     onboarding: {
       active: payload.onboarding.active,
       dismissed: payload.onboarding.dismissed,
@@ -977,17 +1253,28 @@ export function hydrateV3PayloadToState(
     uiRevision: 1,
   };
 
+  recomputeCavernLightField(state, content);
+  if (payload.cavernDelta.lightDeltas) {
+    for (const [idx, val1000] of payload.cavernDelta.lightDeltas) {
+      if (idx >= 0 && idx < tileCount) {
+        cavern.lightField[idx] = val1000 / 1000;
+      }
+    }
+  }
   rebuildStaticLightCache(state, content);
   return state;
 }
 
-// ─── JSON Dispatch Helper (v3 / v2 / v1) ─────────────────────────────────────
+/** Backward-compatible alias for Rev 4 hydration. */
+export const hydrateV3PayloadToState = hydrateV4PayloadToState;
+
+// ─── JSON Dispatch Helper (v4 / v3 / v2 / v1) ────────────────────────────────
 export function parseAnySaveJson(
   rawJson: string,
   content: ContentRegistries,
   generateWorld: WorldGeneratorFn,
   createWorld: WorldStateFactoryFn,
-): { state: SimState; migratedFrom?: 1 | 2 } | null {
+): { state: SimState; migratedFrom?: MigratedSourceVersion } | null {
   try {
     const parsed: unknown = JSON.parse(rawJson);
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
@@ -996,21 +1283,27 @@ export function parseAnySaveJson(
     const version = (parsed as Record<string, unknown>).version;
 
     if (version === SAVE_VERSION) {
-      if (!validateSavePayloadV3(parsed)) return null;
+      if (!validateSavePayloadV4(parsed)) return null;
       return {
-        state: hydrateV3PayloadToState(parsed, content, generateWorld, createWorld),
+        state: hydrateV4PayloadToState(parsed, content, generateWorld, createWorld),
       };
+    }
+
+    if (version === 3) {
+      if (!validateSavePayloadV3(parsed)) return null;
+      const migrated = migrateV3ToV4(parsed, content, generateWorld, createWorld);
+      return migrated ? { state: migrated, migratedFrom: 3 } : null;
     }
 
     if (version === 2) {
       if (!validateLegacyV2State(parsed)) return null;
-      const migrated = migrateV2ToV3(parsed, content, generateWorld, createWorld);
+      const migrated = migrateV2ToV4(parsed, content, generateWorld, createWorld);
       return migrated ? { state: migrated, migratedFrom: 2 } : null;
     }
 
     if (version === 1) {
       if (!validateLegacyV1State(parsed)) return null;
-      const migrated = migrateV1ToV3(parsed, content, generateWorld, createWorld);
+      const migrated = migrateV1ToV4(parsed, content, generateWorld, createWorld);
       return migrated ? { state: migrated, migratedFrom: 1 } : null;
     }
 
@@ -1020,18 +1313,37 @@ export function parseAnySaveJson(
   }
 }
 
-// ─── Portable Save Codes: HH3. (deflate-raw) / HH3U. / HH2: / HH1: / JSON ───
+// ─── Portable Save Codes: HH4. / HH4U. / HH3. / HH3U. / HH2: / HH1: / JSON ──
 export async function exportSaveCodeAsync(state: SimState): Promise<string> {
-  const payload = encodeStateToV3Payload(state);
+  const payload = encodeStateToV4Payload(state);
   const json = JSON.stringify(payload);
   const utf8Bytes = new TextEncoder().encode(json);
 
   const compressed = await compressDeflateRawSafe(utf8Bytes);
   if (compressed && compressed.length > 0) {
-    return `${HH3_COMPRESSED_PREFIX}${crc32Hex(compressed)}.${bytesToBase64Url(compressed)}`;
+    return `${HH4_COMPRESSED_PREFIX}${crc32Hex(compressed)}.${bytesToBase64Url(compressed)}`;
   }
 
-  return `${HH3_UNCOMPRESSED_PREFIX}${crc32Hex(utf8Bytes)}.${bytesToBase64Url(utf8Bytes)}`;
+  return `${HH4_UNCOMPRESSED_PREFIX}${crc32Hex(utf8Bytes)}.${bytesToBase64Url(utf8Bytes)}`;
+}
+
+async function decodeCrcEnvelope(
+  rest: string,
+  compressed: boolean,
+): Promise<string | null> {
+  const dotIdx = rest.indexOf('.');
+  if (dotIdx !== 8 || rest.indexOf('.', dotIdx + 1) !== -1) return null;
+  const expectedCrc = rest.slice(0, 8).toLowerCase();
+  if (!/^[0-9a-f]{8}$/.test(expectedCrc)) return null;
+  const encodedPayload = rest.slice(9);
+  const rawBytes = base64UrlToBytes(encodedPayload);
+  if (!rawBytes || rawBytes.length === 0) return null;
+  if (crc32Hex(rawBytes) !== expectedCrc) return null;
+
+  const utf8Bytes = compressed ? await decompressDeflateRawSafe(rawBytes) : rawBytes;
+  if (!utf8Bytes) return null;
+
+  return new TextDecoder('utf-8', { fatal: true }).decode(utf8Bytes);
 }
 
 export async function importSaveCodeAsync(
@@ -1039,13 +1351,13 @@ export async function importSaveCodeAsync(
   content: ContentRegistries,
   generateWorld: WorldGeneratorFn,
   createWorld: WorldStateFactoryFn,
-): Promise<{ state: SimState; migratedFrom?: 1 | 2 } | null> {
+): Promise<{ state: SimState; migratedFrom?: MigratedSourceVersion } | null> {
   try {
     if (typeof rawCode !== 'string') return null;
     const trimmed = rawCode.trim();
     if (trimmed.length === 0) return null;
 
-    // 1. Raw JSON fallback (v1, v2, or v3)
+    // 1. Raw JSON fallback (v1, v2, v3, or v4)
     if (trimmed.startsWith('{')) {
       return parseAnySaveJson(trimmed, content, generateWorld, createWorld);
     }
@@ -1053,48 +1365,42 @@ export async function importSaveCodeAsync(
     // Remove line-wrap whitespace inside portable codes
     const compact = trimmed.replace(/\s+/g, '');
 
-    // 2. HH3.<crc32_8hex>.<base64url(deflate-raw(utf8))>
+    // 2. Rev 4.0 compressed (HH4.) and uncompressed (HH4U.)
+    if (compact.startsWith(HH4_COMPRESSED_PREFIX)) {
+      const json = await decodeCrcEnvelope(compact.slice(HH4_COMPRESSED_PREFIX.length), true);
+      return json ? parseAnySaveJson(json, content, generateWorld, createWorld) : null;
+    }
+    if (compact.startsWith(HH4_UNCOMPRESSED_PREFIX)) {
+      const json = await decodeCrcEnvelope(compact.slice(HH4_UNCOMPRESSED_PREFIX.length), false);
+      return json ? parseAnySaveJson(json, content, generateWorld, createWorld) : null;
+    }
+
+    // 3. Legacy Rev 3.0 compressed (HH3.) and uncompressed (HH3U.)
     if (compact.startsWith(HH3_COMPRESSED_PREFIX)) {
-      const rest = compact.slice(HH3_COMPRESSED_PREFIX.length);
-      const dotIdx = rest.indexOf('.');
-      if (dotIdx !== 8 || rest.indexOf('.', dotIdx + 1) !== -1) return null;
-      const expectedCrc = rest.slice(0, 8).toLowerCase();
-      if (!/^[0-9a-f]{8}$/.test(expectedCrc)) return null;
-      const encodedPayload = rest.slice(9);
-      const compressedBytes = base64UrlToBytes(encodedPayload);
-      if (!compressedBytes || compressedBytes.length === 0) return null;
-      if (crc32Hex(compressedBytes) !== expectedCrc) return null;
-
-      const decompressed = await decompressDeflateRawSafe(compressedBytes);
-      if (!decompressed) return null;
-
-      const json = new TextDecoder('utf-8', { fatal: true }).decode(decompressed);
-      return parseAnySaveJson(json, content, generateWorld, createWorld);
+      const json = await decodeCrcEnvelope(compact.slice(HH3_COMPRESSED_PREFIX.length), true);
+      return json ? parseAnySaveJson(json, content, generateWorld, createWorld) : null;
     }
-
-    // 3. HH3U.<crc32_8hex>.<base64url(utf8)> uncompressed fallback
     if (compact.startsWith(HH3_UNCOMPRESSED_PREFIX)) {
-      const rest = compact.slice(HH3_UNCOMPRESSED_PREFIX.length);
-      const dotIdx = rest.indexOf('.');
-      if (dotIdx !== 8 || rest.indexOf('.', dotIdx + 1) !== -1) return null;
-      const expectedCrc = rest.slice(0, 8).toLowerCase();
-      if (!/^[0-9a-f]{8}$/.test(expectedCrc)) return null;
-      const encodedPayload = rest.slice(9);
-      const utf8Bytes = base64UrlToBytes(encodedPayload);
-      if (!utf8Bytes || utf8Bytes.length === 0) return null;
-      if (crc32Hex(utf8Bytes) !== expectedCrc) return null;
-
-      const json = new TextDecoder('utf-8', { fatal: true }).decode(utf8Bytes);
-      return parseAnySaveJson(json, content, generateWorld, createWorld);
+      const json = await decodeCrcEnvelope(compact.slice(HH3_UNCOMPRESSED_PREFIX.length), false);
+      return json ? parseAnySaveJson(json, content, generateWorld, createWorld) : null;
     }
 
-    // 4. Legacy Rev 2.0 (HH2:) and Rev 1.0 (HH1:) portable codes
-    if (compact.startsWith(HH2_CODE_PREFIX) || compact.startsWith(HH1_CODE_PREFIX)) {
-      const prefixLen = compact.startsWith(HH2_CODE_PREFIX)
-        ? HH2_CODE_PREFIX.length
-        : HH1_CODE_PREFIX.length;
-      const payload = compact.slice(prefixLen);
-      const utf8Bytes = base64UrlToBytes(payload);
+    // 4. Legacy Rev 2.0 (HH2: / HH2.) and Rev 1.0 (HH1: / HH1.) portable codes
+    if (
+      compact.startsWith(HH2_CODE_PREFIX) ||
+      compact.startsWith(HH1_CODE_PREFIX) ||
+      compact.startsWith(HH2_DOT_PREFIX) ||
+      compact.startsWith(HH1_DOT_PREFIX)
+    ) {
+      const payloadPart = compact.slice(4);
+      // Support optional CRC envelope for dot-prefixed legacy codes if present
+      if (payloadPart.indexOf('.') === 8) {
+        const jsonFromEnv = await decodeCrcEnvelope(payloadPart, false);
+        if (jsonFromEnv) {
+          return parseAnySaveJson(jsonFromEnv, content, generateWorld, createWorld);
+        }
+      }
+      const utf8Bytes = base64UrlToBytes(payloadPart);
       if (!utf8Bytes || utf8Bytes.length === 0) return null;
 
       const json = new TextDecoder('utf-8', { fatal: true }).decode(utf8Bytes);

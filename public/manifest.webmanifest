@@ -1,12 +1,13 @@
 {
   "name": "Hollow Hearth",
   "short_name": "Hollow Hearth",
-  "description": "Reclaim a procedural Halloween island from ancient miasma, grow a living autumn township with villagers and pets, and defend your cozy hearth from rolling Sea-Fog.",
+  "description": "Explore a living 3D autumn island of rolling hills, mountains, streams, and subterranean caverns, brave dynamic weather, grow a cozy Halloween township, and banish ancient miasma.",
   "start_url": "./",
   "display": "standalone",
   "orientation": "any",
   "background_color": "#0e0b1a",
   "theme_color": "#0e0b1a",
+  "categories": ["games", "entertainment"],
   "icons": [
     {
       "src": "./art/icon-192.png",

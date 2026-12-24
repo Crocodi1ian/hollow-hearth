@@ -38,9 +38,10 @@ export function computeReclaimedLandTiles(grid: WorldGrid): number {
  * Stamps all active ward emitters into `grid.wardStrength` using smooth radial falloff.
  * Supports both positive Safe Haven lights and negative Dread Lantern chill-shroud debuffs,
  * clamping the combined result to [0, 2] after all emitters are accumulated.
+ * Strictly leaves `miasmaVersion` untouched; bumps `seaFogVersion` for dynamic fog/ward upload.
  */
 export function stampWardField(grid: WorldGrid, emitters: readonly WardEmitter[]): void {
-  const { width, height, wardStrength, chunkDirty, chunksX } = grid;
+  const { width, height, wardStrength, chunkDirty } = grid;
   wardStrength.fill(0);
 
   for (let e = 0; e < emitters.length; e++) {
@@ -52,7 +53,8 @@ export function stampWardField(grid: WorldGrid, emitters: readonly WardEmitter[]
     const maxX = Math.min(width - 1, Math.ceil(em.x) + r);
     const minY = Math.max(0, Math.floor(em.y) - r);
     const maxY = Math.min(height - 1, Math.ceil(em.y) + r);
-    const invRSq = 1 / (em.radius * em.radius);
+    const rSq = em.radius * em.radius;
+    const invRSq = 1 / rSq;
 
     for (let y = minY; y <= maxY; y++) {
       const dy = y + 0.5 - em.y;
@@ -61,7 +63,7 @@ export function stampWardField(grid: WorldGrid, emitters: readonly WardEmitter[]
       for (let x = minX; x <= maxX; x++) {
         const dx = x + 0.5 - em.x;
         const dSq = dx * dx + dySq;
-        if (dSq < em.radius * em.radius) {
+        if (dSq < rSq) {
           const falloff = 1 - dSq * invRSq;
           wardStrength[rowOff + x] += falloff * em.power;
         }
@@ -78,14 +80,13 @@ export function stampWardField(grid: WorldGrid, emitters: readonly WardEmitter[]
   for (let c = 0; c < chunkDirty.length; c++) {
     chunkDirty[c] |= DIRTY_FOG;
   }
-  // Keep chunksX referenced cleanly if needed later
-  void chunksX;
-  grid.fogVersion++;
+  grid.seaFogVersion++;
 }
 
 /**
  * Layer A permanent reclamation: erodes `islandMiasma` smoothly where `wardStrength >= 0.35`.
  * Strictly monotonic: once reduced, `islandMiasma` never increases again even if a ward fades.
+ * Increments ONLY `grid.miasmaVersion` when any miasma tile changes (never `seaFogVersion`).
  */
 export function erodeIslandMiasma(
   grid: WorldGrid,
@@ -126,7 +127,7 @@ export function erodeIslandMiasma(
   }
 
   if (anyChanged) {
-    grid.fogVersion++;
+    grid.miasmaVersion++;
   }
 
   const reclaimedPct =
@@ -172,7 +173,8 @@ export function isWithinSafeHavenChain(
 
 /**
  * Layer B (4 Hz) double-buffered Sea-Fog cellular diffusion from ocean borders inward along
- * `coastalDist` with optional wind advection and Safe Haven ward sinks.
+ * `coastalDist` with wind advection, lowland valley channeling (`elevation < 4m`), and Safe Haven ward sinks.
+ * Increments ONLY `grid.seaFogVersion` (strictly preserving `grid.miasmaVersion`).
  */
 export function stepSeaFogDiffusion(
   grid: WorldGrid,
@@ -187,6 +189,7 @@ export function stepSeaFogDiffusion(
     width,
     height,
     terrainId,
+    elevation,
     coastalDist,
     wardStrength,
     seaFogCurr,
@@ -212,19 +215,26 @@ export function stepSeaFogDiffusion(
     if (changed) {
       seaFogCurr.set(seaFogNext);
       for (let c = 0; c < chunkDirty.length; c++) chunkDirty[c] |= DIRTY_FOG;
-      grid.fogVersion++;
+      grid.seaFogVersion++;
     }
     return;
   }
 
   if (peacefulOffshoreOnly) {
+    let changed = false;
     for (let i = 0; i < size; i++) {
       const isOcean = terrainId[i] <= TerrainId.SHALLOW_WATER;
-      seaFogNext[i] = isOcean ? SEA_FOG_PEACEFUL_OFFSHORE : 0;
+      const target = isOcean ? SEA_FOG_PEACEFUL_OFFSHORE : 0;
+      if (seaFogCurr[i] !== target) {
+        changed = true;
+      }
+      seaFogNext[i] = target;
     }
-    seaFogCurr.set(seaFogNext);
-    for (let c = 0; c < chunkDirty.length; c++) chunkDirty[c] |= DIRTY_FOG;
-    grid.fogVersion++;
+    if (changed) {
+      seaFogCurr.set(seaFogNext);
+      for (let c = 0; c < chunkDirty.length; c++) chunkDirty[c] |= DIRTY_FOG;
+      grid.seaFogVersion++;
+    }
     return;
   }
 
@@ -251,7 +261,7 @@ export function stepSeaFogDiffusion(
         const nIdx = idx - 1;
         const nCd = coastalDist[nIdx];
         let w = nCd < cd ? 2.4 : nCd > cd ? 0.55 : 1.0;
-        if (windX > 0) w += windX * 0.6;
+        if (windX > 0) w += windX * 0.65;
         wSum += w;
         valSum += w * seaFogCurr[nIdx];
       }
@@ -260,7 +270,7 @@ export function stepSeaFogDiffusion(
         const nIdx = idx + 1;
         const nCd = coastalDist[nIdx];
         let w = nCd < cd ? 2.4 : nCd > cd ? 0.55 : 1.0;
-        if (windX < 0) w += -windX * 0.6;
+        if (windX < 0) w += -windX * 0.65;
         wSum += w;
         valSum += w * seaFogCurr[nIdx];
       }
@@ -269,7 +279,7 @@ export function stepSeaFogDiffusion(
         const nIdx = idx - width;
         const nCd = coastalDist[nIdx];
         let w = nCd < cd ? 2.4 : nCd > cd ? 0.55 : 1.0;
-        if (windY > 0) w += windY * 0.6;
+        if (windY > 0) w += windY * 0.65;
         wSum += w;
         valSum += w * seaFogCurr[nIdx];
       }
@@ -278,18 +288,28 @@ export function stepSeaFogDiffusion(
         const nIdx = idx + width;
         const nCd = coastalDist[nIdx];
         let w = nCd < cd ? 2.4 : nCd > cd ? 0.55 : 1.0;
-        if (windY < 0) w += -windY * 0.6;
+        if (windY < 0) w += -windY * 0.65;
         wSum += w;
         valSum += w * seaFogCurr[nIdx];
       }
 
       const avg = wSum > 0 ? valSum / wSum : 0;
-      const baseD =
-        terrain === TerrainId.SHOALS_BEACH || terrain === TerrainId.MARSH_BOG
-          ? 0.56
+      let baseD =
+        terrain === TerrainId.SHOALS_BEACH ||
+        terrain === TerrainId.MARSH_BOG ||
+        terrain === TerrainId.FRESHWATER_STREAM
+          ? 0.58
           : terrain === TerrainId.CLIFF_ROCK
             ? 0.16
             : 0.48;
+
+      // Topographical valley channeling: inland mountain peaks (>= 4.5m) naturally resist heavy sea-fog
+      const elev = elevation[idx];
+      if (cd > 4 && elev > 4.5) {
+        const heightDamp = Math.max(0.28, 1 - (elev - 4.5) * 0.1);
+        baseD *= heightDamp;
+      }
+
       const diffRate = Math.min(0.85, baseD * dtScale);
       const cur = seaFogCurr[idx];
       const sink = wardStrength[idx] * SEA_FOG_WARD_SINK_RATE * safeDt;
@@ -302,7 +322,7 @@ export function stepSeaFogDiffusion(
 
   seaFogCurr.set(seaFogNext);
   for (let c = 0; c < chunkDirty.length; c++) chunkDirty[c] |= DIRTY_FOG;
-  grid.fogVersion++;
+  grid.seaFogVersion++;
 }
 
 /**
@@ -316,8 +336,17 @@ export function findCoastalSpawnTiles(
   limit: number,
 ): number[] {
   if (limit <= 0) return [];
-  const { terrainId, moveCost, coastalDist, seaFogCurr, wardStrength, buildingAt, obstacleAt, shrineAt } =
-    grid;
+  const {
+    terrainId,
+    moveCost,
+    coastalDist,
+    seaFogCurr,
+    wardStrength,
+    buildingAt,
+    obstacleAt,
+    shrineAt,
+    cavePortalAt,
+  } = grid;
   const size = grid.width * grid.height;
 
   const coastalCandidates: number[] = [];
@@ -326,7 +355,9 @@ export function findCoastalSpawnTiles(
   for (let i = 0; i < size; i++) {
     if (!isWalkableTerrainId(terrainId[i])) continue;
     if (moveCost[i] >= MOVE_COST_IMPASSABLE) continue;
-    if (buildingAt[i] !== 0 || obstacleAt[i] !== 0 || shrineAt[i] !== 0) continue;
+    if (buildingAt[i] !== 0 || obstacleAt[i] !== 0 || shrineAt[i] !== 0 || cavePortalAt[i] !== 0) {
+      continue;
+    }
     if (seaFogCurr[i] < minSeaFog || wardStrength[i] > maxWard) continue;
 
     if (coastalDist[i] >= 1 && coastalDist[i] <= 6) {

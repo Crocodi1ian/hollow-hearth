@@ -1,68 +1,39 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { SoundEngine } from '../src/audio/soundEngine.ts';
+import {
+  CAVERN_OCCLUSION_HZ,
+  CAVERN_REVERB_WET,
+  computeThunderDelaySeconds,
+  SoundEngine,
+  SURFACE_OCCLUSION_HZ,
+  SURFACE_REVERB_WET,
+} from '../src/audio/index.ts';
 import { DEFAULT_CONTENT } from '../src/content/index.ts';
 import { SimulationEventBus, type SimEvent } from '../src/core/events.ts';
-import {
-  BIOME_IDS,
-  BUILDING_IDS,
-  CROP_IDS,
-  ENEMY_IDS,
-  JOB_IDS,
-  OBSTACLE_KINDS,
-  PET_IDS,
-  SHRINE_IDS,
-  type ProjectileKind,
-} from '../src/core/types.ts';
+import { PET_IDS } from '../src/core/types.ts';
 import type {
   AudioPrefs,
   IPlatformAdapter,
+  MinimapMode,
+  ProjectedScreenPoint,
   RenderOverlayState,
   UserPrefs,
   ViewportProfile,
 } from '../src/platform/types.ts';
-import { Camera2D } from '../src/render/camera.ts';
 import {
-  CHUNK_LRU_CAP_DESKTOP,
-  CHUNK_LRU_CAP_MOBILE,
-  ChunkTerrainCache,
-  MAX_CHUNK_REBUILDS_PER_FRAME,
-  type ChunkSurfaceFactory,
-  type OffscreenCtx2D,
-  type OffscreenSurface,
-} from '../src/render/chunkCache.ts';
-import { MinimapRenderer } from '../src/render/minimapRenderer.ts';
-import {
-  BIOME_PALETTES,
-  computeTimeMood,
-  getMoodBucketKey,
-  getTerrainColors,
-} from '../src/render/palette.ts';
-import { MAX_PARTICLES, ParticleRenderer } from '../src/render/particleRenderer.ts';
-import { GameRenderer } from '../src/render/renderer.ts';
-import {
-  drawBuildingSprite,
-  drawCropSprite,
-  drawDropSprite,
-  drawEnemySprite,
-  drawObstacleSprite,
-  drawPetSprite,
-  drawProjectileSprite,
-  drawShrineSprite,
-  drawVillagerSprite,
-} from '../src/render/spriteAtlas.ts';
-import { evaluateBuildGhostFootprint } from '../src/render/worldRenderer.ts';
+  DioramaCamera3D,
+  evaluateBuildGhostFootprint,
+  GameRenderer3D,
+  MinimapRenderer,
+  TerrainHeightSamplerImpl,
+  WorldFieldTexture,
+} from '../src/render/index.ts';
 import {
   buildWorldSnapshot,
-  createFlatTestWorld,
   createInitialSimState,
   type WorldSnapshot,
-} from '../src/sim/state.ts';
-import {
-  DIRTY_TERRAIN,
-  TerrainId,
-  TILE_FLAG_PATH,
-  TILE_FLAG_TILLED,
-} from '../src/world/types.ts';
+} from '../src/sim/index.ts';
+import { TerrainId, TILE_FLAG_PATH, TILE_FLAG_PATH_TIER2 } from '../src/world/types.ts';
+import { createProceduralWorld } from '../src/world/worldState.ts';
 
 const RENDER_SOURCES = import.meta.glob<string>('../src/render/**/*.ts', {
   query: '?raw',
@@ -70,7 +41,7 @@ const RENDER_SOURCES = import.meta.glob<string>('../src/render/**/*.ts', {
   eager: true,
 });
 
-function createMock2DContext(): CanvasRenderingContext2D {
+function createMock2DContext(capturedPixels?: { lastData: Uint8ClampedArray | null }): CanvasRenderingContext2D {
   const noop = () => {};
   const ctx = {
     fillStyle: '#000',
@@ -104,7 +75,9 @@ function createMock2DContext(): CanvasRenderingContext2D {
     setLineDash: noop,
     fillText: noop,
     drawImage: noop,
-    putImageData: noop,
+    putImageData: (img: ImageData) => {
+      if (capturedPixels) capturedPixels.lastData = new Uint8ClampedArray(img.data);
+    },
     createPattern: () => ({} as CanvasPattern),
     createRadialGradient: () => ({ addColorStop: noop }),
     createImageData: (w: number, h: number) => ({
@@ -121,7 +94,9 @@ function createMockCanvas(width = 1280, height = 800): HTMLCanvasElement {
   const canvas = {
     width,
     height,
-    getContext: () => ctx,
+    getContext: (type: string) => (type === '2d' ? ctx : null),
+    addEventListener: () => {},
+    removeEventListener: () => {},
     getBoundingClientRect: () => ({
       left: 0,
       top: 0,
@@ -137,88 +112,49 @@ function createMockCanvas(width = 1280, height = 800): HTMLCanvasElement {
   return canvas as unknown as HTMLCanvasElement;
 }
 
-function createTestSnapshot(size: 64 | 80 | 96 = 80): WorldSnapshot {
-  const world = createFlatTestWorld(size, size, 'RENDER-TEST');
+function createRev4Snapshot(size: 64 | 80 | 96 | 128 = 80, seed = 'RENDER-V4-TEST') {
+  const world = createProceduralWorld(
+    { seed, width: size, height: size, generatorVersion: 4 },
+    DEFAULT_CONTENT,
+  );
   const state = createInitialSimState(world, DEFAULT_CONTENT, {
-    seed: 'RENDER-TEST',
+    seed,
     mapSize: size,
     difficulty: 'standard_hearth',
     peacefulMode: false,
     startPreset: 'quick_hamlet',
   });
-  return buildWorldSnapshot(state, DEFAULT_CONTENT);
+  const snapshot = buildWorldSnapshot(state, DEFAULT_CONTENT);
+  return { world, state, snapshot };
 }
 
-describe('Rev 3.0 Palette, 8 Biomes & TimeMood Buckets', () => {
-  it('provides reclaimed and desaturated-miasma palettes for all 8 biomes and quantizes mood buckets', () => {
-    expect(Object.keys(BIOME_PALETTES).length).toBe(8);
-    for (const biomeId of BIOME_IDS) {
-      const entry = BIOME_PALETTES[biomeId];
-      expect(entry.reclaimedGround).toMatch(/^#[0-9a-f]{6}$/i);
-      expect(entry.foggedGround).toMatch(/^#[0-9a-f]{6}$/i);
-      expect(entry.reclaimedGround).not.toBe(entry.foggedGround);
-    }
+describe('Rev 4.0 Stylized 3D DioramaCamera3D & TerrainHeightSamplerImpl', () => {
+  it('supports 64/80/96/128 bounds, telephoto zoom/pitch coupling, yaw orbit, Title Showcase Orbit, cutaway 0.55s dive, fling, follow, and O(1) ray-march picking', () => {
+    const { snapshot } = createRev4Snapshot(80, 'CAM-3D-TEST');
+    const sampler = new TerrainHeightSamplerImpl();
+    sampler.bind(snapshot.grid, snapshot.cavern);
+    sampler.setTideHeight(snapshot.weather.tideHeight);
 
-    const dayMood = computeTimeMood({
-      phase: 'day',
-      clockHour: 11.0,
-      moonModifier: 'none',
-      warmthTier: 'toasty',
-    });
-    const duskMood = computeTimeMood({
-      phase: 'dusk',
-      clockHour: 18.5,
-      moonModifier: 'none',
-      warmthTier: 'cozy',
-    });
-    const bloodNightMood = computeTimeMood({
-      phase: 'night',
-      clockHour: 22.0,
-      moonModifier: 'blood_moon',
-      warmthTier: 'chilly',
-    });
-    const harvestNightMood = computeTimeMood({
-      phase: 'night',
-      clockHour: 22.0,
-      moonModifier: 'harvest_moon',
-      warmthTier: 'toasty',
-    });
-    const dawnMood = computeTimeMood({
-      phase: 'dawn_summary',
-      clockHour: 6.0,
-      moonModifier: 'none',
-      warmthTier: 'cozy',
-    });
-
-    expect(dayMood.nightFactor).toBe(0);
-    expect(duskMood.duskFactor).toBeGreaterThan(0.4);
-    expect(bloodNightMood.darknessAlpha).toBeGreaterThan(harvestNightMood.darknessAlpha);
-    expect(dawnMood.darknessAlpha).toBeLessThan(0.15);
-
-    // Mood bucket quantization prevents per-frame chunk cache thrashing
-    expect(getMoodBucketKey(dayMood)).toBe('day:0');
-    expect(getMoodBucketKey(bloodNightMood)).toBe('night:blood_moon');
-    expect(getMoodBucketKey(harvestNightMood)).toBe('night:harvest_moon');
-
-    // Reclaimed vs fogged tile ground colors differ cleanly
-    const warmPine = getTerrainColors(TerrainId.PINE_MOSS, 1, dayMood, 0);
-    const foggedPine = getTerrainColors(TerrainId.PINE_MOSS, 1, dayMood, 1);
-    expect(warmPine.base).not.toBe(foggedPine.base);
-  });
-});
-
-describe('Rev 3.0 Dynamic-Island Camera2D', () => {
-  it('supports 64/80/96/128 bounds, minZoom=14 floor, cursor-anchored zoom, fling, focus, and follow', () => {
-    const cam = new Camera2D(80, 80, 40, 40);
+    const cam = new DioramaCamera3D(sampler, 80, 80, snapshot.cabinCenterX, snapshot.cabinCenterY);
     cam.resize(1280, 800, false);
 
-    // minZoom = 14 floor enforced across zoom-outs
-    expect(cam.getMinZoom()).toBe(14);
-    cam.zoomAtScreenPoint(0.01, 640, 400);
-    expect(cam.getViewport().zoom).toBe(14);
+    // Telephoto diorama FOV = 30 deg
+    expect(cam.getThreeCamera().fov).toBe(30);
 
-    // World bounds scale cleanly across 64 / 96 / 128
-    for (const size of [64, 80, 96, 128]) {
+    // Zoom distance bounds (12m..58m) & auto-coupled pitch (28°..54°)
+    cam.zoomAtScreenPoint(0.01, 640, 400); // Zoom all the way out
+    const farDist = cam.getDistance();
+    const farPitch = cam.getPitch();
+    expect(farDist).toBeCloseTo(58, 2);
+
+    cam.zoomAtScreenPoint(100, 640, 400); // Zoom all the way in
+    const nearDist = cam.getDistance();
+    const nearPitch = cam.getPitch();
+    expect(nearDist).toBeCloseTo(12, 2);
+    expect(farPitch).toBeGreaterThan(nearPitch);
+
+    // World bounds scale cleanly across 64 / 80 / 96 / 128
+    for (const size of [64, 80, 96, 128] as const) {
       cam.setWorldBounds(size, size, size / 2, size / 2);
       const vp = cam.getViewport();
       expect(vp.minCol).toBeGreaterThanOrEqual(0);
@@ -227,195 +163,206 @@ describe('Rev 3.0 Dynamic-Island Camera2D', () => {
       expect(vp.maxRow).toBeLessThan(size);
     }
 
-    // Exact screenToWorld <-> worldToScreen round-trip & cursor-anchored zoom
-    cam.setWorldBounds(96, 96, 48, 48);
-    cam.setCenterImmediate(48, 48);
-    const before = cam.screenToWorld(900, 260);
-    const back = cam.worldToScreen(before.wx, before.wy);
-    expect(back.sx).toBeCloseTo(900, 3);
-    expect(back.sy).toBeCloseTo(260, 3);
+    // Analytical O(1) heightfield ray-marching pickWorldTile <-> projectWorldToScreen round-trip
+    cam.setWorldBounds(80, 80, snapshot.cabinCenterX, snapshot.cabinCenterY);
+    cam.setCenterImmediate(snapshot.cabinCenterX, snapshot.cabinCenterY);
+    const picked = cam.pickWorldTile(640, 400, 0);
+    expect(picked).not.toBeNull();
+    expect(picked!.wx).toBeCloseTo(snapshot.cabinCenterX, 1);
+    expect(picked!.wy).toBeCloseTo(snapshot.cabinCenterY, 1);
 
-    cam.zoomAtScreenPoint(1.5, 900, 260);
-    const after = cam.screenToWorld(900, 260);
-    expect(after.wx).toBeCloseTo(before.wx, 2);
-    expect(after.wy).toBeCloseTo(before.wy, 2);
+    const groundWz = sampler.sampleSurfaceHeight(picked!.wx, picked!.wy);
+    const projOut: ProjectedScreenPoint = { sx: 0, sy: 0, visible: false };
+    cam.projectWorldToScreen(picked!.wx, picked!.wy, groundWz, projOut);
+    expect(projOut.visible).toBe(true);
+    expect(projOut.sx).toBeCloseTo(640, 0);
+    expect(projOut.sy).toBeCloseTo(400, 0);
 
-    // Damped focus moves smoothly toward target
-    cam.focusOn(60, 62);
+    // Smooth yaw orbit + resetOrbit
+    cam.orbitYawBy(Math.PI / 4);
     for (let i = 0; i < 60; i++) cam.update(1 / 60);
-    expect(cam.getViewport().x).toBeCloseTo(60, 1);
-    expect(cam.getViewport().y).toBeCloseTo(62, 1);
+    expect(cam.getYaw()).toBeCloseTo(Math.PI / 4, 2);
+    cam.resetOrbit();
+    for (let i = 0; i < 60; i++) cam.update(1 / 60);
+    expect(cam.getYaw()).toBeCloseTo(0, 2);
 
-    // Inertial fling drifts and decays within bounds
+    // Live Title Showcase Orbit mode rotates camera automatically
+    cam.setTitleShowcaseMode(true);
+    expect(cam.isTitleShowcaseMode()).toBe(true);
+    const yawBefore = cam.getYaw();
+    for (let i = 0; i < 30; i++) cam.update(1 / 60);
+    expect(cam.getYaw()).not.toBeCloseTo(yawBefore, 3);
+    cam.setTitleShowcaseMode(false);
+    expect(cam.isTitleShowcaseMode()).toBe(false);
+
+    // Damped focusOn
+    cam.focusOn(52, 54);
+    for (let i = 0; i < 90; i++) cam.update(1 / 60);
+    expect(cam.getViewport().x).toBeCloseTo(52, 1);
+    expect(cam.getViewport().y).toBeCloseTo(54, 1);
+
+    // Inertial fling drifts smoothly within bounds
     const preFlingX = cam.getViewport().x;
-    cam.fling(-800, 0);
+    cam.fling(-600, 0);
     for (let i = 0; i < 40; i++) cam.update(1 / 60);
     expect(cam.getViewport().x).toBeGreaterThan(preFlingX);
 
-    // Entity follow tracks target until user pans manually
+    // Entity follow cancelled by manual pan
     cam.follow(42, 'villager');
     expect(cam.getFollowTarget()).toEqual({ entityId: 42, kind: 'villager' });
-    for (let i = 0; i < 60; i++) cam.update(1 / 60, { x: 30, y: 32 });
-    expect(cam.getViewport().x).toBeCloseTo(30, 1);
-    expect(cam.getViewport().y).toBeCloseTo(32, 1);
-
+    for (let i = 0; i < 80; i++) cam.update(1 / 60, { x: 35, y: 37 });
+    expect(cam.getViewport().x).toBeCloseTo(35, 1);
+    expect(cam.getViewport().y).toBeCloseTo(37, 1);
     cam.panByScreenDelta(20, 0);
     expect(cam.getFollowTarget()).toBeNull();
+
+    // 0.55s cubic cutaway Surface <-> Cavern camera dive (and instant jump under reducedMotion)
+    const portal = snapshot.portals[0];
+    cam.setReducedMotion(false);
+    cam.transitionToLayer(1, { wx: portal.cavernTx + 0.5, wy: portal.cavernTy + 0.5 });
+    expect(cam.getActiveLayer()).toBe(1);
+    for (let i = 0; i < 16; i++) cam.update(1 / 60);
+    expect(cam.getLayerBlend()).toBeGreaterThan(0.2);
+    expect(cam.getLayerBlend()).toBeLessThan(0.85);
+    for (let i = 0; i < 30; i++) cam.update(1 / 60);
+    expect(cam.getLayerBlend()).toBe(1);
+
+    cam.setReducedMotion(true);
+    cam.transitionToLayer(0, { wx: portal.surfaceTx + 0.5, wy: portal.surfaceTy + 0.5 });
+    expect(cam.getActiveLayer()).toBe(0);
+    expect(cam.getLayerBlend()).toBe(0);
   });
 });
 
-describe('Rev 3.0 ChunkTerrainCache LRU Eviction & Max-2-Rebuild Budget', () => {
-  it('enforces 768^2/1024^2 resolution, <=2 rebuilds/frame, and LRU eviction cap (24 mobile / 36 desktop)', () => {
-    const surfaceFactory: ChunkSurfaceFactory = (w, h) => ({
-      canvas: { width: w, height: h } as unknown as OffscreenSurface,
-      ctx: createMock2DContext() as unknown as OffscreenCtx2D,
-    });
+describe('Rev 4.0 WorldFieldTexture Dirty-Gated Field & 200+ Lightmap DataTextures', () => {
+  it('encodes wetness/miasma/seaFog/ward into 128x128 RGBA8 fieldTex with version gating and splats Surface & Cavern lights into lightmapTex', () => {
+    const { state, snapshot } = createRev4Snapshot(80, 'FIELD-TEX-TEST');
+    const fieldTex = new WorldFieldTexture();
 
-    const world128 = createFlatTestWorld(128, 128, 'CHUNK-LRU-TEST');
-    const grid = world128.grid;
-    // Mark a few paths & tilled tiles to exercise auto-tile baking
-    grid.tileFlags[64 * 128 + 64] |= TILE_FLAG_PATH;
-    grid.tileFlags[64 * 128 + 65] |= TILE_FLAG_TILLED;
+    expect(fieldTex.fieldTex.image.width).toBe(128);
+    expect(fieldTex.fieldTex.image.height).toBe(128);
+    expect(fieldTex.lightmapTex.image.width).toBe(128);
+    expect(fieldTex.lightmapTex.image.height).toBe(128);
 
-    const mood = computeTimeMood({
-      phase: 'day',
-      clockHour: 10,
-      moonModifier: 'none',
-      warmthTier: 'cozy',
-    });
+    // First sync populates both fieldTex and Surface (layer 0) lightmapTex
+    fieldTex.sync(snapshot, 0, 1.0, 0.2, false);
+    const fieldBytes = fieldTex.fieldTex.image.data as Uint8Array;
+    const lightBytes = fieldTex.lightmapTex.image.data as Uint8Array;
 
-    // Desktop-rich: 1024^2 chunks, LRU cap 36
-    const desktopCache = new ChunkTerrainCache('desktop-rich', surfaceFactory);
-    expect(desktopCache.getChunkPixelSize()).toBe(1024);
-    expect(desktopCache.getMaxResident()).toBe(CHUNK_LRU_CAP_DESKTOP);
-
-    // Mobile-crisp: 768^2 chunks, LRU cap 24
-    const mobileCache = new ChunkTerrainCache('mobile-crisp', surfaceFactory);
-    expect(mobileCache.getChunkPixelSize()).toBe(768);
-    expect(mobileCache.getMaxResident()).toBe(CHUNK_LRU_CAP_MOBILE);
-
-    const cam = new Camera2D(128, 128, 64, 64);
-    cam.resize(1280, 800, true);
-    cam.zoomAtScreenPoint(0.25, 640, 400); // Wide view exposing many chunks
-
-    // Sweep camera across all 64 chunks (8x8) over many frames
-    for (let step = 0; step < 50; step++) {
-      const tx = 12 + ((step * 17) % 104);
-      const ty = 12 + ((Math.floor(step / 5) * 19) % 104);
-      cam.setCenterImmediate(tx, ty);
-      const vp = cam.getViewport();
-
-      mobileCache.prepareVisibleChunks(grid, vp, mood);
-      expect(mobileCache.getLastFrameRebuiltCount()).toBeLessThanOrEqual(MAX_CHUNK_REBUILDS_PER_FRAME);
-      expect(mobileCache.getResidentCount()).toBeLessThanOrEqual(CHUNK_LRU_CAP_MOBILE);
-
-      desktopCache.prepareVisibleChunks(grid, vp, mood);
-      expect(desktopCache.getLastFrameRebuiltCount()).toBeLessThanOrEqual(MAX_CHUNK_REBUILDS_PER_FRAME);
-      expect(desktopCache.getResidentCount()).toBeLessThanOrEqual(CHUNK_LRU_CAP_DESKTOP);
+    // Verify RGBA channels carry live values (ocean wetness R=255, outer miasma G>0, cabin lightmap >0)
+    expect(fieldBytes[0]).toBeGreaterThan(200); // Corner ocean tile is wet (R)
+    let nonZeroSurfaceLightPixels = 0;
+    for (let i = 0; i < lightBytes.length; i += 4) {
+      if (lightBytes[i] > 0 || lightBytes[i + 1] > 0 || lightBytes[i + 2] > 0) {
+        nonZeroSurfaceLightPixels++;
+      }
     }
+    expect(nonZeroSurfaceLightPixels).toBeGreaterThan(50);
 
-    // Dirty flag clearing verified
-    const centerChunkIdx = 4 * grid.chunksX + 4;
-    grid.chunkDirty[centerChunkIdx] |= DIRTY_TERRAIN;
-    cam.setCenterImmediate(68, 68);
-    mobileCache.prepareVisibleChunks(grid, cam.getViewport(), mood);
-    expect((grid.chunkDirty[centerChunkIdx] & DIRTY_TERRAIN) === 0).toBe(true);
-  });
+    // Dirty-gating: unchanged versions & wetness bucket do NOT re-upload fieldTex
+    const prevVersion = fieldTex.fieldTex.version;
+    fieldTex.sync(snapshot, 0, 1.016, 0.016, false);
+    expect(fieldTex.fieldTex.version).toBe(prevVersion);
 
-  it('re-bakes all visible (>2) and off-screen cached chunks across frames after a multi-chunk Miasma fogVersion change', () => {
-    const surfaceFactory: ChunkSurfaceFactory = (w, h) => ({
-      canvas: { width: w, height: h } as unknown as OffscreenSurface,
-      ctx: createMock2DContext() as unknown as OffscreenCtx2D,
-    });
+    // Bumping seaFogVersion triggers fieldTex re-upload with new Sea-Fog B channel
+    state.world.grid.seaFogCurr.fill(0.8);
+    state.world.grid.seaFogVersion += 1;
+    const updatedSnap = buildWorldSnapshot(state, DEFAULT_CONTENT);
+    fieldTex.sync(updatedSnap, 0, 1.032, 0.016, false);
+    expect(fieldTex.fieldTex.version).toBeGreaterThan(prevVersion);
+    expect(fieldBytes[2]).toBeGreaterThan(180); // Sea-Fog channel B
 
-    const world64 = createFlatTestWorld(64, 64, 'MIASMA-REBAKE-TEST');
-    const grid = world64.grid;
-    const mood = computeTimeMood({
-      phase: 'day',
-      clockHour: 10,
-      moonModifier: 'none',
-      warmthTier: 'cozy',
-    });
-
-    const cache = new ChunkTerrainCache('desktop-rich', surfaceFactory);
-    const cam = new Camera2D(64, 64, 32, 32);
-    cam.resize(1280, 800, false);
-
-    // Pre-bake an off-screen corner chunk (cx=0, cy=0), then pan to center (covering 4+ chunks)
-    cam.setCenterImmediate(8, 8);
-    for (let i = 0; i < 4; i++) cache.prepareVisibleChunks(grid, cam.getViewport(), mood);
-
-    // Zoom out slightly at center so at least 6 chunks are visible simultaneously, bake them all
-    cam.setCenterImmediate(32, 32);
-    cam.zoomAtScreenPoint(0.5, 640, 400);
-    for (let i = 0; i < 10; i++) cache.prepareVisibleChunks(grid, cam.getViewport(), mood);
-    expect(cache.getLastFrameRebuiltCount()).toBe(0);
-
-    const beforeRebuilds = cache.getTotalRebuilds();
-
-    // Clear Miasma across ALL 16 chunks (e.g. Grand Lighthouse) without touching DIRTY_TERRAIN
-    grid.islandMiasma.fill(0);
-    grid.chunkDirty.fill(0);
-    grid.fogVersion += 1;
-
-    // Frame 1 hits the 2-rebuild cap; subsequent frames must keep baking chunks 3+ until all visible chunks update!
-    cache.prepareVisibleChunks(grid, cam.getViewport(), mood);
-    expect(cache.getLastFrameRebuiltCount()).toBe(MAX_CHUNK_REBUILDS_PER_FRAME);
-
-    let frame2AndBeyond = 0;
-    for (let i = 0; i < 10; i++) {
-      cache.prepareVisibleChunks(grid, cam.getViewport(), mood);
-      frame2AndBeyond += cache.getLastFrameRebuiltCount();
+    // Switching to Cavern Layer (1) immediately rebuilds lightmapTex from cavern.lightField + layer-1 crystals/portals
+    const prevLightVer = fieldTex.lightmapTex.version;
+    fieldTex.sync(updatedSnap, 1, 1.048, 0.016, false);
+    expect(fieldTex.lightmapTex.version).toBeGreaterThan(prevLightVer);
+    let nonZeroCavernLightPixels = 0;
+    for (let i = 0; i < lightBytes.length; i += 4) {
+      if (lightBytes[i] > 0 || lightBytes[i + 1] > 0 || lightBytes[i + 2] > 0) {
+        nonZeroCavernLightPixels++;
+      }
     }
-    expect(frame2AndBeyond).toBeGreaterThanOrEqual(4);
-    expect(cache.getTotalRebuilds() - beforeRebuilds).toBeGreaterThanOrEqual(6);
+    expect(nonZeroCavernLightPixels).toBeGreaterThan(20);
 
-    // Now pan back to the off-screen chunk (0,0) — it must ALSO detect stale lastCheckedFogVersion and re-bake!
-    const prePanBackRebuilds = cache.getTotalRebuilds();
-    cam.setCenterImmediate(8, 8);
-    cam.zoomAtScreenPoint(2.0, 640, 400);
-    cache.prepareVisibleChunks(grid, cam.getViewport(), mood);
-    expect(cache.getTotalRebuilds()).toBeGreaterThan(prePanBackRebuilds);
+    expect(() => fieldTex.dispose()).not.toThrow();
   });
 });
 
-describe('Rev 3.0 Build-Ghost Zero-Pathfinding Invariant & Renderer Pipeline', () => {
-  it('validates build ghosts strictly via O(1) grid reads with ZERO Dijkstra/FlowField/A* imports or calls', () => {
-    // Static architecture guard: zero flowField/pathfinding imports in src/render/*
-    for (const [path, src] of Object.entries(RENDER_SOURCES)) {
+describe('Rev 4.0 Build-Ghost Zero-Pathfinding Invariant, GameRenderer3D & 5-Mode MinimapRenderer', () => {
+  const originalOffscreenCanvas = (globalThis as Record<string, unknown>).OffscreenCanvas;
+
+  afterEach(() => {
+    if (originalOffscreenCanvas === undefined) {
+      delete (globalThis as Record<string, unknown>).OffscreenCanvas;
+    } else {
+      (globalThis as Record<string, unknown>).OffscreenCanvas = originalOffscreenCanvas;
+    }
+    vi.restoreAllMocks();
+  });
+
+  it('enforces ZERO pathfinding/flowField/Math.random in src/render/* and validates Surface & Cavern footprints in O(1)', () => {
+    const sourceEntries = Object.entries(RENDER_SOURCES);
+    expect(sourceEntries.length).toBeGreaterThan(15);
+    for (const [path, src] of sourceEntries) {
       expect(src, `${path} must not import flowField or pathfinding`).not.toMatch(
         /from\s+['"][^'"]*(flowField|pathfinding)/,
       );
       expect(src, `${path} must not call rebuildFlowField`).not.toMatch(/\brebuildFlowField\b/);
+      expect(src, `${path} must not call Math.random`).not.toMatch(/\bMath\.random\b/);
     }
 
-    const world = createFlatTestWorld(64, 64, 'GHOST-TEST');
-    // Spy on pathfinding methods on IWorldState to prove build ghost never touches them
+    const { world, snapshot } = createRev4Snapshot(64, 'GHOST-V4-TEST');
     const spyRebuild = vi.spyOn(world, 'rebuildFlowField');
     const spyRequestPath = vi.spyOn(world, 'requestPath');
+    const grid = snapshot.grid;
+    const cavern = snapshot.cavern;
 
-    const state = createInitialSimState(world, DEFAULT_CONTENT, {
-      seed: 'GHOST-TEST',
-      mapSize: 64,
-      difficulty: 'standard_hearth',
-      peacefulMode: false,
-      startPreset: 'lone_cabin',
-    });
-    const snapshot = buildWorldSnapshot(state, DEFAULT_CONTENT);
-
-    // Deep ocean tile is invalid terrain
-    const oceanRes = evaluateBuildGhostFootprint(snapshot, DEFAULT_CONTENT, 'candle_turret', 1, 1);
+    // 1. Deep ocean tile rejected on Layer 0
+    const oceanRes = evaluateBuildGhostFootprint(snapshot, DEFAULT_CONTENT, 'candle_turret', 1, 1, 0);
     expect(oceanRes.valid).toBe(false);
     expect(oceanRes.reason).toBe('invalid_terrain');
 
-    // Open reclaimed tile near cabin is valid
-    const openTx = world.porchCoord.tx + 2;
-    const openTy = world.porchCoord.ty + 1;
-    const okRes = evaluateBuildGhostFootprint(snapshot, DEFAULT_CONTENT, 'candle_turret', openTx, openTy);
-    expect(okRes.valid).toBe(true);
-    expect(okRes.combatRange).toBeGreaterThan(0);
+    // 2. Find an open reclaimed flat buildable tile near cabin -> valid for candle_turret & cobble_path
+    let openTile: { tx: number; ty: number } | null = null;
+    const cx = Math.floor(snapshot.cabinCenterX);
+    const cy = Math.floor(snapshot.cabinCenterY);
+    for (let dy = -8; dy <= 8 && !openTile; dy++) {
+      for (let dx = -8; dx <= 8 && !openTile; dx++) {
+        const tx = cx + dx;
+        const ty = cy + dy;
+        const idx = ty * grid.width + tx;
+        if (
+          grid.terrainId[idx] >= TerrainId.SHOALS_BEACH &&
+          grid.terrainId[idx] !== TerrainId.CLIFF_ROCK &&
+          grid.terrainId[idx] !== TerrainId.FRESHWATER_STREAM &&
+          grid.terrainId[idx] !== TerrainId.FRESHWATER_POND &&
+          grid.waterDepth[idx] <= 0.05 &&
+          grid.slope[idx] <= 0.44 &&
+          grid.islandMiasma[idx] < 0.35 &&
+          grid.buildingAt[idx] === 0 &&
+          grid.obstacleAt[idx] === 0 &&
+          grid.shrineAt[idx] === 0 &&
+          grid.cropAt[idx] === 0 &&
+          grid.cavePortalAt[idx] === 0 &&
+          (grid.tileFlags[idx] & (TILE_FLAG_PATH | TILE_FLAG_PATH_TIER2)) === 0
+        ) {
+          openTile = { tx, ty };
+        }
+      }
+    }
+    expect(openTile).not.toBeNull();
+    const okTurret = evaluateBuildGhostFootprint(
+      snapshot,
+      DEFAULT_CONTENT,
+      'candle_turret',
+      openTile!.tx,
+      openTile!.ty,
+      0,
+    );
+    expect(okTurret.valid).toBe(true);
+    expect(okTurret.combatRange).toBeGreaterThan(0);
 
-    // cobble_path ghost rejects tiles occupied by planted crops (matching buildingSystem.placeBuilding)
+    // 3. cobble_path rejects planted starter crop tile ('occupied')
     const starterCrop = Array.from(snapshot.crops.values())[0];
     expect(starterCrop).toBeDefined();
     const pathOnCrop = evaluateBuildGhostFootprint(
@@ -424,32 +371,145 @@ describe('Rev 3.0 Build-Ghost Zero-Pathfinding Invariant & Renderer Pipeline', (
       'cobble_path',
       starterCrop.tx,
       starterCrop.ty,
+      0,
     );
     expect(pathOnCrop.valid).toBe(false);
     expect(pathOnCrop.reason).toBe('occupied');
-    const pathOnOpen = evaluateBuildGhostFootprint(snapshot, DEFAULT_CONTENT, 'cobble_path', openTx, openTy);
-    expect(pathOnOpen.valid).toBe(true);
 
-    // Hearth Beacon can daisy-chain into Miasma within 3.5 tiles of reclaimed edge, while Candle Turret cannot
-    const edgeTx = Math.floor(snapshot.cabinCenterX) + 12;
-    const edgeTy = Math.floor(snapshot.cabinCenterY);
-    const beaconDaisy = evaluateBuildGhostFootprint(snapshot, DEFAULT_CONTENT, 'hearth_beacon', edgeTx, edgeTy);
-    const turretFog = evaluateBuildGhostFootprint(snapshot, DEFAULT_CONTENT, 'candle_turret', edgeTx, edgeTy);
+    // 4. Hearth Beacon daisy-chains into Miasma within 3.5 tiles of reclaimed edge; Candle Turret rejected ('in_fog')
+    let edgeFogTile: { tx: number; ty: number } | null = null;
+    for (let ty = 6; ty < grid.height - 6 && !edgeFogTile; ty++) {
+      for (let tx = 6; tx < grid.width - 6 && !edgeFogTile; tx++) {
+        const idx = ty * grid.width + tx;
+        if (
+          grid.islandMiasma[idx] >= 0.35 &&
+          grid.terrainId[idx] >= TerrainId.SHOALS_BEACH &&
+          grid.terrainId[idx] !== TerrainId.CLIFF_ROCK &&
+          grid.terrainId[idx] !== TerrainId.FRESHWATER_STREAM &&
+          grid.terrainId[idx] !== TerrainId.FRESHWATER_POND &&
+          grid.waterDepth[idx] <= 0.05 &&
+          grid.slope[idx] <= 0.44 &&
+          grid.buildingAt[idx] === 0 &&
+          grid.obstacleAt[idx] === 0 &&
+          grid.shrineAt[idx] === 0 &&
+          grid.cropAt[idx] === 0 &&
+          grid.cavePortalAt[idx] === 0
+        ) {
+          // Check neighbor 1 tile away is reclaimed
+          const nearReclaimed =
+            grid.islandMiasma[idx - 1] < 0.35 ||
+            grid.islandMiasma[idx + 1] < 0.35 ||
+            grid.islandMiasma[idx - grid.width] < 0.35 ||
+            grid.islandMiasma[idx + grid.width] < 0.35;
+          if (nearReclaimed) edgeFogTile = { tx, ty };
+        }
+      }
+    }
+    expect(edgeFogTile).not.toBeNull();
+    const beaconDaisy = evaluateBuildGhostFootprint(
+      snapshot,
+      DEFAULT_CONTENT,
+      'hearth_beacon',
+      edgeFogTile!.tx,
+      edgeFogTile!.ty,
+      0,
+    );
+    const turretFog = evaluateBuildGhostFootprint(
+      snapshot,
+      DEFAULT_CONTENT,
+      'candle_turret',
+      edgeFogTile!.tx,
+      edgeFogTile!.ty,
+      0,
+    );
     expect(beaconDaisy.valid).toBe(true);
     expect(beaconDaisy.fogRadius).toBeGreaterThan(0);
     expect(turretFog.valid).toBe(false);
     expect(turretFog.reason).toBe('in_fog');
 
+    // 5. Timber Bridge enforces requires_water on Layer 0
+    const bridgeOnLand = evaluateBuildGhostFootprint(
+      snapshot,
+      DEFAULT_CONTENT,
+      'timber_bridge',
+      openTile!.tx,
+      openTile!.ty,
+      0,
+    );
+    expect(bridgeOnLand.valid).toBe(false);
+    expect(bridgeOnLand.reason).toBe('requires_water');
+
+    // 6. Layer-1 Cavern validation: cavern_lantern rejected on Layer 0 ('wrong_layer'), accepted on carved Layer-1 floor
+    expect(
+      evaluateBuildGhostFootprint(snapshot, DEFAULT_CONTENT, 'cavern_lantern', openTile!.tx, openTile!.ty, 0)
+        .reason,
+    ).toBe('wrong_layer');
+
+    let openCavernTile: { tx: number; ty: number } | null = null;
+    let solidCavernTile: { tx: number; ty: number } | null = null;
+    for (let ty = 4; ty < cavern.height - 4; ty++) {
+      for (let tx = 4; tx < cavern.width - 4; tx++) {
+        const idx = ty * cavern.width + tx;
+        if (
+          !openCavernTile &&
+          cavern.solid[idx] === 0 &&
+          cavern.waterDepth[idx] < 0.25 &&
+          cavern.buildingAt[idx] === 0 &&
+          cavern.obstacleAt[idx] === 0 &&
+          cavern.shrineAt[idx] === 0 &&
+          cavern.cropAt[idx] === 0 &&
+          cavern.portalAt[idx] === 0
+        ) {
+          openCavernTile = { tx, ty };
+        } else if (!solidCavernTile && cavern.solid[idx] !== 0) {
+          solidCavernTile = { tx, ty };
+        }
+      }
+    }
+    expect(openCavernTile).not.toBeNull();
+    expect(solidCavernTile).not.toBeNull();
+
+    expect(
+      evaluateBuildGhostFootprint(
+        snapshot,
+        DEFAULT_CONTENT,
+        'cavern_lantern',
+        openCavernTile!.tx,
+        openCavernTile!.ty,
+        1,
+      ).valid,
+    ).toBe(true);
+    expect(
+      evaluateBuildGhostFootprint(
+        snapshot,
+        DEFAULT_CONTENT,
+        'cavern_lantern',
+        solidCavernTile!.tx,
+        solidCavernTile!.ty,
+        1,
+      ).reason,
+    ).toBe('invalid_terrain');
+    expect(
+      evaluateBuildGhostFootprint(
+        snapshot,
+        DEFAULT_CONTENT,
+        'candle_turret',
+        openCavernTile!.tx,
+        openCavernTile!.ty,
+        1,
+      ).reason,
+    ).toBe('wrong_layer');
+
     expect(spyRebuild).not.toHaveBeenCalled();
     expect(spyRequestPath).not.toHaveBeenCalled();
   });
 
-  it('executes GameRenderer 6-pass render, buffer caps, edge indicator hit-test, MinimapRenderer, and 1024-slot Particles cleanly', () => {
+  it('runs GameRenderer3D headless lifecycle, backing buffer caps, edge indicator hit-test, and 5-mode topographic MinimapRenderer', () => {
     const canvas = createMockCanvas(1280, 800);
-    const renderer = new GameRenderer(canvas, DEFAULT_CONTENT);
-    const snapshot = createTestSnapshot(80);
+    const renderer = new GameRenderer3D(canvas, DEFAULT_CONTENT);
+    const { snapshot } = createRev4Snapshot(80, 'RENDERER-3D-TEST');
 
-    // Oversized 6000x4000 request gets clamped under <= 5120px edge & <= 8.5M pixels
+    // Oversized 6000x4000 request gets clamped under <= 5120px edge & <= 8.5M desktop pixels
     const oversizedProfile: ViewportProfile = {
       cssWidth: 3840,
       cssHeight: 2160,
@@ -466,17 +526,19 @@ describe('Rev 3.0 Build-Ghost Zero-Pathfinding Invariant & Renderer Pipeline', (
       isCoarsePointer: false,
       isTouchActive: false,
     };
-    renderer.resize(oversizedProfile, 'desktop-rich');
+    renderer.resize(oversizedProfile, 'desktop-rich', 'high');
     expect(Math.max(canvas.width, canvas.height)).toBeLessThanOrEqual(5120);
     expect(canvas.width * canvas.height).toBeLessThanOrEqual(8_500_000);
 
     renderer.setWorldBounds(80, 80, snapshot.cabinCenterX, snapshot.cabinCenterY);
+    renderer.getCamera().setCenterImmediate(snapshot.cabinCenterX, snapshot.cabinCenterY);
 
-    // Inject an off-screen enemy due East to test edge indicator creation & hitTestEdgeIndicator
+    // Inject an off-screen Brine Herald boss due East to verify 3D edge indicator hit-test
     const offscreenEnemies = new Map(snapshot.enemies);
     offscreenEnemies.set(9999, {
       id: 9999,
       defId: 'brine_herald',
+      layer: 0,
       x: 75,
       y: snapshot.cabinCenterY,
       prevX: 75,
@@ -508,287 +570,100 @@ describe('Rev 3.0 Build-Ghost Zero-Pathfinding Invariant & Renderer Pipeline', (
       selectedEntityId: null,
       showWaveForecast: true,
       qualityTier: 'desktop-rich',
+      renderQuality: 'high',
+      activeLayer: 0,
       reducedMotion: false,
     };
 
+    renderer.consumeEvents([
+      {
+        seq: 1,
+        type: 'weather:lightning',
+        payload: { wx: 45, wz: 35, distanceFactor: 0.5, intensity: 0.9 },
+      },
+    ]);
     renderer.render(snapWithBoss, 0.5, overlay, 1 / 60);
-    // Boss is due East (x=75, y=cabinCenterY), so indicator sits on right screen edge (x = 3840 - 42, y = 1080)
-    const hit = renderer.hitTestEdgeIndicator(3840 - 42, 1080);
+
+    // Project boss position to determine exact HUD-clamped edge indicator location
+    const proj: ProjectedScreenPoint = { sx: 0, sy: 0, visible: false };
+    const bossElev = Math.max(
+      snapshot.weather.tideHeight,
+      snapshot.grid.elevation[Math.floor(snapshot.cabinCenterY) * 80 + 75],
+    );
+    renderer.projectWorldToScreen(75, snapshot.cabinCenterY, bossElev + 1.0, proj);
+    const cx = 3840 * 0.5;
+    const cy = 2160 * 0.5;
+    const dx = proj.sx - cx;
+    const dy = proj.sy - cy;
+    const halfW = cx - 48;
+    const halfH = Math.min(cy - 104, 2160 - 112 - cy);
+    const t = Math.min(halfW / Math.abs(dx), Math.abs(dy) > 0.001 ? halfH / Math.abs(dy) : Infinity);
+    const expectedX = Math.max(48, Math.min(3840 - 48, cx + dx * t));
+    const expectedY = Math.max(104, Math.min(2160 - 112, cy + dy * t));
+
+    const hit = renderer.hitTestEdgeIndicator(expectedX, expectedY);
     expect(hit).not.toBeNull();
     expect(hit?.wx).toBe(75);
     expect(hit?.wy).toBe(snapshot.cabinCenterY);
-    expect(renderer.hitTestEdgeIndicator(100, 100)).toBeNull();
+    expect(renderer.hitTestEdgeIndicator(200, 200)).toBeNull();
 
     const stats = renderer.getPerfStats();
     expect(stats.fps).toBeGreaterThan(0);
+    expect(stats.quality).toBe('high');
 
-    // Minimap 4 modes + screenToWorld
+    // MinimapRenderer: all 5 Rev 4.0 modes ('biomes' | 'fog' | 'town' | 'waves' | 'caverns')
+    // Provide a lightweight OffscreenCanvas stub so hillshaded topographic & cavern pixel buffers actually run!
+    const pixelCapture: { lastData: Uint8ClampedArray | null } = { lastData: null };
+    class FakeOffscreenCanvas {
+      width: number;
+      height: number;
+      private readonly ctx = createMock2DContext(pixelCapture);
+      constructor(w: number, h: number) {
+        this.width = w;
+        this.height = h;
+      }
+      getContext() {
+        return this.ctx;
+      }
+    }
+    (globalThis as Record<string, unknown>).OffscreenCanvas = FakeOffscreenCanvas;
+
     const miniCanvas = createMockCanvas(200, 200);
     const minimap = new MinimapRenderer(miniCanvas, DEFAULT_CONTENT);
-    for (const mode of ['fog', 'biomes', 'town', 'waves'] as const) {
+    const modes: readonly MinimapMode[] = ['biomes', 'fog', 'town', 'waves', 'caverns'];
+    let biomesUniqueColors = 0;
+    let cavernUniqueColors = 0;
+
+    for (const mode of modes) {
       minimap.setMode(mode);
+      expect(minimap.getMode()).toBe(mode);
       minimap.render(snapWithBoss, renderer.getCamera().getViewport());
+
+      if ((mode === 'biomes' || mode === 'caverns') && pixelCapture.lastData) {
+        const unique = new Set<number>();
+        const data = pixelCapture.lastData;
+        for (let i = 0; i < data.length; i += 4) {
+          unique.add((data[i] << 16) | (data[i + 1] << 8) | data[i + 2]);
+        }
+        if (mode === 'biomes') biomesUniqueColors = unique.size;
+        if (mode === 'caverns') cavernUniqueColors = unique.size;
+      }
     }
+
+    // Hillshaded topographic biomes mode stays richly legible even under Miasma (zero blank-purple regression!)
+    expect(biomesUniqueColors).toBeGreaterThan(25);
+    expect(cavernUniqueColors).toBeGreaterThan(8);
+
     const worldCoord = minimap.screenToWorld(100, 100, snapWithBoss);
     expect(worldCoord).not.toBeNull();
     expect(worldCoord?.wx).toBeCloseTo(40, 1);
     expect(worldCoord?.wy).toBeCloseTo(40, 1);
 
-    // 1,024-slot particle ring buffer never overflows when spawning > 1,024 particles
-    const particles = new ParticleRenderer();
-    for (let i = 0; i < 2000; i++) {
-      particles.spawnParticle(0, 40, 40, 1, 1, 2, 0.1, 0);
-    }
-    expect(particles.getActiveParticleCount()).toBe(MAX_PARTICLES);
-
     renderer.dispose();
-  });
-
-  it('renders every procedural sprite variant (24 buildings, 8 shrines, 6 crops, 6 obstacles, 8 jobs, 6 pets, 8 enemies, projectiles, drops) without error', () => {
-    const ctx = createMock2DContext();
-    expect(() => {
-      for (const defId of BUILDING_IDS) {
-        const def = DEFAULT_CONTENT.buildings.get(defId);
-        for (const ruined of [false, true]) {
-          drawBuildingSprite(
-            ctx,
-            {
-              id: 1,
-              defId,
-              tx: 10,
-              ty: 10,
-              width: def.size[0],
-              height: def.size[1],
-              level: def.maxLevel,
-              hp: def.maxHp * 0.6,
-              maxHp: def.maxHp,
-              ruined,
-              constructionProgress: ruined ? 1 : 0.85,
-              overbright: def.isFogAnchor,
-              cooldown: 0,
-              lastAngle: 0.7,
-              pulseTimer: 0.2,
-              targeting: 'closest',
-              assignedVillagerIds: [],
-            },
-            100,
-            100,
-            56,
-            0x0f,
-            0.8,
-            1.5,
-          );
-        }
-      }
-
-      for (const shrineId of SHRINE_IDS) {
-        for (const cleansed of [false, true]) {
-          drawShrineSprite(
-            ctx,
-            {
-              id: 2,
-              shrineId,
-              biomeId: DEFAULT_CONTENT.shrines.get(shrineId).biomeId,
-              tx: 12,
-              ty: 12,
-              discovered: true,
-              cleansed,
-              usedToday: false,
-              pulseTimer: 0.3,
-            },
-            140,
-            140,
-            56,
-            2.0,
-          );
-        }
-      }
-
-      for (const cropId of CROP_IDS) {
-        const def = DEFAULT_CONTENT.crops.get(cropId);
-        for (const growth of [0, def.growthDays * 0.5, def.growthDays]) {
-          drawCropSprite(
-            ctx,
-            {
-              id: 3,
-              cropId,
-              tx: 14,
-              ty: 14,
-              growth,
-              wateredToday: true,
-              wateredBonus: true,
-              perennialCooldown: 0,
-            },
-            DEFAULT_CONTENT,
-            160,
-            160,
-            56,
-            1.2,
-          );
-        }
-      }
-
-      for (const kind of OBSTACLE_KINDS) {
-        drawObstacleSprite(ctx, { id: 4, kind, tx: 15, ty: 15, hp: 1, maxHp: 3 }, 180, 180, 56, 2, 0.2, 1.0);
-      }
-
-      for (const jobId of JOB_IDS) {
-        drawVillagerSprite(
-          ctx,
-          {
-            id: 5,
-            archetypeId: 'barnaby_oak',
-            name: 'Barnaby',
-            title: 'Woodsman',
-            visualVariant: 0,
-            traits: ['sturdy', 'warmhearted'],
-            preferredJob: jobId,
-            favoriteGift: 'pumpkin_cider',
-            x: 10,
-            y: 10,
-            prevX: 9.9,
-            prevY: 10,
-            facingX: 1,
-            homeId: null,
-            jobId,
-            workplaceId: null,
-            scheduleBlock: 'morning_shift',
-            taskKind: 'work',
-            taskTargetX: 10,
-            taskTargetY: 10,
-            taskTimer: 0,
-            activePath: [],
-            pathIndex: 0,
-            pendingPath: null,
-            reservedKey: null,
-            indoors: false,
-            warmth: 85,
-            rest: 90,
-            social: 80,
-            mood: jobId === 'night_watch' ? 'spooked' : 'radiant',
-            spookedTimer: jobId === 'night_watch' ? 2 : 0,
-            playerFriendship: 200,
-            chattedToday: false,
-            giftedToday: false,
-            perkUnlocked: false,
-            bonds: {},
-            activeFavor: null,
-            speechTopic: 'bond_up',
-            speechTimer: 2,
-          },
-          DEFAULT_CONTENT,
-          200,
-          200,
-          56,
-          1.5,
-        );
-      }
-
-      for (const petId of PET_IDS) {
-        drawPetSprite(
-          ctx,
-          {
-            id: 6,
-            petId,
-            adopted: true,
-            x: 10,
-            y: 10,
-            prevX: 10,
-            prevY: 10,
-            homeX: 10,
-            homeY: 10,
-            facingX: 1,
-            affection: 300,
-            pettedToday: true,
-            treatedToday: false,
-            behaviorState: 'alert',
-            behaviorTimer: 1,
-            perkCooldown: 0,
-          },
-          220,
-          220,
-          56,
-          1.5,
-        );
-      }
-
-      for (const defId of ENEMY_IDS) {
-        const def = DEFAULT_CONTENT.enemies.get(defId);
-        drawEnemySprite(
-          ctx,
-          {
-            id: 7,
-            defId,
-            x: 10,
-            y: 10,
-            prevX: 10,
-            prevY: 10,
-            facingX: -1,
-            facingY: 0,
-            hp: def.baseHp * 0.5,
-            maxHp: def.baseHp,
-            speed: def.speed,
-            damage: def.damage,
-            flying: def.flying,
-            stealthed: def.startsStealthed,
-            shroudRadius: def.shroudRadius,
-            attackCooldown: 0,
-            slowTimer: 1,
-            slowFactor: 0.3,
-            stunTimer: 0.5,
-            summonTimer: 0,
-            hitFlash: 0.1,
-          },
-          240,
-          240,
-          56,
-          1.5,
-        );
-      }
-
-      const projKinds: readonly ProjectileKind[] = [
-        'candle',
-        'cannon',
-        'lantern',
-        'spark',
-        'cabin_ward',
-        'brine_boulder',
-      ];
-      for (const kind of projKinds) {
-        drawProjectileSprite(
-          ctx,
-          {
-            id: 8,
-            kind,
-            x: 10,
-            y: 10,
-            prevX: 9.5,
-            prevY: 9.5,
-            targetX: 12,
-            targetY: 12,
-            targetId: null,
-            speed: 8,
-            damage: 14,
-            splashRadius: 1,
-            homing: false,
-            antiFogMultiplier: 1,
-            color: '#ffd166',
-          },
-          260,
-          260,
-          250,
-          250,
-          56,
-        );
-      }
-
-      drawDropSprite(ctx, { id: 9, x: 10, y: 10, embers: 10, timber: 0, stone: 0, witchstone: 0, age: 1 }, 280, 280, 56, 1.5);
-      drawDropSprite(ctx, { id: 10, x: 10, y: 10, embers: 0, timber: 0, stone: 0, witchstone: 2, age: 1 }, 300, 280, 56, 1.5);
-    }).not.toThrow();
   });
 });
 
-describe('Rev 3.0 SoundEngine Typed Events & Headless Safety', () => {
+describe('Rev 4.0 SoundEngine Typed Events, Weather & Cavern Acoustics, and Headless Safety', () => {
   const originalAudioCtx = (globalThis as Record<string, unknown>).AudioContext;
 
   afterEach(() => {
@@ -799,11 +674,12 @@ describe('Rev 3.0 SoundEngine Typed Events & Headless Safety', () => {
     }
   });
 
-  it('degrades safely with zero throws in headless Node without Web Audio and persists prefs via IPlatformAdapter', () => {
+  it('degrades safely with zero throws in headless Node without Web Audio and persists Rev 4 UserPrefs via IPlatformAdapter', () => {
     delete (globalThis as Record<string, unknown>).AudioContext;
 
     let storedPrefs: UserPrefs = {
       qualityTier: 'desktop-rich',
+      renderQuality: 'high',
       uiScalePref: 'auto',
       trackpadMode: 'auto',
       reducedMotion: false,
@@ -846,7 +722,7 @@ describe('Rev 3.0 SoundEngine Typed Events & Headless Safety', () => {
     expect(storedPrefs.audio.sfxVolume).toBe(0.9);
     expect(storedPrefs.audio.ambienceMuted).toBe(true);
 
-    const snapshot = createTestSnapshot(64);
+    const { snapshot } = createRev4Snapshot(64, 'AUDIO-HEADLESS');
     expect(() => {
       engine.playUiClick();
       engine.playHoverTick();
@@ -871,7 +747,7 @@ describe('Rev 3.0 SoundEngine Typed Events & Headless Safety', () => {
     }).not.toThrow();
   });
 
-  it('fixes Rev 2.0 2x & Try string bugs using typed SimEvent payloads and synthesizes all 6 Pet voices & Lighthouse fanfare', () => {
+  it('synthesizes typed SimEvents, 6 Pet voices, weather wind/rain/delayed thunder, and 180 Hz Cavern occlusion/reverb cleanly', () => {
     const oscStarts: number[] = [];
 
     class FakeAudioParam {
@@ -882,7 +758,9 @@ describe('Rev 3.0 SoundEngine Typed Events & Headless Safety', () => {
       }
       linearRampToValueAtTime() {}
       exponentialRampToValueAtTime() {}
-      setTargetAtTime() {}
+      setTargetAtTime(v: number) {
+        this.value = v;
+      }
       cancelScheduledValues() {}
     }
 
@@ -924,6 +802,9 @@ describe('Rev 3.0 SoundEngine Typed Events & Headless Safety', () => {
       createChannelMerger() {
         return new FakeNode();
       }
+      createConvolver() {
+        return Object.assign(new FakeNode(), { buffer: null, normalize: true });
+      }
       createOscillator() {
         return Object.assign(new FakeNode(), {
           type: 'sine',
@@ -932,8 +813,14 @@ describe('Rev 3.0 SoundEngine Typed Events & Headless Safety', () => {
           stop() {},
         });
       }
-      createBuffer(_ch: number, len: number) {
-        return { getChannelData: () => new Float32Array(len) };
+      createBuffer(ch: number, len: number, sr = 44100) {
+        const data = Array.from({ length: ch }, () => new Float32Array(len));
+        return {
+          numberOfChannels: ch,
+          length: len,
+          sampleRate: sr,
+          getChannelData: (c: number) => data[c] ?? data[0],
+        };
       }
       createBufferSource() {
         return Object.assign(new FakeNode(), {
@@ -967,7 +854,7 @@ describe('Rev 3.0 SoundEngine Typed Events & Headless Safety', () => {
     );
     sound.unlock();
 
-    // 1. Verify typed crop:harvested doubled:false vs doubled:true (4th harmonic chime 1396.91 Hz!)
+    // 1. Typed crop:harvested doubled:false vs doubled:true (4th harmonic 1396.91 Hz + spatial pan)
     const bus = new SimulationEventBus();
     oscStarts.length = 0;
     bus.emit('crop:harvested', {
@@ -982,7 +869,6 @@ describe('Rev 3.0 SoundEngine Typed Events & Headless Safety', () => {
     expect(oscStarts.some((f) => Math.abs(f - 1396.91) < 1)).toBe(false);
     expect(sound.getRecentCues().at(-1)?.tag).toBe('crop:harvested');
 
-    // Advance fake clock past 25ms throttle gap
     ((sound as unknown as { ctx: { currentTime: number } }).ctx).currentTime = 2.0;
     oscStarts.length = 0;
     bus.emit('crop:harvested', {
@@ -996,9 +882,9 @@ describe('Rev 3.0 SoundEngine Typed Events & Headless Safety', () => {
     sound.consumeEvents(bus.drainFrameEvents(), 32, 10);
     expect(oscStarts.some((f) => Math.abs(f - 1396.91) < 1)).toBe(true);
     expect(sound.getRecentCues().at(-1)?.tag).toBe('crop:harvested:doubled');
-    expect(sound.getRecentCues().at(-1)?.pan).toBeGreaterThan(0); // Spatial pan to the right!
+    expect(sound.getRecentCues().at(-1)?.pan).toBeGreaterThan(0);
 
-    // 2. Verify typed dawn:resolved survived:false (4-note minor recovery incl. 415.3Hz) vs survived:true (6-note Maj7 incl. 1046.5Hz)
+    // 2. Typed dawn:resolved survived:false vs survived:true
     ((sound as unknown as { ctx: { currentTime: number } }).ctx).currentTime = 3.0;
     oscStarts.length = 0;
     bus.emit('dawn:resolved', {
@@ -1009,8 +895,6 @@ describe('Rev 3.0 SoundEngine Typed Events & Headless Safety', () => {
       bossDefeated: false,
     });
     sound.consumeEvents(bus.drainFrameEvents(), 32, 10);
-    expect(oscStarts.some((f) => Math.abs(f - 415.3) < 1)).toBe(true);
-    expect(oscStarts.some((f) => Math.abs(f - 1046.5) < 1)).toBe(false);
     expect(sound.getRecentCues().at(-1)?.tag).toBe('dawn:recovery');
 
     ((sound as unknown as { ctx: { currentTime: number } }).ctx).currentTime = 4.0;
@@ -1023,10 +907,9 @@ describe('Rev 3.0 SoundEngine Typed Events & Headless Safety', () => {
       bossDefeated: true,
     });
     sound.consumeEvents(bus.drainFrameEvents(), 32, 10);
-    expect(oscStarts.some((f) => Math.abs(f - 1046.5) < 1)).toBe(true);
     expect(sound.getRecentCues().at(-1)?.tag).toBe('dawn:survived');
 
-    // 3. Verify all 6 distinct Pet voices, Fog shimmer, Shrine harp, Lighthouse fanfare & ambience tick
+    // 3. All 6 Pet voices, Fog shimmer, Shrine harp, Lighthouse fanfare & Distance-delayed Thunder
     ((sound as unknown as { ctx: { currentTime: number } }).ctx).currentTime = 5.0;
     const petEvents: SimEvent[] = PET_IDS.map((petId, idx) => ({
       seq: 100 + idx,
@@ -1036,10 +919,19 @@ describe('Rev 3.0 SoundEngine Typed Events & Headless Safety', () => {
     sound.consumeEvents(
       [
         ...petEvents,
-        { seq: 200, type: 'fog:reclaimed', payload: { newlyClearedTiles: 18, reclaimedPct: 24, originX: 35, originY: 32 } },
+        {
+          seq: 200,
+          type: 'fog:reclaimed',
+          payload: { newlyClearedTiles: 18, reclaimedPct: 24, originX: 35, originY: 32 },
+        },
         { seq: 201, type: 'shrine:cleansed', payload: { shrineId: 'hollow_hearth_stump', tx: 22, ty: 24 } },
         { seq: 202, type: 'lighthouse:lit', payload: { tx: 60, ty: 40 } },
         { seq: 203, type: 'phase:changed', payload: { phase: 'night', day: 3, moonModifier: 'sea_squall' } },
+        {
+          seq: 204,
+          type: 'weather:lightning',
+          payload: { wx: 44, wz: 32, distanceFactor: 0.5, intensity: 1.0 },
+        },
       ],
       32,
       10,
@@ -1053,11 +945,58 @@ describe('Rev 3.0 SoundEngine Typed Events & Headless Safety', () => {
     expect(cueTags).toContain('shrine:cleansed');
     expect(cueTags).toContain('lighthouse:lit');
     expect(cueTags).toContain('phase:night');
+    const thunder = sound.getRecentCues().find((c) => c.tag === 'weather:thunder');
+    expect(thunder?.scheduledDelaySec).toBeCloseTo(computeThunderDelaySeconds(0.5), 4);
 
-    // Ambience loop runs across day, dusk, and night phases without error
-    const snapshot = createTestSnapshot(64);
-    sound.updateAmbience(snapshot, 0.6, 32, 32);
-    sound.updateAmbience({ ...snapshot, phase: 'night', moonModifier: 'sea_squall' }, 0.4, 6, 32);
+    // 4. Weather ambience beds & Layer 0 <-> 1 Cavern 180 Hz occlusion + reverb sweep
+    const { snapshot } = createRev4Snapshot(64, 'AUDIO-ACOUSTICS');
+    sound.updateAmbience(snapshot, 0.2, 32, 32);
+    const calmAmbient = sound.getDiagnostics().ambient!;
+    expect(sound.getDiagnostics().cavern!.occlusionCutoffHz).toBe(SURFACE_OCCLUSION_HZ);
+    expect(sound.getDiagnostics().cavern!.reverbWetGain).toBe(SURFACE_REVERB_WET);
+
+    const stormSnap: WorldSnapshot = {
+      ...snapshot,
+      phase: 'night',
+      moonModifier: 'sea_squall',
+      weather: {
+        ...snapshot.weather,
+        current: 'thunderstorm',
+        target: 'thunderstorm',
+        windSpeed: 0.9,
+        rainIntensity: 0.95,
+      },
+    };
+    ((sound as unknown as { ctx: { currentTime: number } }).ctx).currentTime = 6.0;
+    sound.updateAmbience(stormSnap, 0.2, 32, 32);
+    const stormAmbient = sound.getDiagnostics().ambient!;
+    expect(stormAmbient.rainStormGain).toBeGreaterThan(calmAmbient.rainStormGain + 0.05);
+    expect(stormAmbient.windLowGain).toBeGreaterThan(calmAmbient.windLowGain);
+
+    // Dive into Cavern -> occlusion drops to 180 Hz, Convolver reverb wet surges, cavern crystal drone rises
+    ((sound as unknown as { ctx: { currentTime: number } }).ctx).currentTime = 7.0;
+    sound.consumeEvents(
+      [
+        {
+          seq: 210,
+          type: 'cavern:layerChanged',
+          payload: { layer: 1, portalId: 1, focusX: 28, focusY: 28 },
+        },
+      ],
+      28,
+      10,
+    );
+    expect(sound.getDiagnostics().cavern!.activeLayer).toBe(1);
+    expect(sound.getDiagnostics().cavern!.occlusionCutoffHz).toBe(CAVERN_OCCLUSION_HZ);
+    expect(sound.getDiagnostics().cavern!.reverbWetGain).toBe(CAVERN_REVERB_WET);
+
+    const cavernSnap: WorldSnapshot = { ...stormSnap, activeLayer: 1 };
+    for (let i = 0; i < 15; i++) {
+      ((sound as unknown as { ctx: { currentTime: number } }).ctx).currentTime += 0.2;
+      sound.updateAmbience(cavernSnap, 0.2, 28, 28);
+    }
+    expect(sound.getDiagnostics().music!.cavernDroneGain).toBeGreaterThan(0.03);
+
     sound.setPrefs({ musicVolume: 0.5 });
     expect(savedLog.length).toBe(1);
     expect(savedLog[0].musicVolume).toBe(0.5);

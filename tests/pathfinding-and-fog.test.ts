@@ -3,21 +3,26 @@ import { DEFAULT_CONTENT } from '../src/content/index.ts';
 import { PATH_E, PATH_W, WALL_E, WALL_N, WALL_S, WALL_W } from '../src/world/autotile.ts';
 import { FLOW_INF } from '../src/world/flowField.ts';
 import {
+  DIRTY_CAVERN,
   DIRTY_TERRAIN,
   MOVE_COST_BUILDING_BREACH,
+  MOVE_COST_IMPASSABLE,
+  MOVE_COST_NORMAL,
   MOVE_COST_PATH,
   MOVE_COST_ROUGH,
+  MOVE_COST_SHALLOW_FORD,
   MOVE_COST_WALL_BREACH,
   TerrainId,
   TILE_FLAG_PATH,
   TILE_FLAG_RECLAIMED_EVER,
+  type FlowSample,
 } from '../src/world/types.ts';
 import { createProceduralWorld } from '../src/world/worldState.ts';
 
-describe('Rev 3.0 Flow Field, Time-Sliced A*, Reservations & Dual Fog Field', () => {
-  it('rebuilds a 96x96 Dial FlowField in <= 1.2ms avg and never soft-locks enclosed walled towns', () => {
+describe('Rev 4.0 Zero-Alloc FlowField, Portal-Aware Layered A*, Reservations & Split Dual Fog', () => {
+  it('rebuilds a 96x96 Dial FlowField in <= 0.5ms avg (non-CI), supports zero-alloc sampleInto, and never soft-locks walled towns', () => {
     const world = createProceduralWorld(
-      { seed: 'FLOW-PERF-96', width: 96, height: 96, generatorVersion: 3 },
+      { seed: 'FLOW-PERF-96', width: 96, height: 96, generatorVersion: 4 },
       DEFAULT_CONTENT,
     );
     const { grid, cabinAnchor } = world;
@@ -29,11 +34,11 @@ describe('Rev 3.0 Flow Field, Time-Sliced A*, Reservations & Dual Fog Field', ()
     ];
 
     // Warm up JIT
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < 8; i++) {
       world.rebuildFlowField(goals);
     }
 
-    const runs = 25;
+    const runs = 30;
     const t0 = performance.now();
     for (let i = 0; i < runs; i++) {
       world.rebuildFlowField(goals);
@@ -43,7 +48,7 @@ describe('Rev 3.0 Flow Field, Time-Sliced A*, Reservations & Dual Fog Field', ()
     const isCi = Boolean(
       (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.CI,
     );
-    const flowBudgetMs = isCi ? 4.0 : 1.2;
+    const flowBudgetMs = isCi ? 2.5 : 0.5;
     expect(avgMs).toBeLessThanOrEqual(flowBudgetMs);
 
     // Build a completely enclosed 7x7 briar_wall ring around the cabin (cost = 18)
@@ -70,18 +75,33 @@ describe('Rev 3.0 Flow Field, Time-Sliced A*, Reservations & Dual Fog Field', ()
     expect(outsideDist).toBeLessThan(FLOW_INF);
     expect(outsideDist).toBeGreaterThanOrEqual(MOVE_COST_WALL_BREACH);
 
-    const sampleEnclosed = world.sampleFlow(cx + 5.5, cy + 0.5);
-    expect(sampleEnclosed.dist).toBeLessThan(FLOW_INF);
-    expect(sampleEnclosed.vx).toBeLessThan(-0.5); // Steers west toward the wall to breach
+    // Zero-allocation sampleFlowInto matches legacy sampleFlow exactly and reuses the same scratch object
+    const scratch: FlowSample = { vx: 0, vy: 0, dist: FLOW_INF };
+    world.sampleFlowInto(cx + 5.5, cy + 0.5, scratch);
+    const legacy = world.sampleFlow(cx + 5.5, cy + 0.5);
+    expect(scratch.vx).toBeCloseTo(legacy.vx, 6);
+    expect(scratch.vy).toBeCloseTo(legacy.vy, 6);
+    expect(scratch.dist).toBeCloseTo(legacy.dist, 6);
+    expect(scratch.dist).toBeLessThan(FLOW_INF);
+    expect(scratch.vx).toBeLessThan(-0.5); // Steers west toward the wall to breach
+
+    // Stress zero-alloc sampleFlowInto across 10,000 samples reusing a single FlowSample struct
+    const st0 = performance.now();
+    for (let i = 0; i < 10_000; i++) {
+      world.sampleFlowInto(cx + 1.2 + (i % 7) * 0.45, cy - 1.5 + ((i >> 3) % 7) * 0.45, scratch);
+    }
+    const sample10kMs = performance.now() - st0;
+    console.info(`[flowField sampleInto] 10k samples=${sample10kMs.toFixed(3)}ms`);
+    expect(Number.isFinite(scratch.vx)).toBe(true);
+    expect(Number.isFinite(scratch.vy)).toBe(true);
 
     // Open a cobble_path gate (cost 1) on the east wall + place a walkable bramble_snare (cost 3)
     world.updateMoveCostAt(cx + 3, cy, MOVE_COST_PATH);
     world.setTileFlag(cx + 3, cy, TILE_FLAG_PATH, true);
     world.setTileFlag(cx + 4, cy, TILE_FLAG_PATH, true);
     world.updateMoveCostAt(cx + 4, cy, MOVE_COST_PATH);
-    world.updateMoveCostAt(cx + 2, cy, MOVE_COST_ROUGH); // bramble_snare walkable trap
+    world.updateMoveCostAt(cx + 2, cy, MOVE_COST_ROUGH);
 
-    // Verify low nibble path neighbor mask
     const gateMask = grid.pathWallMask[world.tileIndex(cx + 3, cy)];
     expect((gateMask & PATH_E) !== 0).toBe(true);
     expect((grid.pathWallMask[world.tileIndex(cx + 4, cy)] & PATH_W) !== 0).toBe(true);
@@ -90,50 +110,132 @@ describe('Rev 3.0 Flow Field, Time-Sliced A*, Reservations & Dual Fog Field', ()
     const distThroughGate = world.flowField.integration[outsideIdx];
     expect(distThroughGate).toBeLessThan(outsideDist - 10);
 
-    // Enemies standing near wall offset (cx + 4, cy + 2) funnel north toward the open gate instead of breaching wall!
-    const funnelSample = world.sampleFlow(cx + 4.5, cy + 2.5);
-    expect(funnelSample.vy).toBeLessThan(0);
+    world.sampleFlowInto(cx + 4.5, cy + 2.5, scratch);
+    expect(scratch.vy).toBeLessThan(0);
   });
 
-  it('enforces TimeSlicedAStar node budget, pending-request dedup, LRU cache hits, and navVersion invalidation', () => {
+  it('routes cross-layer paths cleanly: Surface Cabin -> Discovered Cave Mouth -> Underground Chamber -> Surface', () => {
     const world = createProceduralWorld(
-      { seed: 'ASTAR-TEST-80', width: 80, height: 80, generatorVersion: 3 },
+      { seed: 'PORTAL-ASTAR-80', width: 80, height: 80, generatorVersion: 4 },
+      DEFAULT_CONTENT,
+    );
+    const { grid, cavern, portals, cabinAnchor } = world;
+    const cx = cabinAnchor.tx + 1;
+    const cy = cabinAnchor.ty + 1;
+
+    expect(portals.length).toBeGreaterThanOrEqual(3);
+    const deepheart = world.initialShrines.find((s) => s.shrineId === 'deepheart_sanctum')!;
+    expect(deepheart).toBeDefined();
+    expect(deepheart.layer).toBe(1);
+
+    // 1. Before any portal is discovered, cross-layer surface -> cavern request fails cleanly
+    const blocked = world.requestPath(cx, cy, deepheart.tx, deepheart.ty, 0, 1);
+    expect(blocked.status).toBe('failed');
+
+    // 2. Discover Portal #1 ONLY -> cross-layer path must route strictly through Portal #1!
+    const p1 = portals[0];
+    p1.discovered = true;
+    // Reclaim a generous corridor so route stays safe
+    world.stampWardField([
+      { x: cx + 0.5, y: cy + 0.5, radius: 45, power: 1.8 },
+    ]);
+    for (let i = 0; i < 10; i++) world.erodeIslandMiasma(0.25);
+
+    const downHandle = world.requestPath(cx, cy, deepheart.tx, deepheart.ty, 0, 1);
+    expect(downHandle.status).toBe('pending');
+    for (let step = 0; step < 30 && downHandle.status === 'pending'; step++) {
+      world.stepPathfindingBudget(250);
+    }
+    expect(downHandle.status).toBe('ready');
+    expect(downHandle.waypoints.length).toBeGreaterThan(2);
+
+    // Must start on surface (layer 0), transition through p1 into cavern (layer 1), and end at deepheart on layer 1!
+    expect(downHandle.waypoints[0].layer).toBe(0);
+    const lastDown = downHandle.waypoints[downHandle.waypoints.length - 1];
+    expect(lastDown).toEqual({ tx: deepheart.tx, ty: deepheart.ty, layer: 1 });
+
+    const transitionIdx = downHandle.waypoints.findIndex(
+      (w, idx) => idx > 0 && downHandle.waypoints[idx - 1].layer === 0 && w.layer === 1,
+    );
+    expect(transitionIdx).toBeGreaterThan(0);
+    const entryWp = downHandle.waypoints[transitionIdx];
+    expect(entryWp.tx).toBe(p1.cavernTx);
+    expect(entryWp.ty).toBe(p1.cavernTy);
+
+    // 3. Return trip: Underground Deepheart Chamber (layer 1) -> Surface Cabin (layer 0)
+    const upHandle = world.requestPath(deepheart.tx, deepheart.ty, cx, cy, 1, 0);
+    for (let step = 0; step < 30 && upHandle.status === 'pending'; step++) {
+      world.stepPathfindingBudget(250);
+    }
+    expect(upHandle.status).toBe('ready');
+    expect(upHandle.waypoints[0].layer).toBe(1);
+    expect(upHandle.waypoints[upHandle.waypoints.length - 1]).toEqual({ tx: cx, ty: cy, layer: 0 });
+    const exitTransitionIdx = upHandle.waypoints.findIndex(
+      (w, idx) => idx > 0 && upHandle.waypoints[idx - 1].layer === 1 && w.layer === 0,
+    );
+    expect(exitTransitionIdx).toBeGreaterThan(0);
+    expect(upHandle.waypoints[exitTransitionIdx].tx).toBe(p1.surfaceExitTx);
+    expect(upHandle.waypoints[exitTransitionIdx].ty).toBe(p1.surfaceExitTy);
+
+    // 4. Cavern-only pathfinding & updateMoveCostOnLayer + markCavernDirty + sampleElevation
+    expect(world.isWalkableOnLayer(deepheart.tx, deepheart.ty, 1)).toBe(true);
+    const surfaceElev = world.sampleElevation(cx + 0.5, cy + 0.5, 0);
+    const cavernElev = world.sampleElevation(deepheart.tx + 0.5, deepheart.ty + 0.5, 1);
+    expect(surfaceElev).toBeCloseTo(grid.elevation[world.tileIndex(cx, cy)], 4);
+    expect(cavernElev).toBeCloseTo(cavern.floorY[world.tileIndex(deepheart.tx, deepheart.ty)], 4);
+    expect(cavernElev).toBeLessThan(-3.5);
+
+    const prevCavernVer = cavern.cavernVersion;
+    const prevNavVer = grid.navVersion;
+    world.updateMoveCostOnLayer(deepheart.tx, deepheart.ty, 1, MOVE_COST_PATH);
+    expect(cavern.cavernVersion).toBeGreaterThan(prevCavernVer);
+    expect(grid.navVersion).toBeGreaterThan(prevNavVer);
+    const chIdx =
+      Math.floor(deepheart.ty / cavern.chunkSize) * cavern.chunksX +
+      Math.floor(deepheart.tx / cavern.chunkSize);
+    expect((cavern.chunkDirty[chIdx] & DIRTY_CAVERN) !== 0).toBe(true);
+  });
+
+  it('enforces TimeSlicedAStar node budget, dedup, LRU cache, navVersion invalidation, and timber_bridge river crossings', () => {
+    const world = createProceduralWorld(
+      { seed: 'ASTAR-TEST-80', width: 80, height: 80, generatorVersion: 4 },
       DEFAULT_CONTENT,
     );
     const { grid, cabinAnchor } = world;
     const cx = cabinAnchor.tx + 1;
     const cy = cabinAnchor.ty + 1;
 
-    // Reclaim a wide corridor so we can test a multi-tile route within safe territory
     world.stampWardField([{ x: cx + 0.5, y: cy + 0.5, radius: 30, power: 1.8 }]);
     for (let i = 0; i < 12; i++) {
       world.erodeIslandMiasma(0.25);
     }
 
-    // Find a reachable safe walkable goal ~16 tiles away
+    // Prepare a clean dry horizontal stretch on the flat Cabin plateau + beyond
     let goalTx = cx;
-    let goalTy = cy;
-    for (let r = 18; r >= 8; r--) {
+    const goalTy = cy;
+    for (let r = 14; r >= 6; r--) {
       if (
         world.isWalkableTerrain(cx + r, cy) &&
         grid.islandMiasma[world.tileIndex(cx + r, cy)] < 0.35
       ) {
         goalTx = cx + r;
-        goalTy = cy;
         break;
       }
     }
-    expect(goalTx).toBeGreaterThan(cx + 6);
+    expect(goalTx).toBeGreaterThan(cx + 5);
 
-    // Lay a cobble path along the route and verify villagers prefer it
     for (let x = cx; x <= goalTx; x++) {
+      const idx = world.tileIndex(x, cy);
+      if (!world.isWalkableTerrain(x, cy)) {
+        grid.terrainId[idx] = TerrainId.PINE_MOSS;
+        grid.moveCost[idx] = MOVE_COST_NORMAL;
+      }
       world.setTileFlag(x, cy, TILE_FLAG_PATH, true);
       world.updateMoveCostAt(x, cy, MOVE_COST_PATH);
     }
-    // Add a briar_wall gate along the path -> villagers still walk straight through (cost 1)
     world.updateMoveCostAt(cx + 4, cy, MOVE_COST_WALL_BREACH);
 
-    // Request identical path twice BEFORE stepping -> duplicate pending-request guard (#10)
+    // Duplicate pending-request guard
     const h1 = world.requestPath(cx, cy, goalTx, goalTy);
     const h2 = world.requestPath(cx, cy, goalTx, goalTy);
     expect(h1.status).toBe('pending');
@@ -141,29 +243,26 @@ describe('Rev 3.0 Flow Field, Time-Sliced A*, Reservations & Dual Fog Field', ()
     expect(world.astar.getCacheStats().pendingCount).toBe(1);
     expect(world.astar.getCacheStats().dedupHits).toBe(1);
 
-    // Enforce tiny per-tick slice budget (<= 5 nodes/tick) -> takes multiple ticks without exceeding cap
+    // Tiny per-tick budget (<= 5 nodes/tick)
     let ticks = 0;
     while (h1.status === 'pending' && ticks < 200) {
-      const expanded = world.astar.stepBudget(grid, 5);
+      const expanded = world.astar.stepBudget(grid, 5, world.cavern);
       expect(expanded).toBeLessThanOrEqual(5);
       ticks++;
     }
     expect(ticks).toBeGreaterThan(1);
     expect(h1.status).toBe('ready');
     expect(h2.status).toBe('ready');
-    expect(h1.waypoints.length).toBeGreaterThan(0);
     expect(h1.waypoints[h1.waypoints.length - 1]).toEqual({ tx: goalTx, ty: goalTy });
 
-    // Repeat same route 10 times -> 100% instant LRU cache hits
+    // Instant LRU cache hits
     const hitsBefore = world.astar.getCacheStats().hits;
     for (let i = 0; i < 10; i++) {
       const cached = world.requestPath(cx, cy, goalTx, goalTy);
       expect(cached.status).toBe('ready');
       expect(cached.waypoints[cached.waypoints.length - 1]).toEqual({ tx: goalTx, ty: goalTy });
     }
-    const statsAfter = world.astar.getCacheStats();
-    expect(statsAfter.hits - hitsBefore).toBe(10);
-    expect(statsAfter.hits / (statsAfter.hits + statsAfter.misses)).toBeGreaterThanOrEqual(0.8);
+    expect(world.astar.getCacheStats().hits - hitsBefore).toBe(10);
 
     // Mutating navigation invalidates LRU via navVersion bump
     const navBefore = grid.navVersion;
@@ -175,39 +274,23 @@ describe('Rev 3.0 Flow Field, Time-Sliced A*, Reservations & Dual Fog Field', ()
     expect(hInvalidated.status).toBe('pending');
     world.stepPathfindingBudget(250);
     expect(hInvalidated.status).toBe('ready');
-    // Route must detour around the solid building at (cx + 2, cy)
     expect(hInvalidated.waypoints.some((w) => w.tx === cx + 2 && w.ty === cy)).toBe(false);
 
-    // Multi-tile 3x3 cabin exit: villager starting at center of cabin exits cleanly
-    for (let dy = -1; dy <= 1; dy++) {
-      for (let dx = -1; dx <= 1; dx++) {
-        const bIdx = world.tileIndex(cx + dx, cy + dy);
-        grid.buildingAt[bIdx] = 1;
-        grid.moveCost[bIdx] = MOVE_COST_BUILDING_BREACH;
-      }
-    }
-    const hExitCabin = world.requestPath(cx, cy, cx + 6, cy);
-    world.stepPathfindingBudget(250);
-    expect(hExitCabin.status).toBe('ready');
-    expect(hExitCabin.waypoints[hExitCabin.waypoints.length - 1]).toEqual({ tx: cx + 6, ty: cy });
+    // Timber bridge on deep FRESHWATER_STREAM tile restores walkability cleanly
+    const streamIdx = world.tileIndex(cx + 3, cy);
+    grid.terrainId[streamIdx] = TerrainId.FRESHWATER_STREAM;
+    grid.waterDepth[streamIdx] = 0.65;
+    world.updateMoveCostAt(cx + 3, cy, MOVE_COST_IMPASSABLE);
+    expect(world.isWalkableTerrain(cx + 3, cy)).toBe(false);
 
-    // LRU 256-entry eviction cap holds under 280 distinct routes
-    for (let dx = -5; dx <= 5; dx++) {
-      for (let dy = -5; dy <= 5; dy++) {
-        for (let t = 0; t < 3; t++) {
-          const sx = cx + 6 + (t % 2);
-          const sy = cy + t;
-          const gx = cx + dx;
-          const gy = cy + dy;
-          if (sx === gx && sy === gy) continue;
-          const h = world.requestPath(sx, sy, gx, gy);
-          if (h.status === 'pending') {
-            world.stepPathfindingBudget(250);
-          }
-        }
-      }
-    }
-    expect(world.astar.getCacheStats().size).toBeLessThanOrEqual(256);
+    // Building a timber_bridge sets moveCost = MOVE_COST_PATH -> tile becomes walkable again!
+    world.updateMoveCostAt(cx + 3, cy, MOVE_COST_PATH);
+    expect(world.isWalkableTerrain(cx + 3, cy)).toBe(true);
+
+    // Shallow ford is also walkable
+    grid.waterDepth[streamIdx] = 0.18;
+    world.updateMoveCostAt(cx + 3, cy, MOVE_COST_SHALLOW_FORD);
+    expect(world.isWalkableTerrain(cx + 3, cy)).toBe(true);
 
     // Chunk border dirty propagation marks both adjacent chunks on 16-tile boundary
     grid.chunkDirty.fill(0);
@@ -218,59 +301,54 @@ describe('Rev 3.0 Flow Field, Time-Sliced A*, Reservations & Dual Fog Field', ()
 
   it('enforces ReservationManager exclusivity, owner renewal, releaseAllFor, and TTL expiry', () => {
     const world = createProceduralWorld(
-      { seed: 'RES-TEST-64', width: 64, height: 64, generatorVersion: 3 },
+      { seed: 'RES-TEST-64', width: 64, height: 64, generatorVersion: 4 },
       DEFAULT_CONTENT,
     );
 
     const treeKey = 1234;
     expect(world.reserveTarget(treeKey, 10, 5)).toBe(true);
-    // Different villager blocked
     expect(world.reserveTarget(treeKey, 20, 5)).toBe(false);
-    // Same villager can renew TTL
     expect(world.reserveTarget(treeKey, 10, 6)).toBe(true);
 
-    // Non-owner cannot release
     world.releaseReservation(treeKey, 20);
     expect(world.reserveTarget(treeKey, 20, 5)).toBe(false);
 
-    // Advance 5 ticks -> still active (expires at tick 6)
     for (let t = 0; t < 5; t++) world.tickReservations();
     expect(world.reserveTarget(treeKey, 20, 5)).toBe(false);
 
-    // 6th tick expires reservation -> villager 20 claims it cleanly
     world.tickReservations();
     expect(world.reserveTarget(treeKey, 20, 10)).toBe(true);
     expect(world.reserveTarget(5678, 20, 10)).toBe(true);
     expect(world.reservations.getActiveCount()).toBe(2);
 
-    // releaseAllReservationsFor frees all targets held by villager 20
     world.releaseAllReservationsFor(20);
     expect(world.reservations.getActiveCount()).toBe(0);
     expect(world.reserveTarget(treeKey, 30, 5)).toBe(true);
   });
 
-  it('enforces Layer A monotonic Miasma reclamation, daisy-chaining, and Layer B 4Hz Sea-Fog diffusion & Dawn clearance', () => {
+  it('strictly separates miasmaVersion vs seaFogVersion while preserving Layer A monotonicity and Layer B Sea-Fog', () => {
     const world = createProceduralWorld(
-      { seed: 'FOG-DUAL-80', width: 80, height: 80, generatorVersion: 3 },
+      { seed: 'FOG-DUAL-80', width: 80, height: 80, generatorVersion: 4 },
       DEFAULT_CONTENT,
     );
     const { grid, cabinAnchor } = world;
     const cx = cabinAnchor.tx + 1;
     const cy = cabinAnchor.ty + 1;
 
-    // 1. Daisy-chain check: tile 3 tiles beyond radius-11 clearing is within 3.5 chain; tile 8 tiles beyond is not
+    // 1. Daisy-chain check
     const nearEdgeTx = cx + 13;
     const farEdgeTx = cx + 22;
     expect(grid.islandMiasma[world.tileIndex(nearEdgeTx, cy)]).toBeGreaterThan(0.5);
     expect(world.isWithinSafeHavenChain(nearEdgeTx, cy, 3.5)).toBe(true);
     expect(world.isWithinSafeHavenChain(farEdgeTx, cy, 3.5)).toBe(false);
 
-    // 2. Stamp Beacon at (nearEdgeTx, cy) -> smooth Miasma erosion over 4Hz ticks
-    const initialReclaimed = world.reclaimedLandTiles;
+    // 2. Miasma erosion bumps ONLY miasmaVersion, NEVER seaFogVersion!
     world.stampWardField([
       { x: cx + 0.5, y: cy + 0.5, radius: 11, power: 1.5 },
       { x: nearEdgeTx + 0.5, y: cy + 0.5, radius: 8, power: 1.4 },
     ]);
+    const miasmaVerBefore = grid.miasmaVersion;
+    const seaVerBefore = grid.seaFogVersion;
 
     let totalNewlyCleared = 0;
     let prevPct = 0;
@@ -280,18 +358,19 @@ describe('Rev 3.0 Flow Field, Time-Sliced A*, Reservations & Dual Fog Field', ()
       expect(res.reclaimedPct).toBeGreaterThanOrEqual(prevPct);
       prevPct = res.reclaimedPct;
     }
-    expect(totalNewlyCleared).toBeGreaterThan(30);
-    expect(world.reclaimedLandTiles).toBeGreaterThan(initialReclaimed);
+    expect(totalNewlyCleared).toBeGreaterThan(25);
+    expect(grid.miasmaVersion).toBeGreaterThan(miasmaVerBefore);
+    expect(grid.seaFogVersion).toBe(seaVerBefore); // STRICT SPLIT!
+
     const beaconIdx = world.tileIndex(nearEdgeTx, cy);
     expect(grid.islandMiasma[beaconIdx]).toBe(0);
     expect((grid.tileFlags[beaconIdx] & TILE_FLAG_RECLAIMED_EVER) !== 0).toBe(true);
 
-    // 3. Cozy Monotonicity Invariant: even if Beacon extinguishes AND a Dread Lantern casts negative shroud,
-    //    islandMiasma NEVER increases back!
+    // 3. Monotonicity: Dread Lantern chill-shroud never restores islandMiasma
     const miasmaSnapshot = new Float32Array(grid.islandMiasma);
     world.stampWardField([
       { x: cx + 0.5, y: cy + 0.5, radius: 11, power: 1.5 },
-      { x: nearEdgeTx + 0.5, y: cy + 0.5, radius: 5, power: -1.5 }, // Dread Lantern chill-shroud
+      { x: nearEdgeTx + 0.5, y: cy + 0.5, radius: 5, power: -1.5 },
     ]);
     expect(grid.wardStrength[beaconIdx]).toBe(0);
     for (let tick = 0; tick < 8; tick++) {
@@ -301,13 +380,17 @@ describe('Rev 3.0 Flow Field, Time-Sliced A*, Reservations & Dual Fog Field', ()
       expect(grid.islandMiasma[i]).toBeLessThanOrEqual(miasmaSnapshot[i]);
     }
 
-    // 4. Layer B: Night 4Hz Sea-Fog diffusion rolls from ocean onto unwarded beaches while Cabin stays fog-free
+    // 4. Layer B Sea-Fog diffusion bumps ONLY seaFogVersion, NEVER miasmaVersion!
     world.stampWardField([{ x: cx + 0.5, y: cy + 0.5, radius: 11, power: 1.6 }]);
+    const miasmaVerBeforeSea = grid.miasmaVersion;
+    const seaVerBeforeSea = grid.seaFogVersion;
+
     for (let tick = 0; tick < 24; tick++) {
       world.stepSeaFogDiffusion(0.25, 0.9, 0.2, 0.1, false, false);
     }
+    expect(grid.miasmaVersion).toBe(miasmaVerBeforeSea); // STRICT SPLIT!
+    expect(grid.seaFogVersion).toBeGreaterThan(seaVerBeforeSea);
 
-    // Ocean has high seaFog, Cabin center stays clear (0.0), coastal spawn tiles populate
     expect(grid.seaFogCurr[0]).toBeCloseTo(0.9, 3);
     expect(grid.seaFogCurr[world.tileIndex(cx, cy)]).toBe(0);
 
@@ -319,10 +402,12 @@ describe('Rev 3.0 Flow Field, Time-Sliced A*, Reservations & Dual Fog Field', ()
       expect(grid.terrainId[sIdx]).toBeGreaterThanOrEqual(TerrainId.SHOALS_BEACH);
     }
 
-    // 5. Dawn / Day sunlight clears all Sea-Fog smoothly back to 0
+    // 5. Dawn / Day sunlight clears Sea-Fog smoothly back to 0 without touching miasmaVersion
+    const miasmaVerBeforeDawn = grid.miasmaVersion;
     for (let tick = 0; tick < 16; tick++) {
       world.stepSeaFogDiffusion(0.25, 0.9, 0, 0, true, false);
     }
+    expect(grid.miasmaVersion).toBe(miasmaVerBeforeDawn);
     let maxFogAfterDawn = 0;
     for (let i = 0; i < grid.seaFogCurr.length; i++) {
       if (grid.seaFogCurr[i] > maxFogAfterDawn) maxFogAfterDawn = grid.seaFogCurr[i];

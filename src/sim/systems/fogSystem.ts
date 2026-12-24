@@ -1,11 +1,17 @@
 import type { ContentRegistries } from '../../content/registry.ts';
 import type { SimulationEventBus } from '../../core/events.ts';
 import { TerrainId, type WardEmitter } from '../../world/types.ts';
-import { getWarmthTier, type SimState } from '../state.ts';
+import { getWarmthTier } from '../state.ts';
+import type { SimState } from '../types.ts';
 import { getPetStars } from './economySystem.ts';
 
-const BASE_SHRINE_SCOUT_MARGIN = 2.5;
+/**
+ * Single authoritative surface Shrine discovery radius (P1 fix eliminating 2.5 vs 4.5 split).
+ */
+export const SHRINE_DISCOVERY_BASE_RADIUS = 4.5;
+
 const DREAD_SHROUD_RADIUS_PENALTY = 2;
+const HIGHLAND_SEA_FOG_CHANNEL_ELEVATION_M = 4.0;
 
 export function hasUnlockedVillagerPerk(state: SimState, archetypeId: string): boolean {
   for (const v of state.villagers.values()) {
@@ -16,18 +22,24 @@ export function hasUnlockedVillagerPerk(state: SimState, archetypeId: string): b
   return false;
 }
 
+/**
+ * Poe the Velvet Raven's scouting bonus (+6..+10 tiles by star tier, plus +3 tailwind during Leaf Gales).
+ */
 export function getPoeScoutBonus(state: SimState, content: ContentRegistries): number {
   const poe = state.pets.get('poe_raven');
   if (!poe || !poe.adopted) return 0;
   const def = content.pets.get('poe_raven');
   const stars = getPetStars(poe);
   const t = (stars - 1) / 4;
-  return def.perkTier1Value + (def.perkTier5Value - def.perkTier1Value) * t;
+  const baseBonus = def.perkTier1Value + (def.perkTier5Value - def.perkTier1Value) * t;
+  const tailwindBonus = state.weather.current === 'leaf_gale' ? 3 : 0;
+  return baseBonus + tailwindBonus;
 }
 
 function hasTier2LanternWorkshop(state: SimState): boolean {
   for (const b of state.buildings.values()) {
     if (
+      b.layer === 0 &&
       !b.ruined &&
       b.constructionProgress >= 1 &&
       b.defId === 'lantern_workshop' &&
@@ -40,10 +52,10 @@ function hasTier2LanternWorkshop(state: SimState): boolean {
 }
 
 /**
- * Aggregates all active positive ward emitters (Cabin Hearth + Warmth bonus,
- * Hearth Beacons, Lantern Spires, Lanternsmith/Incense Overbright +2 radius,
- * Cleansed Shrines, Grand Lighthouse) minus active unstunned Dread Lantern /
- * Brine Herald chill-shroud debuffs.
+ * Aggregates all active surface (`layer === 0`) positive ward emitters
+ * (Cabin Hearth + Warmth bonus, Hearth Beacons, Lantern Spires, Crystal Lens +2 range,
+ * Lanternsmith/Incense Overbright, Cleansed Surface Shrines, Grand Lighthouse)
+ * minus active unstunned Dread Lantern / Brine Herald chill-shroud debuffs.
  */
 export function collectWardEmitters(
   state: SimState,
@@ -56,11 +68,13 @@ export function collectWardEmitters(
     state.buffs.incenseNightsLeft > 0 || state.buffs.hearthOilNightsLeft > 0;
   const hasMarenPerk = hasUnlockedVillagerPerk(state, 'maren_wisp');
   const hasAstralGlassworks = hasTier2LanternWorkshop(state);
+  const mistOrStormWeather =
+    state.weather.current === 'coastal_mist' || state.weather.current === 'thunderstorm';
 
   // Collect active unstunned chill-shroud sources first so beacons within shroud range dim by -2 tiles
   const activeShrouds: Array<{ x: number; y: number; radius: number }> = [];
   for (const enemy of state.enemies.values()) {
-    if (enemy.shroudRadius > 0 && enemy.stunTimer <= 0) {
+    if (enemy.layer === 0 && enemy.shroudRadius > 0 && enemy.stunTimer <= 0) {
       activeShrouds.push({ x: enemy.x, y: enemy.y, radius: enemy.shroudRadius });
     }
   }
@@ -73,9 +87,9 @@ export function collectWardEmitters(
     state.moonModifier !== 'peaceful_autumn' &&
     state.moonModifier !== 'all_hallows';
 
-  // 1. Buildings (Cabin Hearth, Beacons, Lantern Spires, Homes, Lamps, Grand Lighthouse)
+  // 1. Surface Buildings (strictly layer === 0; Cavern Lanterns light CavernGrid.lightField)
   for (const b of state.buildings.values()) {
-    if (b.ruined || b.constructionProgress < 1) continue;
+    if (b.layer !== 0 || b.ruined || b.constructionProgress < 1) continue;
     const def = content.buildings.get(b.defId);
     const bx = b.tx + b.width * 0.5;
     const by = b.ty + b.height * 0.5;
@@ -95,8 +109,6 @@ export function collectWardEmitters(
 
     if (b.defId === 'grand_lighthouse') {
       if (isCoastalRaidNight) {
-        // During voluntary post-reclamation Coastal Raids, cap the cape lighthouse halo
-        // to 8 tiles so outer coastal beaches stay open to Sea-Fog surges across 4 Hz ticks
         emitters.push({ x: bx, y: by, radius: 8, power: 1.35 });
       } else {
         const fullRadius = Math.max(grid.width, grid.height) * 1.5;
@@ -123,6 +135,13 @@ export function collectWardEmitters(
       radius += def.overbrightBonus;
     }
 
+    // Cavern Crystal Lens permanently adds +2 fog/light range and pierces mist/storm dimming
+    if (b.crystalLensInstalled) {
+      radius += 2;
+    } else if (mistOrStormWeather && def.isFogAnchor && !isOverbright) {
+      radius = Math.max(3, radius - 1);
+    }
+
     // Dread Lantern / Brine Herald chill-shroud dims nearby Beacons & Spires by -2 radius
     let shrouded = false;
     if (def.isFogAnchor && activeShrouds.length > 0) {
@@ -144,7 +163,7 @@ export function collectWardEmitters(
     const power = def.isFogAnchor
       ? shrouded
         ? 0.85
-        : isOverbright
+        : isOverbright || b.crystalLensInstalled
           ? 1.45
           : 1.25
       : 0.9;
@@ -152,8 +171,9 @@ export function collectWardEmitters(
     emitters.push({ x: bx, y: by, radius, power });
   }
 
-  // 2. Cleansed Shrines & Lit Grand Lighthouse Cape
+  // 2. Cleansed Surface Shrines & Lit Grand Lighthouse Cape (layer === 0)
   for (const sh of state.shrines.values()) {
+    if (sh.layer !== 0) continue;
     const def = content.shrines.get(sh.shrineId);
     if (def.isLighthouseCape && state.lighthouseLit) {
       if (!isCoastalRaidNight) {
@@ -190,8 +210,8 @@ export function collectWardEmitters(
 }
 
 /**
- * Discovers shrines whose silhouettes enter scouting range of reclaimed land
- * (extended by Poe the Velvet Raven's +6..+10 tile scouting perk).
+ * Discovers surface shrines (`layer === 0`) whose silhouettes enter scouting range of reclaimed land
+ * using the single authoritative `SHRINE_DISCOVERY_BASE_RADIUS` (4.5) + Poe's scouting bonus.
  */
 export function discoverNearbyShrines(
   state: SimState,
@@ -200,14 +220,14 @@ export function discoverNearbyShrines(
 ): number {
   const grid = state.world.grid;
   const poeBonus = getPoeScoutBonus(state, content);
-  const scoutRange = BASE_SHRINE_SCOUT_MARGIN + poeBonus;
+  const scoutRange = SHRINE_DISCOVERY_BASE_RADIUS + poeBonus;
   const searchRadius = Math.ceil(scoutRange);
   const rSq = scoutRange * scoutRange;
 
   let discoveredCount = 0;
 
   for (const sh of state.shrines.values()) {
-    if (sh.discovered) continue;
+    if (sh.discovered || sh.layer !== 0) continue;
 
     let spotted = false;
     const minX = Math.max(0, sh.tx - searchRadius);
@@ -242,6 +262,7 @@ export function discoverNearbyShrines(
         shrineId: sh.shrineId,
         tx: sh.tx,
         ty: sh.ty,
+        layer: 0,
       });
     }
   }
@@ -253,13 +274,12 @@ function findPrimaryReclamationOrigin(
   state: SimState,
   content: ContentRegistries,
 ): { x: number; y: number } {
-  // Prefer most recently placed active fog anchor for crisp VFX/audio origin
   let latestAnchorId = 0;
   let originX = state.world.cabinAnchor.tx + 1.5;
   let originY = state.world.cabinAnchor.ty + 1.5;
 
   for (const b of state.buildings.values()) {
-    if (b.ruined || b.constructionProgress < 1) continue;
+    if (b.layer !== 0 || b.ruined || b.constructionProgress < 1) continue;
     const def = content.buildings.get(b.defId);
     if (def.isFogAnchor && b.id > latestAnchorId) {
       latestAnchorId = b.id;
@@ -272,9 +292,30 @@ function findPrimaryReclamationOrigin(
 }
 
 /**
- * Dual-layer fog orchestration step.
- * Per #10 Amendment 5, BOTH erodeIslandMiasma and stepSeaFogDiffusion execute
- * strictly at 4 Hz (when runDiffusionTick === true).
+ * Channels coastal Sea-Fog smoothly around elevated ridges (`elevation >= 4.0m`) so mist curls
+ * naturally through valleys, beaches, marshes, and stream beds. Never touches `world.cavern` (layer 1).
+ */
+function applyElevationSeaFogChanneling(state: SimState): void {
+  const grid = state.world.grid;
+  const { elevation, terrainId, seaFogCurr } = grid;
+  const len = seaFogCurr.length;
+  for (let i = 0; i < len; i++) {
+    if (terrainId[i] <= TerrainId.SHALLOW_WATER) continue;
+    const elev = elevation[i];
+    if (elev >= HIGHLAND_SEA_FOG_CHANNEL_ELEVATION_M && seaFogCurr[i] > 0.01) {
+      const cap = Math.max(0.08, 1 - (elev - HIGHLAND_SEA_FOG_CHANNEL_ELEVATION_M) * 0.16);
+      if (seaFogCurr[i] > cap) {
+        seaFogCurr[i] = seaFogCurr[i] * 0.72 + cap * 0.28;
+      }
+    }
+  }
+}
+
+/**
+ * Dual-layer fog orchestration step (strictly 4 Hz when `runDiffusionTick === true`):
+ * - Layer A: Permanent Ancient Island Miasma erosion (bumps ONLY `miasmaVersion`)
+ * - Layer B: Wind-advected & elevation-channeled Night Sea-Fog (bumps ONLY `seaFogVersion`)
+ * - Strict Cavern Immunity: `layer = 1` (`world.cavern`) is never fogged by Sea-Fog.
  */
 export function stepFog(
   state: SimState,
@@ -287,9 +328,11 @@ export function stepFog(
     return;
   }
 
+  const grid = state.world.grid;
+
   let hasActiveShroudEnemy = false;
   for (const enemy of state.enemies.values()) {
-    if (enemy.shroudRadius > 0) {
+    if (enemy.layer === 0 && enemy.shroudRadius > 0) {
       hasActiveShroudEnemy = true;
       break;
     }
@@ -297,12 +340,21 @@ export function stepFog(
 
   if (state.wardFieldDirty || hasActiveShroudEnemy) {
     const emitters = collectWardEmitters(state, content);
+    const prevMiasmaVer = grid.miasmaVersion;
     state.world.stampWardField(emitters);
+    // Ensure ward stamping doesn't spuriously inflate miasmaVersion if an implementation bumped it
+    if (grid.miasmaVersion !== prevMiasmaVer) {
+      grid.miasmaVersion = prevMiasmaVer;
+    }
     state.wardFieldDirty = false;
   }
 
-  // Layer A: Permanent Ancient Island Miasma erosion (strictly 4 Hz)
+  // Layer A: Permanent Ancient Island Miasma erosion (strictly 4 Hz, miasmaVersion only)
+  const prevMiasmaVer = grid.miasmaVersion;
   const { newlyCleared, reclaimedPct } = state.world.erodeIslandMiasma(dtFog);
+  if (newlyCleared > 0 && grid.miasmaVersion === prevMiasmaVer) {
+    grid.miasmaVersion++;
+  }
   const prevPct = state.reclaimedPct;
   state.reclaimedPct = reclaimedPct;
 
@@ -319,7 +371,7 @@ export function stepFog(
     state.uiRevision++;
   }
 
-  // Layer B: Nighttime Rolling Sea-Fog diffusion (strictly 4 Hz)
+  // Layer B: Wind-advected Night Rolling Sea-Fog diffusion (strictly 4 Hz, seaFogVersion only)
   const isDaytime = state.phase === 'day' || state.phase === 'dawn_summary';
   const hasActiveRaid = state.waveQueue.length > 0 || state.enemies.size > 0;
   const peacefulOffshoreOnly =
@@ -329,36 +381,50 @@ export function stepFog(
     state.moonModifier === 'all_hallows';
 
   const moonDef = content.moonModifiers[state.moonModifier];
-  let nightIntensity = 0;
+  const weatherDef = content.weathers.get(state.weather.current);
+  const weatherFogScale =
+    state.weather.current === 'coastal_mist'
+      ? 1.18
+      : state.weather.current === 'golden_autumn'
+        ? 0.94
+        : Math.min(1.15, Math.max(0.85, weatherDef.fogDensityMult * 0.85));
 
+  let nightIntensity = 0;
   if (state.phase === 'dusk') {
     const progress = Math.max(
       0,
       Math.min(1, state.phaseElapsed / Math.max(1, state.duskDurationSeconds)),
     );
+    const duskStart = state.weather.current === 'coastal_mist' ? 0.5 : 0.35;
     nightIntensity = peacefulOffshoreOnly
       ? 0.45
-      : 0.35 + (moonDef.fogIntensity * 0.75 - 0.35) * progress;
+      : Math.min(1.0, (duskStart + (moonDef.fogIntensity * 0.78 - duskStart) * progress) * weatherFogScale);
   } else if (state.phase === 'night') {
     nightIntensity = peacefulOffshoreOnly
       ? 0.45
-      : Math.max(0.85, moonDef.fogIntensity);
+      : Math.min(1.0, Math.max(0.85, moonDef.fogIntensity) * weatherFogScale);
   }
 
-  const windScale = state.moonModifier === 'sea_squall' ? 0.65 : 0.25;
-  const windAngle = state.tick * 0.0015;
-  const windX = Math.cos(windAngle) * windScale;
-  const windY = Math.sin(windAngle) * windScale;
+  // Couple directly to WeatherSystem's live wind vector (windX / windZ)
+  const windBoost =
+    state.weather.current === 'leaf_gale' || state.moonModifier === 'sea_squall' ? 1.25 : 0.85;
+  const windX = state.weather.windX * windBoost;
+  const windZ = state.weather.windZ * windBoost;
 
+  const prevSeaFogVer = grid.seaFogVersion;
   state.world.stepSeaFogDiffusion(
     dtFog,
     nightIntensity,
     windX,
-    windY,
+    windZ,
     isDaytime,
     peacefulOffshoreOnly,
   );
 
-  // Shrine silhouette scouting discovery (+ Poe Raven bonus)
-  discoverNearbyShrines(state, content, bus);
+  if (!isDaytime && !peacefulOffshoreOnly && nightIntensity > 0) {
+    applyElevationSeaFogChanneling(state);
+    if (grid.seaFogVersion === prevSeaFogVer) {
+      grid.seaFogVersion++;
+    }
+  }
 }

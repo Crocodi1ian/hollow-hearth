@@ -2,7 +2,8 @@ import type { ContentRegistries } from '../../content/registry.ts';
 import { getScheduleBlockForHour } from '../../core/clock.ts';
 import type { SimulationEventBus } from '../../core/events.ts';
 import type { VillagerMood } from '../../core/types.ts';
-import type { SimState, VillagerEntity } from '../state.ts';
+import { CAVERN_BIOME_INDEX_TO_ID } from '../../world/types.ts';
+import type { SimState, VillagerEntity } from '../types.ts';
 import { hasFestiveSquare } from './economySystem.ts';
 import { hasGoodCompanyAura } from './relationshipSystem.ts';
 
@@ -23,7 +24,24 @@ export function computeVillagerMood(
 
   let score = (villager.warmth + villager.rest + villager.social) / 3;
   if (state.buffs.ciderDaysLeft > 0) score += 15;
+  if (state.buffs.frostwardDaysLeft > 0) score += 10;
   if (hasGoodCompanyAura(state, villager)) score += 8;
+
+  // Dynamic weather morale coupling
+  const weather = state.weather.current;
+  const sheltered = villager.indoors || villager.shelteredInCave || villager.layer === 1;
+  const chillProtected =
+    state.buffs.frostwardDaysLeft > 0 || state.buffs.deepheartShieldToday;
+
+  if (weather === 'golden_autumn') {
+    score += 5;
+  } else if (weather === 'autumn_drizzle') {
+    score += 2;
+  } else if (weather === 'thunderstorm') {
+    score += sheltered || chillProtected ? 4 : -4;
+  } else if (weather === 'moonlit_frost') {
+    score += sheltered || chillProtected ? 3 : -1;
+  }
 
   if (score >= 85 && villager.rest >= 55 && villager.warmth >= 55) return 'radiant';
   if (score >= 68) return 'cozy';
@@ -76,6 +94,20 @@ export function stepSchedules(
   const emberActive = Boolean(emberFox && emberFox.adopted);
   const pipistrelleActive = Boolean(state.pets.get('pipistrelle_bat')?.adopted);
 
+  const weather = state.weather.current;
+  const isRainOrStorm =
+    weather === 'autumn_drizzle' ||
+    weather === 'thunderstorm' ||
+    state.weather.rainIntensity >= 0.3;
+  const isHarshColdOrStorm =
+    weather === 'thunderstorm' ||
+    weather === 'moonlit_frost' ||
+    state.weather.frostIntensity >= 0.5;
+  const stormShielded =
+    state.buffs.frostwardDaysLeft > 0 || state.buffs.deepheartShieldToday;
+  const emberAuraRadiusSq = isHarshColdOrStorm ? 36 : 25;
+  const emberAuraWarmthBonus = isHarshColdOrStorm ? 22 : 14;
+
   for (const v of state.villagers.values()) {
     const isWatch = v.jobId === 'night_watch';
 
@@ -88,29 +120,50 @@ export function stepSchedules(
       v.scheduleBlock = getScheduleBlockForHour(state.clockHour, isWatch);
     }
 
+    // Weather rain/storm cloak visual state (surface outdoor villagers don hooded autumn cloaks!)
+    v.wearingCloak = isRainOrStorm && !v.indoors && v.layer === 0;
+
     // 5-Heart Hearthkin & Pipistrelle Bat Night Watch immunity to Spooked panic
     if (v.playerFriendship >= 500 || (isWatch && pipistrelleActive)) {
       v.spookedTimer = 0;
     } else if (v.spookedTimer > 0) {
-      const recovery = v.indoors ? 2.5 : 1.0;
+      const recovery = v.indoors || v.shelteredInCave ? 2.5 : 1.0;
       v.spookedTimer = Math.max(0, v.spookedTimer - recovery);
     }
 
     // 1. Warmth Need (0..100)
     let warmthTarget = Math.max(45, state.cabinWarmth);
     if (v.indoors) warmthTarget = Math.min(100, warmthTarget + 18);
-    if (state.buffs.ciderDaysLeft > 0) warmthTarget = Math.min(100, warmthTarget + 15);
-    if (emberActive && emberFox) {
-      const dx = emberFox.x - v.x;
-      const dy = emberFox.y - v.y;
-      if (dx * dx + dy * dy <= 25) {
-        warmthTarget = Math.min(100, warmthTarget + 14);
+    if (v.layer === 1) {
+      const tx = Math.max(0, Math.min(state.world.cavern.width - 1, Math.floor(v.x)));
+      const ty = Math.max(0, Math.min(state.world.cavern.height - 1, Math.floor(v.y)));
+      const cBiome = CAVERN_BIOME_INDEX_TO_ID[state.world.cavern.biomeIndex[state.world.tileIndex(tx, ty)]];
+      if (cBiome === 'thermal_spring') {
+        warmthTarget = Math.min(100, warmthTarget + 20);
+        v.rest = Math.min(100, v.rest + 0.8);
+      } else {
+        warmthTarget = Math.min(100, warmthTarget + 10);
       }
     }
+    if (state.buffs.ciderDaysLeft > 0) warmthTarget = Math.min(100, warmthTarget + 15);
+    if (state.buffs.frostwardDaysLeft > 0) warmthTarget = Math.min(100, warmthTarget + 16);
+    if (emberActive && emberFox && emberFox.layer === v.layer) {
+      const dx = emberFox.x - v.x;
+      const dy = emberFox.y - v.y;
+      if (dx * dx + dy * dy <= emberAuraRadiusSq) {
+        warmthTarget = Math.min(100, warmthTarget + emberAuraWarmthBonus);
+      }
+    }
+
     if (v.warmth < warmthTarget) {
-      v.warmth = Math.min(warmthTarget, v.warmth + (v.indoors ? 1.8 : 0.8));
+      v.warmth = Math.min(warmthTarget, v.warmth + (v.indoors || v.shelteredInCave ? 1.8 : 0.8));
     } else {
-      const chillRate = state.phase === 'night' && !v.indoors ? 0.35 : 0.12;
+      let chillRate = state.phase === 'night' && !v.indoors && v.layer === 0 ? 0.35 : 0.12;
+      if (isHarshColdOrStorm && !v.indoors && v.layer === 0 && !stormShielded) {
+        chillRate = Math.max(chillRate, 0.45);
+      } else if (stormShielded) {
+        chillRate *= 0.4;
+      }
       v.warmth = Math.max(warmthTarget, v.warmth - chillRate);
     }
 
@@ -137,6 +190,12 @@ export function stepSchedules(
       v.social = Math.min(100, v.social + 0.5);
     } else {
       v.social = Math.max(15, v.social - 0.1);
+    }
+
+    // Cozy hearth-gathering lift while sheltering indoors or inside a cave during rain/storms
+    if (isRainOrStorm && (v.indoors || v.shelteredInCave)) {
+      v.social = Math.min(100, v.social + 0.45);
+      v.warmth = Math.min(100, v.warmth + 0.4);
     }
 
     if (hasActiveBaker) {

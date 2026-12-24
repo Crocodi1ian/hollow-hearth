@@ -1,7 +1,7 @@
 import type { ContentRegistries } from '../../content/registry.ts';
 import type { SimulationEventBus } from '../../core/events.ts';
 import type { CommandResult, OnboardingStepId } from '../../core/types.ts';
-import type { OnboardingPointer, OnboardingState, SimState } from '../state.ts';
+import type { OnboardingPointer, OnboardingState, SimState } from '../types.ts';
 
 export type OnboardingFlagKey = keyof OnboardingState['flags'];
 
@@ -50,6 +50,28 @@ export function markOnboardingFlag(
     state.uiRevision++;
   }
   reconcileOnboardingStep(state, bus);
+}
+
+/**
+ * Unobtrusive contextual living-world guidance covering Rev 4.0 weather & cave discovery
+ * without blocking or interrupting the core 6-step onboarding flow.
+ */
+export function getContextualWorldHint(state: SimState): string | null {
+  if (state.discoveredPortalsCount > 0 && state.activeLayer === 0 && !state.deepheartCleansed) {
+    return 'A hillside Cave Mouth is open — press [V] or click the archway to explore Subterranean Caverns!';
+  }
+  switch (state.weather.current) {
+    case 'autumn_drizzle':
+      return 'Gentle Autumn Drizzle automatically waters all outdoor crops and boosts Pip the Toad!';
+    case 'thunderstorm':
+      return 'Thunderstorm rolling in — villagers don storm cloaks and shelter indoors or in nearby Caves.';
+    case 'moonlit_frost':
+      return 'Moonlit Frost chills highland crops above 5m unless warmed — Frostleaf Mint thrives with 2x yield!';
+    case 'leaf_gale':
+      return 'Gusty Leaf Gales double Weathervane Windmill Embers and boost Poe the Raven scouting!';
+    default:
+      return null;
+  }
 }
 
 export function stepOnboarding(state: SimState, bus: SimulationEventBus): void {
@@ -117,17 +139,22 @@ export function computeOnboardingPointer(
         bestCrop ??= crop;
       }
       if (bestCrop) {
-        pointer = { wx: bestCrop.tx + 0.5, wy: bestCrop.ty + 0.5, labelKey: 'harvest_crop' };
+        pointer = {
+          wx: bestCrop.tx + 0.5,
+          wy: bestCrop.ty + 0.5,
+          labelKey: 'harvest_crop',
+          layer: bestCrop.layer,
+        };
       } else if (state.world.starterPlots.length > 0) {
         const p = state.world.starterPlots[0];
-        pointer = { wx: p.tx + 0.5, wy: p.ty + 0.5, labelKey: 'harvest_crop' };
+        pointer = { wx: p.tx + 0.5, wy: p.ty + 0.5, labelKey: 'harvest_crop', layer: 0 };
       }
       break;
     }
     case 'pet_bramble': {
       const bramble = state.pets.get('bramble_cat');
       if (bramble) {
-        pointer = { wx: bramble.x, wy: bramble.y, labelKey: 'pet_bramble' };
+        pointer = { wx: bramble.x, wy: bramble.y, labelKey: 'pet_bramble', layer: bramble.layer };
       }
       break;
     }
@@ -142,9 +169,10 @@ export function computeOnboardingPointer(
           wx: Math.max(1, Math.min(state.world.grid.width - 2, cabinX + (dx / dist) * stepDist)),
           wy: Math.max(1, Math.min(state.world.grid.height - 2, cabinY + (dy / dist) * stepDist)),
           labelKey: 'place_beacon',
+          layer: 0,
         };
       } else {
-        pointer = { wx: cabinX + 8, wy: cabinY, labelKey: 'place_beacon' };
+        pointer = { wx: cabinX + 8, wy: cabinY, labelKey: 'place_beacon', layer: 0 };
       }
       break;
     }
@@ -153,21 +181,27 @@ export function computeOnboardingPointer(
         wx: Math.max(1, Math.min(state.world.grid.width - 2, cabinX + 5)),
         wy: Math.max(1, Math.min(state.world.grid.height - 2, cabinY - 4)),
         labelKey: 'build_defense',
+        layer: 0,
       };
       break;
     }
     case 'survive_night': {
-      pointer = { wx: cabinX, wy: cabinY, labelKey: 'survive_night' };
+      pointer = { wx: cabinX, wy: cabinY, labelKey: 'survive_night', layer: 0 };
       break;
     }
     case 'rescue_villager': {
       const stump = state.shrines.get('hollow_hearth_stump');
       if (stump && !stump.cleansed) {
-        pointer = { wx: stump.tx + 0.5, wy: stump.ty + 0.5, labelKey: 'rescue_villager' };
+        pointer = { wx: stump.tx + 0.5, wy: stump.ty + 0.5, labelKey: 'rescue_villager', layer: 0 };
       } else {
         for (const sh of state.shrines.values()) {
-          if (!sh.cleansed) {
-            pointer = { wx: sh.tx + 0.5, wy: sh.ty + 0.5, labelKey: 'rescue_villager' };
+          if (!sh.cleansed && sh.layer === 0) {
+            pointer = {
+              wx: sh.tx + 0.5,
+              wy: sh.ty + 0.5,
+              labelKey: 'rescue_villager',
+              layer: 0,
+            };
             break;
           }
         }

@@ -10,14 +10,10 @@ import type {
   ResourceWallet,
   VillagerMood,
 } from '../../core/types.ts';
-import {
-  computeCozinessStars,
-  getWarmthTier,
-  type PetEntity,
-  type SimState,
-  type VillagerEntity,
-} from '../state.ts';
 import { TILE_FLAG_PATH } from '../../world/types.ts';
+import { computeCozinessStars, getWarmthTier } from '../state.ts';
+import type { BuildingEntity, PetEntity, SimState, VillagerEntity } from '../types.ts';
+import { stepCropWeatherHydration1Hz } from './farmingSystem.ts';
 
 export const HEARTH_STOKE_COST: ResourceCost = { timber: 3, embers: 4 };
 export const HEARTH_STOKE_WARMTH_GAIN = 25;
@@ -128,7 +124,7 @@ export function hasFestiveSquare(state: SimState): boolean {
   const banners: Array<{ x: number; y: number }> = [];
 
   for (const b of state.buildings.values()) {
-    if (b.ruined) continue;
+    if (b.ruined || b.layer !== 0) continue;
     if (b.defId === 'hearth_bakery') {
       bakeries.push({ x: b.tx + b.width * 0.5, y: b.ty + b.height * 0.5 });
     } else if (b.defId === 'festival_banner') {
@@ -180,15 +176,26 @@ export function computeTownCoziness(
     score += bCoziness;
   }
 
-  // Cobblestone path tiles stored as tile flags (+0.5 each)
-  const flags = state.world.grid.tileFlags;
+  // Cobblestone path tiles stored as tile flags on both Surface & Cavern layers (+0.5 each)
+  const surfFlags = state.world.grid.tileFlags;
+  const caveFlags = state.world.cavern.tileFlags;
   let pathTiles = 0;
-  for (let i = 0; i < flags.length; i++) {
-    if ((flags[i] & TILE_FLAG_PATH) !== 0) {
+  for (let i = 0; i < surfFlags.length; i++) {
+    if ((surfFlags[i] & TILE_FLAG_PATH) !== 0) {
+      pathTiles++;
+    }
+  }
+  for (let i = 0; i < caveFlags.length; i++) {
+    if ((caveFlags[i] & TILE_FLAG_PATH) !== 0) {
       pathTiles++;
     }
   }
   score += pathTiles * 0.5 * decorMult;
+
+  // Deepheart Crystal Sanctum optional cavern landmark bonus (+25 Coziness)
+  if (state.deepheartCleansed || state.shrines.get('deepheart_sanctum')?.cleansed) {
+    score += 25;
+  }
 
   // Villager mood contributions + Hearthmate shared-home coziness bonus (+6 per pair)
   const seenPairs = new Set<string>();
@@ -262,9 +269,9 @@ export function computeVillagerJobEfficiency(
   }
   mult *= 1 + traitSpeed;
 
-  // Good Company proximity aura (+15% when working near a Good Friend/Hearthmate)
+  // Good Company proximity aura (+15% when working near a Good Friend/Hearthmate on same layer)
   for (const other of state.villagers.values()) {
-    if (other.id === villager.id || other.indoors) continue;
+    if (other.id === villager.id || other.indoors || other.layer !== villager.layer) continue;
     if ((villager.bonds[other.id] ?? 0) < 55) continue;
     const dx = other.x - villager.x;
     const dy = other.y - villager.y;
@@ -321,6 +328,15 @@ export function applyDailyJobOutputs(
         }
       }
     }
+  }
+
+  // Weathervane Windmills generate daily bonus Embers (2x during Leaf Gales!)
+  const weatherDef = content.weathers.tryGet(state.weather.current);
+  const windEmberMult = weatherDef ? weatherDef.windmillEmberMult : 1.0;
+  for (const b of state.buildings.values()) {
+    if (b.ruined || b.defId !== 'weathervane_windmill' || b.constructionProgress < 1) continue;
+    const baseDaily = b.level > 1 ? 10 : 6;
+    addTotal('embers', Math.max(1, Math.round(baseDaily * windEmberMult)));
   }
 
   return totals;
@@ -418,7 +434,7 @@ export function craftRecipe(
     return { ok: false, reason: 'not_found' };
   }
 
-  let station = null;
+  let station: BuildingEntity | null = null;
   let hasT2Apothecary = false;
   for (const b of state.buildings.values()) {
     if (b.ruined) continue;
@@ -455,6 +471,42 @@ export function craftRecipe(
   return { ok: true, reason: 'ok', entityId: station.id };
 }
 
+function pickCrystalLensTarget(
+  state: SimState,
+  preferredEntityId?: EntityId,
+): BuildingEntity | null {
+  if (preferredEntityId !== undefined) {
+    const candidate = state.buildings.get(preferredEntityId);
+    if (
+      candidate &&
+      !candidate.ruined &&
+      candidate.layer === 0 &&
+      (candidate.defId === 'hearth_beacon' || candidate.defId === 'lantern_spire') &&
+      !candidate.crystalLensInstalled
+    ) {
+      return candidate;
+    }
+  }
+
+  // Prefer furthest intact un-lensed Lantern Spire or Hearth Beacon from Cabin so frontier expands!
+  const cx = state.world.cabinAnchor.tx + 1.5;
+  const cy = state.world.cabinAnchor.ty + 1.5;
+  let best: BuildingEntity | null = null;
+  let bestScore = -Infinity;
+
+  for (const b of state.buildings.values()) {
+    if (b.ruined || b.layer !== 0 || b.crystalLensInstalled) continue;
+    if (b.defId !== 'hearth_beacon' && b.defId !== 'lantern_spire') continue;
+    const dist = Math.hypot(b.tx + 0.5 - cx, b.ty + 0.5 - cy);
+    const score = (b.defId === 'lantern_spire' ? 10 : 0) + b.level * 5 + dist;
+    if (score > bestScore) {
+      bestScore = score;
+      best = b;
+    }
+  }
+  return best;
+}
+
 export function useCraftedItem(
   state: SimState,
   content: ContentRegistries,
@@ -475,7 +527,9 @@ export function useCraftedItem(
     recipe.moraleDelta > 0 ||
     recipe.clearsSpooked ||
     recipe.overbrightNights > 0 ||
-    recipe.triggersFestival;
+    recipe.triggersFestival ||
+    (recipe.stormShieldDays ?? 0) > 0 ||
+    (recipe.crystalLensBonus ?? 0) > 0;
   if (!isConsumable) {
     return { ok: false, reason: 'not_found' };
   }
@@ -485,7 +539,11 @@ export function useCraftedItem(
   }
 
   let targetVillager: VillagerEntity | undefined;
-  if (targetVillagerId !== undefined) {
+  let upgradedLensTarget: BuildingEntity | null = null;
+
+  if (recipeId === 'crystal_lens') {
+    upgradedLensTarget = pickCrystalLensTarget(state, targetVillagerId);
+  } else if (targetVillagerId !== undefined) {
     targetVillager = state.villagers.get(targetVillagerId);
     if (!targetVillager) {
       return { ok: false, reason: 'not_found' };
@@ -512,6 +570,10 @@ export function useCraftedItem(
   if (recipeId === 'pumpkin_cider') {
     state.buffs.ciderDaysLeft = Math.max(state.buffs.ciderDaysLeft, 1 + extraDuration);
   }
+  if (recipeId === 'frostward_tea' || (recipe.stormShieldDays ?? 0) > 0) {
+    const days = (recipe.stormShieldDays ?? 2) + extraDuration;
+    state.buffs.frostwardDaysLeft = Math.max(state.buffs.frostwardDaysLeft, days);
+  }
   if (recipeId === 'warding_incense') {
     state.buffs.incenseNightsLeft = Math.max(
       state.buffs.incenseNightsLeft,
@@ -523,6 +585,28 @@ export function useCraftedItem(
       state.buffs.hearthOilNightsLeft,
       recipe.overbrightNights + extraDuration,
     );
+  }
+
+  // Crystal Lens permanently upgrades an eligible Hearth Beacon / Lantern Spire (+2 fog/light range)
+  if (recipeId === 'crystal_lens') {
+    if (upgradedLensTarget) {
+      upgradedLensTarget.crystalLensInstalled = true;
+      upgradedLensTarget.overbright = true;
+    } else {
+      // Fallback: if all beacons already have lenses or none built yet, install on Cabin Hearth!
+      const cabin = state.buildings.get(state.cabinBuildingId);
+      if (cabin) {
+        cabin.crystalLensInstalled = true;
+        cabin.overbright = true;
+        upgradedLensTarget = cabin;
+      }
+    }
+    state.buffs.incenseNightsLeft = Math.max(
+      state.buffs.incenseNightsLeft,
+      Math.max(1, recipe.overbrightNights),
+    );
+    state.wardFieldDirty = true;
+    state.lightsDirty = true;
   }
 
   if (recipe.overbrightNights > 0) {
@@ -576,21 +660,44 @@ export function useCraftedItem(
 
   state.cozinessDirty = true;
   state.uiRevision++;
-  return { ok: true, reason: 'ok', entityId: targetVillager?.id };
+  return {
+    ok: true,
+    reason: 'ok',
+    entityId: upgradedLensTarget?.id ?? targetVillager?.id,
+  };
 }
 
 export function stepEconomy1Hz(
   state: SimState,
   content: ContentRegistries,
-  _bus: SimulationEventBus,
+  bus: SimulationEventBus,
 ): void {
   if (state.phase === 'dawn_summary') return;
+
+  // 1 Hz Rain, Wetness & Stream crop auto-hydration coupling
+  stepCropWeatherHydration1Hz(state, content, bus);
 
   if (state.cozinessDirty) {
     recomputeCoziness(state, content);
   }
 
-  // Hearth warmth retention & gentle decay
+  const weatherDef = content.weathers.tryGet(state.weather.current);
+
+  // Periodic Weathervane Windmill Ember pulse during Day/Dusk (2x in Leaf Gale!)
+  if ((state.phase === 'day' || state.phase === 'dusk') && state.tick > 0 && state.tick % 900 === 0) {
+    const windMult = weatherDef ? weatherDef.windmillEmberMult : 1.0;
+    let windEmbers = 0;
+    for (const b of state.buildings.values()) {
+      if (b.ruined || b.defId !== 'weathervane_windmill' || b.constructionProgress < 1) continue;
+      windEmbers += Math.max(1, Math.round((b.level > 1 ? 2 : 1) * windMult));
+    }
+    if (windEmbers > 0) {
+      state.wallet.embers += windEmbers;
+      state.uiRevision++;
+    }
+  }
+
+  // Hearth warmth retention & gentle weather-modulated decay
   const prevTier = getWarmthTier(state.cabinWarmth);
   if (state.buffs.hearthOilNightsLeft > 0) {
     // Bog-Peat Hearth Oil auto-stokes and stabilizes warmth
@@ -601,8 +708,32 @@ export function stepEconomy1Hz(
     let baseDecay = state.phase === 'night' ? 0.22 : state.phase === 'dusk' ? 0.06 : 0.02;
     baseDecay *= content.difficulties[state.difficulty].warmthDecayMult;
 
+    // Weather warmth decay modulation (1.25x in Thunderstorm, 1.2x in Frost), buffered by Frostward Tea & Deepheart Blessing
+    let weatherWarmthMult = weatherDef ? weatherDef.warmthDecayMult : 1.0;
+    const hasFrostward = state.buffs.frostwardDaysLeft > 0;
+    const hasDeepheartShield = state.buffs.deepheartShieldToday || state.deepheartCleansed;
+    if (hasFrostward || hasDeepheartShield) {
+      weatherWarmthMult = Math.min(1.0, weatherWarmthMult);
+    }
+    baseDecay *= weatherWarmthMult;
+
+    if (hasFrostward) {
+      baseDecay *= 0.7;
+    }
+    if (hasDeepheartShield) {
+      baseDecay *= 0.8;
+    }
+
     const brambleRetention = getPetScaledValue(state, content, 'bramble_cat');
     baseDecay *= Math.max(0.5, 1 - brambleRetention / 100);
+
+    // Bramble storm/frost cozy porch warmth bonus
+    if (
+      brambleRetention > 0 &&
+      (state.weather.current === 'thunderstorm' || state.weather.current === 'moonlit_frost')
+    ) {
+      baseDecay *= 0.85;
+    }
 
     if (hasVillagerPerk(state, content, 'warm_oven_aroma')) {
       baseDecay *= 0.8;

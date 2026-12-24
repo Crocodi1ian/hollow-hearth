@@ -10,6 +10,8 @@ import {
   RESOURCE_IDS,
   SHRINE_IDS,
   TRAIT_IDS,
+  WEATHER_IDS,
+  WILDLIFE_IDS,
   type BiomeId,
   type BuildingId,
   type CropId,
@@ -30,31 +32,42 @@ import {
   type TowerTargeting,
   type TraitId,
   type VillagerMood,
+  type WildlifeId,
+  type WorldLayer,
 } from '../core/types.ts';
 import type {
   ActiveBuffs,
   CozyFavor,
   DawnSummary,
+  FloraBloomEvent,
   OnboardingState,
   PendingVisitor,
   SimState,
   WaveForecast,
   WaveSpawnEntry,
-} from '../sim/state.ts';
+  WeatherState,
+  WildlifeStateKind,
+} from '../sim/types.ts';
 
 // ─── Canonical Storage & Portable Save Code Constants ────────────────────────
-export const SAVE_VERSION = 3 as const;
+export const SAVE_VERSION = 4 as const;
 
+export const SAVE_KEY_V4 = 'hollow_hearth_save_v4';
+export const SAVE_BACKUP_KEY_V4 = 'hollow_hearth_save_v4_backup';
 export const SAVE_KEY_V3 = 'hollow_hearth_save_v3';
 export const SAVE_BACKUP_KEY_V3 = 'hollow_hearth_save_v3_backup';
 export const LEGACY_SAVE_KEY_V2 = 'hollow_hearth_save_v2';
 export const LEGACY_SAVE_KEY_V1 = 'hollow_hearth_save_v1';
 export const LEGACY_BACKUP_KEY = 'hollow_hearth_legacy_backup';
 
+export const HH4_COMPRESSED_PREFIX = 'HH4.';
+export const HH4_UNCOMPRESSED_PREFIX = 'HH4U.';
 export const HH3_COMPRESSED_PREFIX = 'HH3.';
 export const HH3_UNCOMPRESSED_PREFIX = 'HH3U.';
 export const HH2_CODE_PREFIX = 'HH2:';
+export const HH2_DOT_PREFIX = 'HH2.';
 export const HH1_CODE_PREFIX = 'HH1:';
+export const HH1_DOT_PREFIX = 'HH1.';
 
 // Legacy v1 (9x11) and v2 (19x15) geometry constants (self-contained, zero legacy imports)
 export const LEGACY_V1_COLS = 9;
@@ -321,10 +334,29 @@ export interface LegacyV2State extends LegacyBaseState {
   tiles: LegacyV2Tile[][];
 }
 
-// ─── Rev 3.0 Compact Seed + Sparse Delta Save Payload ────────────────────────
+// ─── Frozen Rev 3.0 Save Payload Shapes ──────────────────────────────────────
 export type TileDeltaRecord = [idx: number, flags: number];
 export type AddedObstacleRecord = [tx: number, ty: number, kind: ObstacleKind, hp: number];
 export type PartialFogRecord = [idx: number, value1000: number];
+
+/**
+ * Sparse surface terrain override emitted for auto-terraced tiles (e.g. v3 -> v4 migration)
+ * so subsequent HH4 saves preserve exact terraced elevations and walkable pads on reload.
+ */
+export type SurfaceTerrainOverrideRecord = [
+  idx: number,
+  terrainId: number,
+  elevation100: number,
+  slope1000: number,
+];
+
+export interface SerializedBuffsV3 {
+  ciderDaysLeft: number;
+  incenseNightsLeft: number;
+  hearthOilNightsLeft: number;
+  petZoomies: boolean;
+  festivalActiveTonight: boolean;
+}
 
 export interface SerializedBuilding {
   id: EntityId;
@@ -514,7 +546,7 @@ export interface SavePayloadV3 {
   reclaimedPct: number;
   lighthouseLit: boolean;
   ferryPierRestored: boolean;
-  buffs: ActiveBuffs;
+  buffs: SerializedBuffsV3;
   onboarding: OnboardingState;
   stats: {
     totalNightsSurvived: number;
@@ -543,6 +575,153 @@ export interface SavePayloadV3 {
   enemies: SerializedEnemy[];
   projectiles: SerializedProjectile[];
   drops: SerializedDrop[];
+  waveQueue: WaveSpawnEntry[];
+}
+
+// ─── Rev 4.0 Multi-Layer Living Island Save Payload ──────────────────────────
+export interface SerializedBuildingV4 extends SerializedBuilding {
+  layer: WorldLayer;
+  crystalLensInstalled?: boolean;
+}
+
+export interface SerializedCropV4 extends SerializedCrop {
+  layer: WorldLayer;
+}
+
+export interface SerializedShrineV4 extends SerializedShrine {
+  layer: WorldLayer;
+}
+
+export interface SerializedVillagerV4 extends SerializedVillager {
+  layer: WorldLayer;
+  wearingCloak: boolean;
+  shelteredInCave: boolean;
+}
+
+export interface SerializedPetV4 extends SerializedPet {
+  layer: WorldLayer;
+}
+
+export interface SerializedEnemyV4 extends SerializedEnemy {
+  layer: WorldLayer;
+}
+
+export interface SerializedProjectileV4 extends SerializedProjectile {
+  layer: WorldLayer;
+}
+
+export interface SerializedDropV4 extends SerializedDrop {
+  layer: WorldLayer;
+}
+
+export interface SerializedWildlifeV4 {
+  id: EntityId;
+  kind: WildlifeId;
+  herdId: number;
+  layer: WorldLayer;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  state: WildlifeStateKind;
+  stateTimer: number;
+  homeX: number;
+  homeY: number;
+}
+
+export interface SerializedCavernDelta {
+  tileFlagDeltas: TileDeltaRecord[];
+  clearedObstacleTiles: number[];
+  addedObstacles: AddedObstacleRecord[];
+  lightDeltas?: PartialFogRecord[];
+}
+
+export interface SavePayloadV4 {
+  version: 4;
+  worldConfig: {
+    seed: string;
+    width: number;
+    height: number;
+    generatorVersion: 4;
+  };
+  rngSimState: [number, number, number, number];
+  rngWeatherState: [number, number, number, number];
+  rngEcologyState: [number, number, number, number];
+
+  tick: number;
+  nextEntityId: EntityId;
+  day: number;
+  phase: Phase;
+  clockHour: number;
+  phaseElapsed: number;
+  dayDurationSeconds: number;
+  duskDurationSeconds: number;
+  paused: boolean;
+  speed: SimSpeed;
+  difficulty: DifficultyPreset;
+  peacefulMode: boolean;
+  moonModifier: MoonModifier;
+  isLanternNight: boolean;
+
+  // Rev 4.0 Living-World State
+  activeLayer: WorldLayer;
+  weather: WeatherState;
+  frostwardDaysRemaining: number;
+  discoveredPortalIds: number[];
+  deepheartCleansed: boolean;
+
+  wallet: Partial<Record<ResourceId, number>>;
+  seeds: Partial<Record<CropId, number>>;
+  selectedSeed: CropId;
+  cabinBuildingId: EntityId;
+  cabinWarmth: number;
+  cabinMaxWarmth: number;
+  cabinWardCooldown: number;
+  sparkCooldown: number;
+  cozinessScore: number;
+  cozinessStars: number;
+  reclamationTier: number;
+  reclaimedPct: number;
+  lighthouseLit: boolean;
+  ferryPierRestored: boolean;
+  buffs: ActiveBuffs;
+  onboarding: OnboardingState;
+  stats: {
+    totalNightsSurvived: number;
+    totalMonstersDefeated: number;
+    trophyUnlocked: boolean;
+  };
+  nightStats: SimState['nightStats'];
+  lastDawnSummary: DawnSummary | null;
+  waveForecast: WaveForecast | null;
+
+  // Surface world deltas
+  reclaimedRle: string;
+  partialMiasma?: PartialFogRecord[];
+  seaFogDeltas?: PartialFogRecord[];
+  wetnessRle?: string;
+  wetnessDeltas?: PartialFogRecord[];
+  tileFlagDeltas: TileDeltaRecord[];
+  clearedObstacleTiles: number[];
+  addedObstacles: AddedObstacleRecord[];
+  surfaceTerrainOverrides?: SurfaceTerrainOverrideRecord[];
+
+  // Subterranean cavern delta (Layer 1)
+  cavernDelta: SerializedCavernDelta;
+
+  // Layer-aware structured entities
+  buildings: SerializedBuildingV4[];
+  crops: SerializedCropV4[];
+  shrines: SerializedShrineV4[];
+  villagers: SerializedVillagerV4[];
+  pendingVisitors: PendingVisitor[];
+  pets: SerializedPetV4[];
+  wildlife: SerializedWildlifeV4[];
+  floraBlooms: FloraBloomEvent[];
+  enemies: SerializedEnemyV4[];
+  projectiles: SerializedProjectileV4[];
+  drops: SerializedDropV4[];
   waveQueue: WaveSpawnEntry[];
 }
 
@@ -577,6 +756,18 @@ function isPosInt(value: unknown): value is number {
 
 function isBool(value: unknown): value is boolean {
   return typeof value === 'boolean';
+}
+
+function isWorldLayer(value: unknown): value is WorldLayer {
+  return value === 0 || value === 1;
+}
+
+function isRngTuple(value: unknown): value is [number, number, number, number] {
+  if (!Array.isArray(value) || value.length !== 4) return false;
+  for (let i = 0; i < 4; i++) {
+    if (!isInt(value[i])) return false;
+  }
+  return true;
 }
 
 // ─── Legacy Validation Enum Sets ─────────────────────────────────────────────
@@ -629,10 +820,10 @@ const LEGACY_PROJECTILE_KINDS = new Set<string>([
   'cabin_ward',
 ]);
 
-// ─── Rev 3.0 Validation Enum Sets ────────────────────────────────────────────
-const V3_PHASES = new Set<string>(['day', 'dusk', 'night', 'dawn_summary']);
-const V3_DIFFICULTIES = new Set<string>(['cozy_breeze', 'standard_hearth', 'spooky_challenge']);
-const V3_MOON_MODIFIERS = new Set<string>([
+// ─── Rev 3.0 & Rev 4.0 Validation Enum Sets ──────────────────────────────────
+const PHASES = new Set<string>(['day', 'dusk', 'night', 'dawn_summary']);
+const DIFFICULTIES = new Set<string>(['cozy_breeze', 'standard_hearth', 'spooky_challenge']);
+const MOON_MODIFIERS = new Set<string>([
   'none',
   'harvest_moon',
   'sea_squall',
@@ -640,19 +831,33 @@ const V3_MOON_MODIFIERS = new Set<string>([
   'all_hallows',
   'peaceful_autumn',
 ]);
-const V3_TARGETING = new Set<string>(['closest', 'strongest', 'fastest', 'fogborn']);
-const V3_BIOMES = new Set<string>(BIOME_IDS);
-const V3_BUILDINGS = new Set<string>(BUILDING_IDS);
-const V3_CROPS = new Set<string>(CROP_IDS);
-const V3_ENEMIES = new Set<string>(ENEMY_IDS);
-const V3_JOBS = new Set<string>(JOB_IDS);
-const V3_OBSTACLES = new Set<string>(OBSTACLE_KINDS);
-const V3_ONBOARDING_STEPS = new Set<string>(ONBOARDING_STEP_IDS);
-const V3_PETS = new Set<string>(PET_IDS);
-const V3_RESOURCES = new Set<string>(RESOURCE_IDS);
-const V3_SHRINES = new Set<string>(SHRINE_IDS);
-const V3_TRAITS = new Set<string>(TRAIT_IDS);
-const V3_PROJECTILE_KINDS = new Set<string>([
+const TARGETING_MODES = new Set<string>(['closest', 'strongest', 'fastest', 'fogborn']);
+const BIOMES = new Set<string>(BIOME_IDS);
+const BUILDINGS = new Set<string>(BUILDING_IDS);
+const CROPS = new Set<string>(CROP_IDS);
+const ENEMIES = new Set<string>(ENEMY_IDS);
+const JOBS = new Set<string>(JOB_IDS);
+const OBSTACLES = new Set<string>(OBSTACLE_KINDS);
+const ONBOARDING_STEPS = new Set<string>(ONBOARDING_STEP_IDS);
+const PETS = new Set<string>(PET_IDS);
+const RESOURCES = new Set<string>(RESOURCE_IDS);
+const SHRINES = new Set<string>(SHRINE_IDS);
+const TRAITS = new Set<string>(TRAIT_IDS);
+const WEATHERS = new Set<string>(WEATHER_IDS);
+const WILDLIFE_KINDS = new Set<string>(WILDLIFE_IDS);
+const WILDLIFE_STATES = new Set<string>([
+  'graze',
+  'roam',
+  'drink',
+  'perch',
+  'soar',
+  'shelter',
+  'emerge',
+  'burrow',
+  'leap',
+]);
+const FLORA_BLOOM_KINDS = new Set<string>(['wildflower', 'glowcap']);
+const PROJECTILE_KINDS = new Set<string>([
   'candle',
   'cannon',
   'lantern',
@@ -660,7 +865,7 @@ const V3_PROJECTILE_KINDS = new Set<string>([
   'cabin_ward',
   'brine_boulder',
 ]);
-const V3_SCHEDULE_BLOCKS = new Set<string>([
+const SCHEDULE_BLOCKS = new Set<string>([
   'dawn_wake',
   'morning_shift',
   'midday_social',
@@ -670,7 +875,7 @@ const V3_SCHEDULE_BLOCKS = new Set<string>([
   'night_patrol',
   'watch_sleep',
 ]);
-const V3_TASK_KINDS = new Set<string>([
+const TASK_KINDS = new Set<string>([
   'idle',
   'commute',
   'work',
@@ -680,8 +885,8 @@ const V3_TASK_KINDS = new Set<string>([
   'repair',
   'retreat',
 ]);
-const V3_MOODS = new Set<string>(['radiant', 'cozy', 'content', 'tired', 'spooked']);
-const V3_SPEECH_TOPICS = new Set<string>([
+const MOODS = new Set<string>(['radiant', 'cozy', 'content', 'tired', 'spooked']);
+const SPEECH_TOPICS = new Set<string>([
   'cider',
   'gourd',
   'ghost',
@@ -691,14 +896,14 @@ const V3_SPEECH_TOPICS = new Set<string>([
   'pet',
   'work',
 ]);
-const V3_PET_BEHAVIORS = new Set<string>(['nap', 'roam', 'follow', 'alert', 'perk']);
-const V3_FAVOR_KINDS = new Set<string>([
+const PET_BEHAVIORS = new Set<string>(['nap', 'roam', 'follow', 'alert', 'perk']);
+const FAVOR_KINDS = new Set<string>([
   'harvest_crop',
   'place_building',
   'gift_item',
   'pet_companion',
 ]);
-const V3_DIRECTIONS = new Set<string>([
+const DIRECTIONS = new Set<string>([
   'north',
   'northeast',
   'east',
@@ -783,7 +988,101 @@ export function decodeReclaimedRle(rle: string, expectedLen: number): Uint8Array
   return out;
 }
 
-// ─── Legacy v1 & v2 Validators (100% faithful to Rev 2.0 storage.ts) ─────────
+/**
+ * Encodes a [0..maxScale/1000] Float32Array into compact quantized integer run-length format:
+ * `"val:count,val,val:count"` where `val = Math.round(v * 1000)` and `:1` is omitted for singletons.
+ */
+export function encodeQuantizedRle(values: Float32Array, maxVal = 1000): string {
+  const len = values.length;
+  if (len === 0) return '';
+  const quantize = (v: number): number => {
+    const q = Math.round(v * 1000);
+    if (q <= 0) return 0;
+    if (q >= maxVal) return maxVal;
+    return q;
+  };
+  let cur = quantize(values[0]);
+  let runLen = 1;
+  const parts: string[] = [];
+  for (let i = 1; i < len; i++) {
+    const q = quantize(values[i]);
+    if (q === cur) {
+      runLen++;
+    } else {
+      parts.push(runLen === 1 ? `${cur}` : `${cur}:${runLen}`);
+      cur = q;
+      runLen = 1;
+    }
+  }
+  parts.push(runLen === 1 ? `${cur}` : `${cur}:${runLen}`);
+  return parts.join(',');
+}
+
+/**
+ * Decodes a quantized integer RLE string back into a Uint16Array of quantized values [0..maxVal].
+ * Returns null if malformed or total decoded length !== expectedLen.
+ */
+export function decodeQuantizedRle(
+  rle: string,
+  expectedLen: number,
+  maxVal = 1000,
+): Uint16Array | null {
+  if (typeof rle !== 'string' || !isNonNegInt(expectedLen)) return null;
+  if (expectedLen === 0) return rle === '' ? new Uint16Array(0) : null;
+  const n = rle.length;
+  if (n === 0 || rle.charCodeAt(0) === 44 || rle.charCodeAt(n - 1) === 44) return null;
+
+  const out = new Uint16Array(expectedLen);
+  let cursor = 0;
+  let i = 0;
+
+  while (i < n) {
+    let val = 0;
+    let valDigits = 0;
+    while (i < n) {
+      const ch = rle.charCodeAt(i);
+      if (ch === 58 /* ':' */ || ch === 44 /* ',' */) break;
+      if (ch < 48 || ch > 57) return null;
+      val = val * 10 + (ch - 48);
+      valDigits++;
+      if (val > maxVal) return null;
+      i++;
+    }
+    if (valDigits === 0) return null;
+
+    let runLen = 1;
+    if (i < n && rle.charCodeAt(i) === 58 /* ':' */) {
+      i++;
+      runLen = 0;
+      let countDigits = 0;
+      while (i < n) {
+        const ch = rle.charCodeAt(i);
+        if (ch === 44 /* ',' */) break;
+        if (ch < 48 || ch > 57) return null;
+        runLen = runLen * 10 + (ch - 48);
+        countDigits++;
+        if (runLen > expectedLen) return null;
+        i++;
+      }
+      if (countDigits === 0 || runLen <= 0) return null;
+    }
+
+    if (cursor + runLen > expectedLen) return null;
+    if (val !== 0) {
+      out.fill(val, cursor, cursor + runLen);
+    }
+    cursor += runLen;
+
+    if (i < n) {
+      if (rle.charCodeAt(i) !== 44 /* ',' */) return null;
+      i++;
+    }
+  }
+
+  return cursor === expectedLen ? out : null;
+}
+
+// ─── Legacy v1 & v2 Validators (100% faithful to Rev 2.0 storage) ────────────
 function validateLegacyTileCommon(
   tile: unknown,
   expectedCol: number,
@@ -823,9 +1122,7 @@ function validateLegacyTileCommon(
 
   if (tile.crop !== null) {
     if (!isRecord(tile.crop)) return false;
-    if (typeof tile.crop.type !== 'string' || !LEGACY_CROPS.has(tile.crop.type)) {
-      return false;
-    }
+    if (typeof tile.crop.type !== 'string' || !LEGACY_CROPS.has(tile.crop.type)) return false;
     if (!isNonNegNum(tile.crop.growth) || !isPosNum(tile.crop.maxGrowth)) return false;
     if (!isBool(tile.crop.watered) || !isBool(tile.crop.wateredBonus)) return false;
   }
@@ -1119,8 +1416,8 @@ export function validateLegacyV2State(data: unknown): data is LegacyV2State {
   return true;
 }
 
-// ─── Rev 3.0 SavePayloadV3 Strict Validator ──────────────────────────────────
-function validateV3DawnSummary(summary: unknown): boolean {
+// ─── Shared v3/v4 Sub-Validators ─────────────────────────────────────────────
+function validateDawnSummary(summary: unknown): boolean {
   if (!isRecord(summary)) return false;
   return (
     isPosInt(summary.nightNumber) &&
@@ -1137,10 +1434,10 @@ function validateV3DawnSummary(summary: unknown): boolean {
   );
 }
 
-function validateV3WaveForecast(forecast: unknown): boolean {
+function validateWaveForecast(forecast: unknown): boolean {
   if (!isRecord(forecast)) return false;
   if (!isPosInt(forecast.nightNumber)) return false;
-  if (typeof forecast.moonModifier !== 'string' || !V3_MOON_MODIFIERS.has(forecast.moonModifier)) {
+  if (typeof forecast.moonModifier !== 'string' || !MOON_MODIFIERS.has(forecast.moonModifier)) {
     return false;
   }
   if (!isNonNegInt(forecast.totalEnemies) || !isBool(forecast.hasBoss)) return false;
@@ -1148,23 +1445,23 @@ function validateV3WaveForecast(forecast: unknown): boolean {
   for (const sec of forecast.sectors) {
     if (!isRecord(sec)) return false;
     if (!isNonNegInt(sec.sectorIdx)) return false;
-    if (typeof sec.direction !== 'string' || !V3_DIRECTIONS.has(sec.direction)) return false;
+    if (typeof sec.direction !== 'string' || !DIRECTIONS.has(sec.direction)) return false;
     if (!isFiniteNum(sec.coastalX) || !isFiniteNum(sec.coastalY)) return false;
     if (!isRecord(sec.counts)) return false;
     for (const [k, v] of Object.entries(sec.counts)) {
-      if (!V3_ENEMIES.has(k) || !isNonNegInt(v)) return false;
+      if (!ENEMIES.has(k) || !isNonNegInt(v)) return false;
     }
   }
   return true;
 }
 
-function validateV3Favor(favor: unknown): boolean {
+function validateFavor(favor: unknown): boolean {
   if (!isRecord(favor)) return false;
   return (
     typeof favor.id === 'string' &&
     favor.id.length > 0 &&
     typeof favor.kind === 'string' &&
-    V3_FAVOR_KINDS.has(favor.kind) &&
+    FAVOR_KINDS.has(favor.kind) &&
     typeof favor.targetId === 'string' &&
     isPosInt(favor.requiredCount) &&
     isNonNegInt(favor.progress) &&
@@ -1173,12 +1470,112 @@ function validateV3Favor(favor: unknown): boolean {
   );
 }
 
-export function validateSavePayloadV3(data: unknown): data is SavePayloadV3 {
-  if (!isRecord(data)) return false;
-  if (data.version !== SAVE_VERSION) return false;
+function validatePartialFogArray(arr: unknown, tileCount: number, maxVal = 1000): boolean {
+  if (!Array.isArray(arr)) return false;
+  for (const pair of arr) {
+    if (
+      !Array.isArray(pair) ||
+      pair.length !== 2 ||
+      !isNonNegInt(pair[0]) ||
+      pair[0] >= tileCount ||
+      !isNonNegInt(pair[1]) ||
+      pair[1] > maxVal
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
-  // WorldConfig
-  if (!isRecord(data.worldConfig)) return false;
+function validateTileFlagDeltas(arr: unknown, tileCount: number): boolean {
+  if (!Array.isArray(arr)) return false;
+  for (const pair of arr) {
+    if (
+      !Array.isArray(pair) ||
+      pair.length !== 2 ||
+      !isNonNegInt(pair[0]) ||
+      pair[0] >= tileCount ||
+      !isNonNegInt(pair[1]) ||
+      pair[1] > 255
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function validateAddedObstacles(arr: unknown, width: number, height: number): boolean {
+  if (!Array.isArray(arr)) return false;
+  for (const rec of arr) {
+    if (
+      !Array.isArray(rec) ||
+      rec.length !== 4 ||
+      !isNonNegInt(rec[0]) ||
+      rec[0] >= width ||
+      !isNonNegInt(rec[1]) ||
+      rec[1] >= height ||
+      typeof rec[2] !== 'string' ||
+      !OBSTACLES.has(rec[2]) ||
+      !isPosNum(rec[3])
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function validateWeatherState(weather: unknown): weather is WeatherState {
+  if (!isRecord(weather)) return false;
+  if (typeof weather.current !== 'string' || !WEATHERS.has(weather.current)) return false;
+  if (typeof weather.target !== 'string' || !WEATHERS.has(weather.target)) return false;
+  if (
+    !isNonNegNum(weather.transitionProgress) ||
+    weather.transitionProgress > 1 ||
+    !isFiniteNum(weather.pressureHpa) ||
+    weather.pressureHpa < 900 ||
+    weather.pressureHpa > 1100 ||
+    (weather.pressureTrend !== -1 && weather.pressureTrend !== 0 && weather.pressureTrend !== 1) ||
+    !isNonNegNum(weather.humidity) ||
+    weather.humidity > 1 ||
+    !isFiniteNum(weather.temperatureC) ||
+    weather.temperatureC < -40 ||
+    weather.temperatureC > 60 ||
+    !isFiniteNum(weather.windAngle) ||
+    !isNonNegNum(weather.windSpeed) ||
+    weather.windSpeed > 4 ||
+    !isFiniteNum(weather.windX) ||
+    !isFiniteNum(weather.windZ) ||
+    !isNonNegNum(weather.rainIntensity) ||
+    weather.rainIntensity > 1 ||
+    !isNonNegNum(weather.frostIntensity) ||
+    weather.frostIntensity > 1 ||
+    !isNonNegNum(weather.cloudCover) ||
+    weather.cloudCover > 1 ||
+    !isFiniteNum(weather.tideHeight) ||
+    weather.tideHeight < -2 ||
+    weather.tideHeight > 2 ||
+    !isNonNegNum(weather.lightningFlash) ||
+    weather.lightningFlash > 1 ||
+    !isNonNegNum(weather.lightningCooldown) ||
+    typeof weather.forecastNext !== 'string' ||
+    !WEATHERS.has(weather.forecastNext) ||
+    !isNonNegNum(weather.forecastHoursAway) ||
+    (weather.overrideWeather !== null &&
+      (typeof weather.overrideWeather !== 'string' || !WEATHERS.has(weather.overrideWeather)))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function validateCommonPayloadCore(
+  data: Record<string, unknown>,
+  expectedVersion: 3 | 4,
+  expectedGeneratorVersion: 3 | 4,
+): { width: number; height: number; tileCount: number } | null {
+  if (data.version !== expectedVersion) return null;
+
+  if (!isRecord(data.worldConfig)) return null;
   const wc = data.worldConfig;
   if (
     typeof wc.seed !== 'string' ||
@@ -1192,43 +1589,35 @@ export function validateSavePayloadV3(data: unknown): data is SavePayloadV3 {
     wc.height > 256 ||
     wc.width % 16 !== 0 ||
     wc.height % 16 !== 0 ||
-    wc.generatorVersion !== 3
+    wc.generatorVersion !== expectedGeneratorVersion
   ) {
-    return false;
+    return null;
   }
   const tileCount = wc.width * wc.height;
 
-  // RNG state
-  if (!Array.isArray(data.rngSimState) || data.rngSimState.length !== 4) return false;
-  for (let i = 0; i < 4; i++) {
-    if (!isInt(data.rngSimState[i])) return false;
-  }
+  if (!isRngTuple(data.rngSimState)) return null;
 
-  // Scalar fields
-  if (!isNonNegInt(data.tick) || !isPosInt(data.nextEntityId) || !isPosInt(data.day)) return false;
-  if (typeof data.phase !== 'string' || !V3_PHASES.has(data.phase)) return false;
-  if (!isFiniteNum(data.clockHour) || data.clockHour < 0 || data.clockHour > 24) return false;
-  if (!isNonNegNum(data.phaseElapsed)) return false;
-  if (!isPosNum(data.dayDurationSeconds) || !isPosNum(data.duskDurationSeconds)) return false;
-  if (!isBool(data.paused)) return false;
-  if (data.speed !== 1 && data.speed !== 2 && data.speed !== 3) return false;
-  if (typeof data.difficulty !== 'string' || !V3_DIFFICULTIES.has(data.difficulty)) return false;
-  if (!isBool(data.peacefulMode)) return false;
-  if (typeof data.moonModifier !== 'string' || !V3_MOON_MODIFIERS.has(data.moonModifier)) {
-    return false;
-  }
-  if (!isBool(data.isLanternNight)) return false;
+  if (!isNonNegInt(data.tick) || !isPosInt(data.nextEntityId) || !isPosInt(data.day)) return null;
+  if (typeof data.phase !== 'string' || !PHASES.has(data.phase)) return null;
+  if (!isFiniteNum(data.clockHour) || data.clockHour < 0 || data.clockHour > 24) return null;
+  if (!isNonNegNum(data.phaseElapsed)) return null;
+  if (!isPosNum(data.dayDurationSeconds) || !isPosNum(data.duskDurationSeconds)) return null;
+  if (!isBool(data.paused)) return null;
+  if (data.speed !== 1 && data.speed !== 2 && data.speed !== 3) return null;
+  if (typeof data.difficulty !== 'string' || !DIFFICULTIES.has(data.difficulty)) return null;
+  if (!isBool(data.peacefulMode)) return null;
+  if (typeof data.moonModifier !== 'string' || !MOON_MODIFIERS.has(data.moonModifier)) return null;
+  if (!isBool(data.isLanternNight)) return null;
 
-  // Wallet & Seeds
-  if (!isRecord(data.wallet)) return false;
+  if (!isRecord(data.wallet)) return null;
   for (const [k, v] of Object.entries(data.wallet)) {
-    if (!V3_RESOURCES.has(k) || !isNonNegNum(v)) return false;
+    if (!RESOURCES.has(k) || !isNonNegNum(v)) return null;
   }
-  if (!isRecord(data.seeds)) return false;
+  if (!isRecord(data.seeds)) return null;
   for (const [k, v] of Object.entries(data.seeds)) {
-    if (!V3_CROPS.has(k) || !isNonNegNum(v)) return false;
+    if (!CROPS.has(k) || !isNonNegNum(v)) return null;
   }
-  if (typeof data.selectedSeed !== 'string' || !V3_CROPS.has(data.selectedSeed)) return false;
+  if (typeof data.selectedSeed !== 'string' || !CROPS.has(data.selectedSeed)) return null;
 
   if (
     !isPosInt(data.cabinBuildingId) ||
@@ -1244,11 +1633,11 @@ export function validateSavePayloadV3(data: unknown): data is SavePayloadV3 {
     !isBool(data.lighthouseLit) ||
     !isBool(data.ferryPierRestored)
   ) {
-    return false;
+    return null;
   }
 
-  // Buffs
-  if (!isRecord(data.buffs)) return false;
+  // Buffs (common v3 fields; v4 checks extra fields separately)
+  if (!isRecord(data.buffs)) return null;
   if (
     !isNonNegNum(data.buffs.ciderDaysLeft) ||
     !isNonNegNum(data.buffs.incenseNightsLeft) ||
@@ -1256,20 +1645,20 @@ export function validateSavePayloadV3(data: unknown): data is SavePayloadV3 {
     !isBool(data.buffs.petZoomies) ||
     !isBool(data.buffs.festivalActiveTonight)
   ) {
-    return false;
+    return null;
   }
 
   // Onboarding
-  if (!isRecord(data.onboarding)) return false;
+  if (!isRecord(data.onboarding)) return null;
   const ob = data.onboarding;
   if (
     !isBool(ob.active) ||
     !isBool(ob.dismissed) ||
     typeof ob.step !== 'string' ||
-    !V3_ONBOARDING_STEPS.has(ob.step) ||
+    !ONBOARDING_STEPS.has(ob.step) ||
     !isRecord(ob.flags)
   ) {
-    return false;
+    return null;
   }
   const obf = ob.flags;
   if (
@@ -1280,19 +1669,19 @@ export function validateSavePayloadV3(data: unknown): data is SavePayloadV3 {
     !isBool(obf.survivedNight) ||
     !isBool(obf.rescuedVillager)
   ) {
-    return false;
+    return null;
   }
 
   // Stats & NightStats
-  if (!isRecord(data.stats)) return false;
+  if (!isRecord(data.stats)) return null;
   if (
     !isNonNegInt(data.stats.totalNightsSurvived) ||
     !isNonNegInt(data.stats.totalMonstersDefeated) ||
     !isBool(data.stats.trophyUnlocked)
   ) {
-    return false;
+    return null;
   }
-  if (!isRecord(data.nightStats)) return false;
+  if (!isRecord(data.nightStats)) return null;
   if (
     !isNonNegNum(data.nightStats.elapsed) ||
     !isNonNegInt(data.nightStats.monstersDefeated) ||
@@ -1300,91 +1689,47 @@ export function validateSavePayloadV3(data: unknown): data is SavePayloadV3 {
     !isBool(data.nightStats.bossDefeated) ||
     !isNonNegInt(data.nightStats.totalWaveMonsters)
   ) {
-    return false;
+    return null;
   }
 
   if (data.lastDawnSummary === null) {
-    if (data.phase === 'dawn_summary') return false;
-  } else if (!validateV3DawnSummary(data.lastDawnSummary)) {
-    return false;
+    if (data.phase === 'dawn_summary') return null;
+  } else if (!validateDawnSummary(data.lastDawnSummary)) {
+    return null;
   }
 
-  if (data.waveForecast !== null && !validateV3WaveForecast(data.waveForecast)) {
-    return false;
+  if (data.waveForecast !== null && !validateWaveForecast(data.waveForecast)) {
+    return null;
   }
 
-  // World Deltas
-  if (typeof data.reclaimedRle !== 'string') return false;
-  if (decodeReclaimedRle(data.reclaimedRle, tileCount) === null) return false;
+  // Surface world deltas
+  if (typeof data.reclaimedRle !== 'string') return null;
+  if (decodeReclaimedRle(data.reclaimedRle, tileCount) === null) return null;
 
-  if (data.partialMiasma !== undefined) {
-    if (!Array.isArray(data.partialMiasma)) return false;
-    for (const pair of data.partialMiasma) {
-      if (
-        !Array.isArray(pair) ||
-        pair.length !== 2 ||
-        !isNonNegInt(pair[0]) ||
-        pair[0] >= tileCount ||
-        !isNonNegInt(pair[1]) ||
-        pair[1] > 1000
-      ) {
-        return false;
-      }
-    }
+  if (data.partialMiasma !== undefined && !validatePartialFogArray(data.partialMiasma, tileCount)) {
+    return null;
   }
-
-  if (data.seaFogDeltas !== undefined) {
-    if (!Array.isArray(data.seaFogDeltas)) return false;
-    for (const pair of data.seaFogDeltas) {
-      if (
-        !Array.isArray(pair) ||
-        pair.length !== 2 ||
-        !isNonNegInt(pair[0]) ||
-        pair[0] >= tileCount ||
-        !isNonNegInt(pair[1]) ||
-        pair[1] > 1000
-      ) {
-        return false;
-      }
-    }
+  if (data.seaFogDeltas !== undefined && !validatePartialFogArray(data.seaFogDeltas, tileCount)) {
+    return null;
   }
+  if (!validateTileFlagDeltas(data.tileFlagDeltas, tileCount)) return null;
 
-  if (!Array.isArray(data.tileFlagDeltas)) return false;
-  for (const pair of data.tileFlagDeltas) {
-    if (
-      !Array.isArray(pair) ||
-      pair.length !== 2 ||
-      !isNonNegInt(pair[0]) ||
-      pair[0] >= tileCount ||
-      !isNonNegInt(pair[1]) ||
-      pair[1] > 255
-    ) {
-      return false;
-    }
-  }
-
-  if (!Array.isArray(data.clearedObstacleTiles)) return false;
+  if (!Array.isArray(data.clearedObstacleTiles)) return null;
   for (const idx of data.clearedObstacleTiles) {
-    if (!isNonNegInt(idx) || idx >= tileCount) return false;
+    if (!isNonNegInt(idx) || idx >= tileCount) return null;
   }
+  if (!validateAddedObstacles(data.addedObstacles, wc.width, wc.height)) return null;
 
-  if (!Array.isArray(data.addedObstacles)) return false;
-  for (const rec of data.addedObstacles) {
-    if (
-      !Array.isArray(rec) ||
-      rec.length !== 4 ||
-      !isNonNegInt(rec[0]) ||
-      rec[0] >= wc.width ||
-      !isNonNegInt(rec[1]) ||
-      rec[1] >= wc.height ||
-      typeof rec[2] !== 'string' ||
-      !V3_OBSTACLES.has(rec[2]) ||
-      !isPosNum(rec[3])
-    ) {
-      return false;
-    }
-  }
+  return { width: wc.width, height: wc.height, tileCount };
+}
 
+function validateCommonEntities(
+  data: Record<string, unknown>,
+  width: number,
+  height: number,
+  tileCount: number,
+  requireV4Fields: boolean,
+): boolean {
   // Buildings
   if (!Array.isArray(data.buildings)) return false;
   for (const b of data.buildings) {
@@ -1392,11 +1737,11 @@ export function validateSavePayloadV3(data: unknown): data is SavePayloadV3 {
     if (
       !isPosInt(b.id) ||
       typeof b.defId !== 'string' ||
-      !V3_BUILDINGS.has(b.defId) ||
+      !BUILDINGS.has(b.defId) ||
       !isNonNegInt(b.tx) ||
-      b.tx >= wc.width ||
+      b.tx >= width ||
       !isNonNegInt(b.ty) ||
-      b.ty >= wc.height ||
+      b.ty >= height ||
       !isPosInt(b.level) ||
       b.level > 4 ||
       !isNonNegNum(b.hp) ||
@@ -1409,10 +1754,14 @@ export function validateSavePayloadV3(data: unknown): data is SavePayloadV3 {
       !isFiniteNum(b.lastAngle) ||
       !isNonNegNum(b.pulseTimer) ||
       typeof b.targeting !== 'string' ||
-      !V3_TARGETING.has(b.targeting) ||
+      !TARGETING_MODES.has(b.targeting) ||
       !Array.isArray(b.assignedVillagerIds)
     ) {
       return false;
+    }
+    if (requireV4Fields) {
+      if (!isWorldLayer(b.layer)) return false;
+      if (b.crystalLensInstalled !== undefined && !isBool(b.crystalLensInstalled)) return false;
     }
     for (const vid of b.assignedVillagerIds) {
       if (!isPosInt(vid)) return false;
@@ -1426,11 +1775,11 @@ export function validateSavePayloadV3(data: unknown): data is SavePayloadV3 {
     if (
       !isPosInt(c.id) ||
       typeof c.cropId !== 'string' ||
-      !V3_CROPS.has(c.cropId) ||
+      !CROPS.has(c.cropId) ||
       !isNonNegInt(c.tx) ||
-      c.tx >= wc.width ||
+      c.tx >= width ||
       !isNonNegInt(c.ty) ||
-      c.ty >= wc.height ||
+      c.ty >= height ||
       !isNonNegNum(c.growth) ||
       !isBool(c.wateredToday) ||
       !isBool(c.wateredBonus) ||
@@ -1438,6 +1787,7 @@ export function validateSavePayloadV3(data: unknown): data is SavePayloadV3 {
     ) {
       return false;
     }
+    if (requireV4Fields && !isWorldLayer(c.layer)) return false;
   }
 
   // Shrines
@@ -1447,13 +1797,13 @@ export function validateSavePayloadV3(data: unknown): data is SavePayloadV3 {
     if (
       !isPosInt(sh.id) ||
       typeof sh.shrineId !== 'string' ||
-      !V3_SHRINES.has(sh.shrineId) ||
+      !SHRINES.has(sh.shrineId) ||
       typeof sh.biomeId !== 'string' ||
-      !V3_BIOMES.has(sh.biomeId) ||
+      !BIOMES.has(sh.biomeId) ||
       !isNonNegInt(sh.tx) ||
-      sh.tx >= wc.width ||
+      sh.tx >= width ||
       !isNonNegInt(sh.ty) ||
-      sh.ty >= wc.height ||
+      sh.ty >= height ||
       !isBool(sh.discovered) ||
       !isBool(sh.cleansed) ||
       !isBool(sh.usedToday) ||
@@ -1461,6 +1811,7 @@ export function validateSavePayloadV3(data: unknown): data is SavePayloadV3 {
     ) {
       return false;
     }
+    if (requireV4Fields && !isWorldLayer(sh.layer)) return false;
   }
 
   // Villagers
@@ -1478,23 +1829,23 @@ export function validateSavePayloadV3(data: unknown): data is SavePayloadV3 {
       !Array.isArray(v.traits) ||
       v.traits.length !== 2 ||
       typeof v.traits[0] !== 'string' ||
-      !V3_TRAITS.has(v.traits[0]) ||
+      !TRAITS.has(v.traits[0]) ||
       typeof v.traits[1] !== 'string' ||
-      !V3_TRAITS.has(v.traits[1]) ||
+      !TRAITS.has(v.traits[1]) ||
       typeof v.preferredJob !== 'string' ||
-      !V3_JOBS.has(v.preferredJob) ||
+      !JOBS.has(v.preferredJob) ||
       typeof v.favoriteGift !== 'string' ||
-      !V3_RESOURCES.has(v.favoriteGift) ||
+      !RESOURCES.has(v.favoriteGift) ||
       !isFiniteNum(v.x) ||
       !isFiniteNum(v.y) ||
       !isFiniteNum(v.facingX) ||
       (v.homeId !== null && !isPosInt(v.homeId)) ||
-      (v.jobId !== null && (typeof v.jobId !== 'string' || !V3_JOBS.has(v.jobId))) ||
+      (v.jobId !== null && (typeof v.jobId !== 'string' || !JOBS.has(v.jobId))) ||
       (v.workplaceId !== null && !isPosInt(v.workplaceId)) ||
       typeof v.scheduleBlock !== 'string' ||
-      !V3_SCHEDULE_BLOCKS.has(v.scheduleBlock) ||
+      !SCHEDULE_BLOCKS.has(v.scheduleBlock) ||
       typeof v.taskKind !== 'string' ||
-      !V3_TASK_KINDS.has(v.taskKind) ||
+      !TASK_KINDS.has(v.taskKind) ||
       !isFiniteNum(v.taskTargetX) ||
       !isFiniteNum(v.taskTargetY) ||
       !isNonNegNum(v.taskTimer) ||
@@ -1503,19 +1854,24 @@ export function validateSavePayloadV3(data: unknown): data is SavePayloadV3 {
       !isNonNegNum(v.rest) ||
       !isNonNegNum(v.social) ||
       typeof v.mood !== 'string' ||
-      !V3_MOODS.has(v.mood) ||
+      !MOODS.has(v.mood) ||
       !isNonNegNum(v.spookedTimer) ||
       !isNonNegNum(v.playerFriendship) ||
       !isBool(v.chattedToday) ||
       !isBool(v.giftedToday) ||
       !isBool(v.perkUnlocked) ||
       !isRecord(v.bonds) ||
-      (v.activeFavor !== null && !validateV3Favor(v.activeFavor)) ||
+      (v.activeFavor !== null && !validateFavor(v.activeFavor)) ||
       (v.speechTopic !== null &&
-        (typeof v.speechTopic !== 'string' || !V3_SPEECH_TOPICS.has(v.speechTopic))) ||
+        (typeof v.speechTopic !== 'string' || !SPEECH_TOPICS.has(v.speechTopic))) ||
       !isNonNegNum(v.speechTimer)
     ) {
       return false;
+    }
+    if (requireV4Fields) {
+      if (!isWorldLayer(v.layer) || !isBool(v.wearingCloak) || !isBool(v.shelteredInCave)) {
+        return false;
+      }
     }
     for (const val of Object.values(v.bonds)) {
       if (!isFiniteNum(val)) return false;
@@ -1536,13 +1892,13 @@ export function validateSavePayloadV3(data: unknown): data is SavePayloadV3 {
       !Array.isArray(pv.traits) ||
       pv.traits.length !== 2 ||
       typeof pv.traits[0] !== 'string' ||
-      !V3_TRAITS.has(pv.traits[0]) ||
+      !TRAITS.has(pv.traits[0]) ||
       typeof pv.traits[1] !== 'string' ||
-      !V3_TRAITS.has(pv.traits[1]) ||
+      !TRAITS.has(pv.traits[1]) ||
       typeof pv.preferredJob !== 'string' ||
-      !V3_JOBS.has(pv.preferredJob) ||
+      !JOBS.has(pv.preferredJob) ||
       typeof pv.favoriteGift !== 'string' ||
-      !V3_RESOURCES.has(pv.favoriteGift) ||
+      !RESOURCES.has(pv.favoriteGift) ||
       !isPosInt(pv.arrivalDay)
     ) {
       return false;
@@ -1556,7 +1912,7 @@ export function validateSavePayloadV3(data: unknown): data is SavePayloadV3 {
     if (
       !isPosInt(p.id) ||
       typeof p.petId !== 'string' ||
-      !V3_PETS.has(p.petId) ||
+      !PETS.has(p.petId) ||
       !isBool(p.adopted) ||
       !isFiniteNum(p.x) ||
       !isFiniteNum(p.y) ||
@@ -1567,12 +1923,13 @@ export function validateSavePayloadV3(data: unknown): data is SavePayloadV3 {
       !isBool(p.pettedToday) ||
       !isBool(p.treatedToday) ||
       typeof p.behaviorState !== 'string' ||
-      !V3_PET_BEHAVIORS.has(p.behaviorState) ||
+      !PET_BEHAVIORS.has(p.behaviorState) ||
       !isNonNegNum(p.behaviorTimer) ||
       !isNonNegNum(p.perkCooldown)
     ) {
       return false;
     }
+    if (requireV4Fields && !isWorldLayer(p.layer)) return false;
   }
 
   // Enemies
@@ -1582,7 +1939,7 @@ export function validateSavePayloadV3(data: unknown): data is SavePayloadV3 {
     if (
       !isPosInt(e.id) ||
       typeof e.defId !== 'string' ||
-      !V3_ENEMIES.has(e.defId) ||
+      !ENEMIES.has(e.defId) ||
       !isFiniteNum(e.x) ||
       !isFiniteNum(e.y) ||
       !isFiniteNum(e.facingX) ||
@@ -1603,6 +1960,7 @@ export function validateSavePayloadV3(data: unknown): data is SavePayloadV3 {
     ) {
       return false;
     }
+    if (requireV4Fields && !isWorldLayer(e.layer)) return false;
   }
 
   // Projectiles
@@ -1612,7 +1970,7 @@ export function validateSavePayloadV3(data: unknown): data is SavePayloadV3 {
     if (
       !isPosInt(pr.id) ||
       typeof pr.kind !== 'string' ||
-      !V3_PROJECTILE_KINDS.has(pr.kind) ||
+      !PROJECTILE_KINDS.has(pr.kind) ||
       !isFiniteNum(pr.x) ||
       !isFiniteNum(pr.y) ||
       !isFiniteNum(pr.targetX) ||
@@ -1627,6 +1985,7 @@ export function validateSavePayloadV3(data: unknown): data is SavePayloadV3 {
     ) {
       return false;
     }
+    if (requireV4Fields && !isWorldLayer(pr.layer)) return false;
   }
 
   // Drops
@@ -1645,6 +2004,7 @@ export function validateSavePayloadV3(data: unknown): data is SavePayloadV3 {
     ) {
       return false;
     }
+    if (requireV4Fields && !isWorldLayer(d.layer)) return false;
   }
 
   // Wave Queue
@@ -1654,10 +2014,134 @@ export function validateSavePayloadV3(data: unknown): data is SavePayloadV3 {
     if (
       !isNonNegNum(entry.delay) ||
       typeof entry.enemyDefId !== 'string' ||
-      !V3_ENEMIES.has(entry.enemyDefId) ||
+      !ENEMIES.has(entry.enemyDefId) ||
       !isNonNegInt(entry.sectorIdx) ||
       !isNonNegInt(entry.spawnTileIdx) ||
       entry.spawnTileIdx >= tileCount
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// ─── Frozen Rev 3.0 SavePayloadV3 Strict Validator ───────────────────────────
+export function validateSavePayloadV3(data: unknown): data is SavePayloadV3 {
+  if (!isRecord(data)) return false;
+  const dims = validateCommonPayloadCore(data, 3, 3);
+  if (!dims) return false;
+  return validateCommonEntities(data, dims.width, dims.height, dims.tileCount, false);
+}
+
+// ─── Rev 4.0 SavePayloadV4 Strict Validator ──────────────────────────────────
+export function validateSavePayloadV4(data: unknown): data is SavePayloadV4 {
+  if (!isRecord(data)) return false;
+  const dims = validateCommonPayloadCore(data, 4, 4);
+  if (!dims) return false;
+  const { width, height, tileCount } = dims;
+
+  if (!isRngTuple(data.rngWeatherState) || !isRngTuple(data.rngEcologyState)) return false;
+  if (!isWorldLayer(data.activeLayer)) return false;
+  if (!validateWeatherState(data.weather)) return false;
+  if (!isNonNegNum(data.frostwardDaysRemaining)) return false;
+  if (!isBool(data.deepheartCleansed)) return false;
+
+  // Rev 4 extra buffs
+  const buffs = data.buffs as Record<string, unknown>;
+  if (!isNonNegNum(buffs.frostwardDaysLeft) || !isBool(buffs.deepheartShieldToday)) {
+    return false;
+  }
+
+  // Discovered cave portal IDs
+  if (!Array.isArray(data.discoveredPortalIds)) return false;
+  for (const pid of data.discoveredPortalIds) {
+    if (!isPosInt(pid)) return false;
+  }
+
+  // Optional surface wetness & auto-terracing terrain overrides
+  if (data.wetnessRle !== undefined) {
+    if (typeof data.wetnessRle !== 'string') return false;
+    if (decodeQuantizedRle(data.wetnessRle, tileCount, 1000) === null) return false;
+  }
+  if (data.wetnessDeltas !== undefined && !validatePartialFogArray(data.wetnessDeltas, tileCount)) {
+    return false;
+  }
+  if (data.surfaceTerrainOverrides !== undefined) {
+    if (!Array.isArray(data.surfaceTerrainOverrides)) return false;
+    for (const rec of data.surfaceTerrainOverrides) {
+      if (
+        !Array.isArray(rec) ||
+        rec.length !== 4 ||
+        !isNonNegInt(rec[0]) ||
+        rec[0] >= tileCount ||
+        !isNonNegInt(rec[1]) ||
+        rec[1] > 32 ||
+        !isInt(rec[2]) ||
+        rec[2] < -1000 ||
+        rec[2] > 4000 ||
+        !isNonNegInt(rec[3]) ||
+        rec[3] > 10000
+      ) {
+        return false;
+      }
+    }
+  }
+
+  // Subterranean Cavern Delta
+  if (!isRecord(data.cavernDelta)) return false;
+  const cd = data.cavernDelta;
+  if (!validateTileFlagDeltas(cd.tileFlagDeltas, tileCount)) return false;
+  if (!Array.isArray(cd.clearedObstacleTiles)) return false;
+  for (const idx of cd.clearedObstacleTiles) {
+    if (!isNonNegInt(idx) || idx >= tileCount) return false;
+  }
+  if (!validateAddedObstacles(cd.addedObstacles, width, height)) return false;
+  if (cd.lightDeltas !== undefined && !validatePartialFogArray(cd.lightDeltas, tileCount, 3000)) {
+    return false;
+  }
+
+  // Common layer-aware entities
+  if (!validateCommonEntities(data, width, height, tileCount, true)) return false;
+
+  // Wildlife
+  if (!Array.isArray(data.wildlife)) return false;
+  for (const w of data.wildlife) {
+    if (!isRecord(w)) return false;
+    if (
+      !isPosInt(w.id) ||
+      typeof w.kind !== 'string' ||
+      !WILDLIFE_KINDS.has(w.kind) ||
+      !isNonNegInt(w.herdId) ||
+      !isWorldLayer(w.layer) ||
+      !isFiniteNum(w.x) ||
+      !isFiniteNum(w.y) ||
+      !isFiniteNum(w.z) ||
+      !isFiniteNum(w.vx) ||
+      !isFiniteNum(w.vy) ||
+      typeof w.state !== 'string' ||
+      !WILDLIFE_STATES.has(w.state) ||
+      !isNonNegNum(w.stateTimer) ||
+      !isFiniteNum(w.homeX) ||
+      !isFiniteNum(w.homeY)
+    ) {
+      return false;
+    }
+  }
+
+  // Flora blooms
+  if (!Array.isArray(data.floraBlooms)) return false;
+  for (const fb of data.floraBlooms) {
+    if (!isRecord(fb)) return false;
+    if (
+      !isNonNegInt(fb.tx) ||
+      fb.tx >= width ||
+      !isNonNegInt(fb.ty) ||
+      fb.ty >= height ||
+      !isWorldLayer(fb.layer) ||
+      typeof fb.kind !== 'string' ||
+      !FLORA_BLOOM_KINDS.has(fb.kind) ||
+      !isNonNegInt(fb.spawnedTick)
     ) {
       return false;
     }

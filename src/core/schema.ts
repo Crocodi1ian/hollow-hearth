@@ -92,11 +92,11 @@ export const s = {
     };
   },
 
-  oneOf<T extends string>(allowed: readonly T[]): SchemaValidator<T> {
-    const allowedSet = new Set<string>(allowed);
+  oneOf<T extends string | number>(allowed: readonly T[]): SchemaValidator<T> {
+    const allowedSet = new Set<string | number>(allowed);
     return {
       parse(input, context) {
-        if (typeof input !== 'string' || !allowedSet.has(input)) {
+        if ((typeof input !== 'string' && typeof input !== 'number') || !allowedSet.has(input)) {
           throw new SchemaError(context, `Expected one of [${allowed.join(', ')}], got ${String(input)}`);
         }
         return input as T;
@@ -204,10 +204,17 @@ export function deepFreeze<T>(value: T): Readonly<T> {
   return value;
 }
 
+const FORBIDDEN_PATCH_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 export function applyPathOp(target: Record<string, unknown>, op: PatchOp): void {
   const segments = op.path.split('/').filter((seg) => seg.length > 0);
   if (segments.length === 0) {
     throw new Error(`[PatchOp] Empty path is not allowed`);
+  }
+  for (let i = 0; i < segments.length; i++) {
+    if (FORBIDDEN_PATCH_KEYS.has(segments[i])) {
+      throw new Error(`[PatchOp] Forbidden prototype key "${segments[i]}" in "${op.path}"`);
+    }
   }
   let cursor: unknown = target;
   for (let i = 0; i < segments.length - 1; i++) {

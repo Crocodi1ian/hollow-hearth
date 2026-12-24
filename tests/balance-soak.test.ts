@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { createRev3Engine } from '../src/app/bootstrap.ts';
 import { DEFAULT_CONTENT } from '../src/content/index.ts';
 import type { BuildingId } from '../src/core/types.ts';
-import type { SimulationEngine } from '../src/sim/engine.ts';
+import { createRev4Engine, type SimulationEngine } from '../src/sim/index.ts';
+import { MAX_BUILD_SLOPE } from '../src/sim/systems/buildingSystem.ts';
+import { TerrainId, TILE_FLAG_TILLED } from '../src/world/types.ts';
 import type { WorldState } from '../src/world/worldState.ts';
-import { TILE_FLAG_TILLED } from '../src/world/types.ts';
 
 type BotArchetype = 'cozy_farmer' | 'lantern_expander' | 'town_mayor' | 'minimalist';
 
@@ -40,8 +40,16 @@ function findPlacement(
   let best: { tx: number; ty: number; score: number } | null = null;
   const searchRadius = preferOuterEdge ? 34 : 16;
 
-  for (let ty = Math.max(5, cy - searchRadius); ty < Math.min(grid.height - 5 - bh, cy + searchRadius); ty += 2) {
-    for (let tx = Math.max(5, cx - searchRadius); tx < Math.min(grid.width - 5 - bw, cx + searchRadius); tx += 2) {
+  for (
+    let ty = Math.max(5, cy - searchRadius);
+    ty < Math.min(grid.height - 5 - bh, cy + searchRadius);
+    ty += 2
+  ) {
+    for (
+      let tx = Math.max(5, cx - searchRadius);
+      tx < Math.min(grid.width - 5 - bw, cx + searchRadius);
+      tx += 2
+    ) {
       let valid = true;
       for (let dy = 0; dy < bh && valid; dy++) {
         for (let dx = 0; dx < bw && valid; dx++) {
@@ -53,10 +61,15 @@ function findPlacement(
           }
           const idx = st.world.tileIndex(px, py);
           if (
+            grid.waterDepth[idx] > 0 ||
+            grid.terrainId[idx] === TerrainId.FRESHWATER_STREAM ||
+            grid.terrainId[idx] === TerrainId.FRESHWATER_POND ||
+            grid.slope[idx] > MAX_BUILD_SLOPE ||
             grid.buildingAt[idx] !== 0 ||
             grid.obstacleAt[idx] !== 0 ||
             grid.shrineAt[idx] !== 0 ||
-            grid.cropAt[idx] !== 0
+            grid.cropAt[idx] !== 0 ||
+            grid.cavePortalAt[idx] !== 0
           ) {
             valid = false;
             break;
@@ -75,7 +88,6 @@ function findPlacement(
       const dist = Math.hypot(tx - cx, ty - cy);
       let score: number;
       if (aimTarget) {
-        // Pull Fog Anchors steadily outward toward the nearest uncleansed Shrine!
         score = -Math.hypot(tx - aimTarget.tx, ty - aimTarget.ty) + dist * 0.25;
       } else {
         score = preferOuterEdge ? dist : -Math.abs(dist - 6.5);
@@ -94,7 +106,7 @@ function pickNearestUncleansedShrine(engine: SimulationEngine): { tx: number; ty
   const cy = st.world.cabinAnchor.ty + 1;
   let best: { tx: number; ty: number; dist: number } | null = null;
   for (const sh of st.shrines.values()) {
-    if (sh.cleansed) continue;
+    if (sh.cleansed || sh.layer !== 0) continue;
     const def = DEFAULT_CONTENT.shrines.get(sh.shrineId);
     if (def.isLighthouseCape) continue;
     const dist = Math.hypot(sh.tx - cx, sh.ty - cy);
@@ -110,7 +122,7 @@ function clearNearbyObstacles(engine: SimulationEngine, maxSwings: number): void
   const grid = st.world.grid;
   const needStone = st.wallet.stone < 24;
   const candidates = Array.from(st.obstacles.values())
-    .filter((obs) => grid.islandMiasma[st.world.tileIndex(obs.tx, obs.ty)] < 0.35)
+    .filter((obs) => obs.layer === 0 && grid.islandMiasma[st.world.tileIndex(obs.tx, obs.ty)] < 0.35)
     .sort((a, b) => {
       if (needStone) {
         const aStone = a.kind === 'stone_boulder' || a.kind === 'witchstone_vein' ? 0 : 1;
@@ -122,7 +134,7 @@ function clearNearbyObstacles(engine: SimulationEngine, maxSwings: number): void
   let swings = 0;
   for (const obs of candidates) {
     if (swings >= maxSwings) break;
-    const res = engine.dispatch({ type: 'CLEAR_OBSTACLE', tx: obs.tx, ty: obs.ty });
+    const res = engine.dispatch({ type: 'CLEAR_OBSTACLE', tx: obs.tx, ty: obs.ty, layer: 0 });
     if (res.ok) swings++;
   }
 }
@@ -131,12 +143,17 @@ function tendFarmPlots(engine: SimulationEngine, targetPlotCount: number): void 
   const st = engine.getState();
   const grid = st.world.grid;
 
-  // 1. Harvest/water all existing crops
   for (const crop of Array.from(st.crops.values())) {
-    engine.dispatch({ type: 'TEND_TILE', tx: crop.tx, ty: crop.ty, seedId: 'cinder_pumpkin' });
+    if (crop.layer !== 0) continue;
+    engine.dispatch({
+      type: 'TEND_TILE',
+      tx: crop.tx,
+      ty: crop.ty,
+      seedId: 'cinder_pumpkin',
+      layer: 0,
+    });
   }
 
-  // 2. Plant any tilled empty plots and till up to targetPlotCount
   const cx = st.world.cabinAnchor.tx + 1;
   const cy = st.world.cabinAnchor.ty + 1;
   for (let dy = -6; dy <= 6 && st.crops.size < targetPlotCount; dy++) {
@@ -146,10 +163,12 @@ function tendFarmPlots(engine: SimulationEngine, targetPlotCount: number): void 
       if (!st.world.inBounds(tx, ty) || !st.world.isWalkableTerrain(tx, ty)) continue;
       const idx = st.world.tileIndex(tx, ty);
       if (
+        grid.waterDepth[idx] > 0 ||
         grid.buildingAt[idx] !== 0 ||
         grid.obstacleAt[idx] !== 0 ||
         grid.shrineAt[idx] !== 0 ||
         grid.cropAt[idx] !== 0 ||
+        grid.cavePortalAt[idx] !== 0 ||
         grid.islandMiasma[idx] >= 0.35
       ) {
         continue;
@@ -161,17 +180,16 @@ function tendFarmPlots(engine: SimulationEngine, targetPlotCount: number): void 
       if (st.seeds.cinder_pumpkin <= 0) break;
 
       if ((grid.tileFlags[idx] & TILE_FLAG_TILLED) === 0) {
-        engine.dispatch({ type: 'TEND_TILE', tx, ty });
+        engine.dispatch({ type: 'TEND_TILE', tx, ty, layer: 0 });
       }
-      engine.dispatch({ type: 'TEND_TILE', tx, ty, seedId: 'cinder_pumpkin' });
-      engine.dispatch({ type: 'TEND_TILE', tx, ty, seedId: 'cinder_pumpkin' });
+      engine.dispatch({ type: 'TEND_TILE', tx, ty, seedId: 'cinder_pumpkin', layer: 0 });
+      engine.dispatch({ type: 'TEND_TILE', tx, ty, seedId: 'cinder_pumpkin', layer: 0 });
     }
   }
 }
 
 function assertInvariants(engine: SimulationEngine, prevVillagerCount: number): void {
   const st = engine.getState();
-  // Zero NaNs or negative resources
   for (const [k, v] of Object.entries(st.wallet)) {
     expect(Number.isFinite(v), `Wallet ${k} finite`).toBe(true);
     expect(v, `Wallet ${k} non-negative`).toBeGreaterThanOrEqual(0);
@@ -182,7 +200,6 @@ function assertInvariants(engine: SimulationEngine, prevVillagerCount: number): 
   expect(Number.isFinite(st.cabinWarmth)).toBe(true);
   expect(Number.isFinite(st.cozinessScore)).toBe(true);
 
-  // Zero permanent villager deaths (cozy contract!)
   expect(st.villagers.size).toBeGreaterThanOrEqual(prevVillagerCount);
 
   for (const v of st.villagers.values()) {
@@ -190,12 +207,13 @@ function assertInvariants(engine: SimulationEngine, prevVillagerCount: number): 
     expect(st.world.inBounds(Math.floor(v.x), Math.floor(v.y))).toBe(true);
   }
   for (const e of st.enemies.values()) {
+    expect(e.layer).toBe(0);
     expect(Number.isFinite(e.x) && Number.isFinite(e.y) && Number.isFinite(e.hp)).toBe(true);
   }
 }
 
 function runArchetypeSoak(archetype: BotArchetype, days: number): SoakMetrics {
-  const engine = createRev3Engine({
+  const engine = createRev4Engine({
     seed: `SOAK-${archetype.toUpperCase()}-2026`,
     mapSize: 80,
     difficulty: 'standard_hearth',
@@ -203,6 +221,8 @@ function runArchetypeSoak(archetype: BotArchetype, days: number): SoakMetrics {
     startPreset: archetype === 'town_mayor' ? 'quick_hamlet' : 'lone_cabin',
   });
   const st = engine.getState();
+  st.paused = false;
+
   let totalTicks = 0;
   let totalStepMs = 0;
   let day4EmbersEarned = 0;
@@ -217,8 +237,12 @@ function runArchetypeSoak(archetype: BotArchetype, days: number): SoakMetrics {
     const t0 = performance.now();
     for (let i = 0; i < ticks; i++) {
       engine.stepTick();
-      if (st.phase === 'night' && st.enemies.size > 0 && st.sparkCooldown <= 0 && archetype !== 'minimalist') {
-        // Target the closest threat to the Cabin Hearth (just like a real player!)
+      if (
+        st.phase === 'night' &&
+        st.enemies.size > 0 &&
+        st.sparkCooldown <= 0 &&
+        archetype !== 'minimalist'
+      ) {
         let closest: { x: number; y: number; dSq: number } | null = null;
         for (const e of st.enemies.values()) {
           const dSq = (e.x - cx) * (e.x - cx) + (e.y - cy) * (e.y - cy);
@@ -237,13 +261,11 @@ function runArchetypeSoak(archetype: BotArchetype, days: number): SoakMetrics {
   };
 
   for (let d = 1; d <= days; d++) {
-    // Daily archetype actions
     engine.dispatch({ type: 'PET_COMPANION', petId: 'bramble_cat' });
     if (st.cabinWarmth < 75 && st.wallet.timber >= 4) {
       engine.dispatch({ type: 'STOKE_HEARTH' });
     }
 
-    // Active archetypes cleanse unlocked shrines first, then upgrade Cabin & repair/upgrade defenses
     if (archetype !== 'minimalist') {
       for (const sh of st.shrines.values()) {
         if (!sh.cleansed) {
@@ -268,7 +290,6 @@ function runArchetypeSoak(archetype: BotArchetype, days: number): SoakMetrics {
     if (archetype === 'cozy_farmer') {
       clearNearbyObstacles(engine, 8);
       tendFarmPlots(engine, 12);
-      // Build balanced cozy defenses (turrets, cannons, snares) + steady beacons
       const defToPlace: BuildingId =
         d % 4 === 0 && st.reclamationTier >= 1
           ? 'jack_o_cannon'
@@ -276,26 +297,25 @@ function runArchetypeSoak(archetype: BotArchetype, days: number): SoakMetrics {
             ? 'candle_turret'
             : 'bramble_snare';
       const p = findPlacement(engine, defToPlace, false);
-      if (p) engine.dispatch({ type: 'PLACE_BUILDING', defId: defToPlace, tx: p.tx, ty: p.ty });
+      if (p) engine.dispatch({ type: 'PLACE_BUILDING', defId: defToPlace, tx: p.tx, ty: p.ty, layer: 0 });
       if (d % 3 === 0) {
         const b = findPlacement(engine, 'hearth_beacon', true);
-        if (b) engine.dispatch({ type: 'PLACE_BUILDING', defId: 'hearth_beacon', tx: b.tx, ty: b.ty });
+        if (b) engine.dispatch({ type: 'PLACE_BUILDING', defId: 'hearth_beacon', tx: b.tx, ty: b.ty, layer: 0 });
       }
     } else if (archetype === 'lantern_expander') {
       clearNearbyObstacles(engine, 20);
       tendFarmPlots(engine, 8);
-      // Keep defenses solid (up to 4 turrets + 2 cannons) and staff rescued villagers at Mason/Lumber Mill
       const turretCount = Array.from(st.buildings.values()).filter(
         (b) => b.defId === 'candle_turret' || b.defId === 'jack_o_cannon',
       ).length;
       if (turretCount < Math.min(6, Math.ceil((d + 1) / 2))) {
         const defId: BuildingId = st.reclamationTier >= 1 && d % 3 === 0 ? 'jack_o_cannon' : 'candle_turret';
         const t = findPlacement(engine, defId, false);
-        if (t) engine.dispatch({ type: 'PLACE_BUILDING', defId, tx: t.tx, ty: t.ty });
+        if (t) engine.dispatch({ type: 'PLACE_BUILDING', defId, tx: t.tx, ty: t.ty, layer: 0 });
       }
       if (st.reclamationTier >= 1 && !Array.from(st.buildings.values()).some((b) => b.defId === 'masons_yard')) {
         const m = findPlacement(engine, 'masons_yard', false);
-        if (m) engine.dispatch({ type: 'PLACE_BUILDING', defId: 'masons_yard', tx: m.tx, ty: m.ty });
+        if (m) engine.dispatch({ type: 'PLACE_BUILDING', defId: 'masons_yard', tx: m.tx, ty: m.ty, layer: 0 });
       }
       for (const v of st.villagers.values()) {
         if (!v.jobId) {
@@ -310,7 +330,7 @@ function runArchetypeSoak(archetype: BotArchetype, days: number): SoakMetrics {
       for (let k = 0; k < 2; k++) {
         const chosen: BuildingId = k === 0 ? anchorDef : 'hearth_beacon';
         const b = findPlacement(engine, chosen, true, targetShrine);
-        if (b) engine.dispatch({ type: 'PLACE_BUILDING', defId: chosen, tx: b.tx, ty: b.ty });
+        if (b) engine.dispatch({ type: 'PLACE_BUILDING', defId: chosen, tx: b.tx, ty: b.ty, layer: 0 });
       }
       for (const sh of st.shrines.values()) {
         if (!sh.cleansed) {
@@ -320,11 +340,9 @@ function runArchetypeSoak(archetype: BotArchetype, days: number): SoakMetrics {
     } else if (archetype === 'town_mayor') {
       clearNearbyObstacles(engine, 10);
       tendFarmPlots(engine, 8);
-      // Welcome pending Ferry visitors, assign jobs/homes, chat daily
       for (const vis of [...st.pendingVisitors]) {
         engine.dispatch({ type: 'WELCOME_VISITOR', visitorId: vis.id });
       }
-      // Build key township buildings + solid perimeter defenses in order
       const desiredOrder: readonly BuildingId[] = [
         'cozy_cottage',
         'farmstead_shed',
@@ -349,7 +367,7 @@ function runArchetypeSoak(archetype: BotArchetype, days: number): SoakMetrics {
         if (count < cap) {
           const p = findPlacement(engine, defId, defId === 'hearth_beacon' || defId === 'lantern_spire');
           if (p) {
-            engine.dispatch({ type: 'PLACE_BUILDING', defId, tx: p.tx, ty: p.ty });
+            engine.dispatch({ type: 'PLACE_BUILDING', defId, tx: p.tx, ty: p.ty, layer: 0 });
           }
         }
       }
@@ -360,26 +378,22 @@ function runArchetypeSoak(archetype: BotArchetype, days: number): SoakMetrics {
         }
       }
     } else {
-      // Minimalist: harvest ripe crops & build 1 starter turret on Day 2, otherwise coast
       for (const crop of Array.from(st.crops.values())) {
-        engine.dispatch({ type: 'TEND_TILE', tx: crop.tx, ty: crop.ty });
+        engine.dispatch({ type: 'TEND_TILE', tx: crop.tx, ty: crop.ty, layer: crop.layer });
       }
       if (d === 2) {
         const p = findPlacement(engine, 'candle_turret', false);
-        if (p) engine.dispatch({ type: 'PLACE_BUILDING', defId: 'candle_turret', tx: p.tx, ty: p.ty });
+        if (p) engine.dispatch({ type: 'PLACE_BUILDING', defId: 'candle_turret', tx: p.tx, ty: p.ty, layer: 0 });
       }
     }
 
-    // Track positive ember income
     if (st.wallet.embers > prevEmbers) {
       totalEmbersGained += st.wallet.embers - prevEmbers;
     }
     prevEmbers = st.wallet.embers;
 
-    // Simulate 4 seconds of active daytime life-sim (villager pathing, schedules, 4Hz miasma erosion, 1Hz economy)
     timedStep(240);
 
-    // Ring Dusk Bell -> Dusk -> Night -> fight until Dawn
     engine.dispatch({ type: 'RING_DUSK_BELL' });
     timedStep(60);
     engine.dispatch({ type: 'RING_DUSK_BELL' });
@@ -388,6 +402,21 @@ function runArchetypeSoak(archetype: BotArchetype, days: number): SoakMetrics {
     while (st.phase !== 'dawn_summary' && nightGuard < 9000) {
       timedStep(30);
       nightGuard += 30;
+    }
+    if (st.phase !== 'dawn_summary') {
+      const diag = Array.from(st.enemies.values())
+        .slice(0, 5)
+        .map((e) => {
+          const tx = Math.floor(e.x);
+          const ty = Math.floor(e.y);
+          const idx = st.world.tileIndex(tx, ty);
+          const f = st.world.sampleFlow(e.x, e.y);
+          return `${e.defId}@(${e.x.toFixed(2)},${e.y.toFixed(2)}) hp=${e.hp} ter=${st.world.grid.terrainId[idx]} mc=${st.world.grid.moveCost[idx]} obs=${st.world.grid.obstacleAt[idx]} wd=${st.world.grid.waterDepth[idx].toFixed(2)} flow=(${f.vx.toFixed(2)},${f.vy.toFixed(2)},d=${f.dist})`;
+        })
+        .join(' | ');
+      throw new Error(
+        `${archetype} day ${d} stuck in phase=${st.phase} waveQ=${st.waveQueue.length} enemies=${st.enemies.size} cabinHp=${st.buildings.get(st.cabinBuildingId)?.hp}: ${diag}`,
+      );
     }
     expect(st.phase, `${archetype} day ${d} reached dawn_summary`).toBe('dawn_summary');
 
@@ -402,13 +431,11 @@ function runArchetypeSoak(archetype: BotArchetype, days: number): SoakMetrics {
     maxVillagers = Math.max(maxVillagers, st.villagers.size);
     assertInvariants(engine, maxVillagers);
 
-    // Zero leaked villager reservations at Sunrise!
     const reservations = (st.world as WorldState).reservations;
     if (reservations) {
       expect(reservations.getActiveCount(), `${archetype} day ${d} zero leaked reservations at Dawn`).toBe(0);
     }
 
-    // Advance cleanly to next morning
     expect(engine.dispatch({ type: 'DISMISS_DAWN_SUMMARY' }).ok).toBe(true);
   }
 
@@ -434,8 +461,8 @@ function runArchetypeSoak(archetype: BotArchetype, days: number): SoakMetrics {
   };
 }
 
-describe('Wave 3 4-Archetype Monte Carlo Balance & Performance Soak (20 Days)', () => {
-  it('soaks Cozy Farmer, Lantern Expander, Town Mayor, and Minimalist cleanly within <= 2.5ms/tick', () => {
+describe('Rev 4.0 4-Archetype Living Island Balance & Performance Soak (20 Days)', () => {
+  it('soaks Cozy Farmer, Lantern Expander, Town Mayor, and Minimalist cleanly within <= 0.50 ms/tick', () => {
     const archetypes: readonly BotArchetype[] = [
       'cozy_farmer',
       'lantern_expander',
@@ -451,16 +478,15 @@ describe('Wave 3 4-Archetype Monte Carlo Balance & Performance Soak (20 Days)', 
         `[soak ${m.archetype}] days=${m.daysCompleted} survived=${m.nightsSurvived}/${m.daysCompleted} embers=${m.finalEmbers} day4Gain=${m.day4EmbersEarned} reclaimed=${m.finalReclaimedPct}% T${m.finalTier} shrines=${m.shrinesCleansed} villagers=${m.finalVillagers} builds=${m.finalBuildings} cozy=${m.finalCoziness} avgTick=${m.avgTickMs}ms (${m.totalTicks} ticks)`,
       );
 
-      // Hard universal performance & health gates
+      // Hard Rev 4.0 performance & health gates (<= 0.50 ms/tick steady-state!)
       expect(m.daysCompleted).toBe(20);
-      expect(m.avgTickMs).toBeLessThanOrEqual(2.5);
+      expect(m.avgTickMs).toBeLessThanOrEqual(0.5);
     }
 
     const farmer = results.find((r) => r.archetype === 'cozy_farmer')!;
     const expander = results.find((r) => r.archetype === 'lantern_expander')!;
     const mayor = results.find((r) => r.archetype === 'town_mayor')!;
 
-    // Economy, combat survival, and progression assertions
     expect(farmer.day4EmbersEarned).toBeGreaterThan(0);
     expect(farmer.finalEmbers).toBeGreaterThan(20);
     expect(farmer.nightsSurvived).toBeGreaterThanOrEqual(16);

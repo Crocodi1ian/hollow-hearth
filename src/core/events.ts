@@ -2,6 +2,7 @@ import type {
   ActionReason,
   BondTier,
   BuildingId,
+  CavernBiomeId,
   CropId,
   EnemyId,
   EntityId,
@@ -18,6 +19,9 @@ import type {
   ShrineId,
   SpeechTopic,
   WarmthTier,
+  WeatherId,
+  WildlifeId,
+  WorldLayer,
 } from './types.ts';
 
 export type SimEventMap = {
@@ -26,6 +30,7 @@ export type SimEventMap = {
     ty: number;
     chunkIdx: number;
     reason: 'till' | 'water' | 'path' | 'obstacle' | 'building';
+    layer?: WorldLayer;
   };
   'obstacle:hit': {
     tx: number;
@@ -33,9 +38,10 @@ export type SimEventMap = {
     kind: ObstacleKind;
     cleared: boolean;
     drops?: ResourceCost;
+    layer?: WorldLayer;
   };
-  'crop:planted': { tx: number; ty: number; cropId: CropId };
-  'crop:watered': { tx: number; ty: number; byPet?: PetId; byVillager?: EntityId };
+  'crop:planted': { tx: number; ty: number; cropId: CropId; layer?: WorldLayer };
+  'crop:watered': { tx: number; ty: number; byPet?: PetId; byVillager?: EntityId; byRain?: boolean };
   'crop:harvested': {
     tx: number;
     ty: number;
@@ -43,14 +49,16 @@ export type SimEventMap = {
     doubled: boolean;
     embers: number;
     provisions: number;
+    layer?: WorldLayer;
   };
-  'building:placed': { entityId: EntityId; defId: BuildingId; tx: number; ty: number };
+  'building:placed': { entityId: EntityId; defId: BuildingId; tx: number; ty: number; layer?: WorldLayer };
   'building:upgraded': {
     entityId: EntityId;
     defId: BuildingId;
     newLevel: number;
     tx: number;
     ty: number;
+    layer?: WorldLayer;
   };
   'building:damaged': {
     entityId: EntityId;
@@ -68,18 +76,19 @@ export type SimEventMap = {
     ty: number;
     byTinker: boolean;
   };
-  'building:salvaged': { entityId: EntityId; defId: BuildingId; tx: number; ty: number };
+  'building:salvaged': { entityId: EntityId; defId: BuildingId; tx: number; ty: number; layer?: WorldLayer };
   'cabin:stoked': { tx: number; ty: number; warmth: number; warmthTier: WarmthTier };
   'cabin:upgraded': { newLevel: number; tx: number; ty: number };
   'recipe:crafted': { recipeId: RecipeId; count: number; wx: number; wy: number };
   'fog:reclaimed': { newlyClearedTiles: number; reclaimedPct: number; originX: number; originY: number };
-  'shrine:discovered': { shrineId: ShrineId; tx: number; ty: number };
+  'shrine:discovered': { shrineId: ShrineId; tx: number; ty: number; layer?: WorldLayer };
   'shrine:cleansed': {
     shrineId: ShrineId;
     tx: number;
     ty: number;
     rescuedVillagerId?: EntityId;
     unlockedPetId?: PetId;
+    layer?: WorldLayer;
   };
   'shrine:blessing': { shrineId: ShrineId; tx: number; ty: number };
   'lighthouse:lit': { tx: number; ty: number };
@@ -176,6 +185,42 @@ export type SimEventMap = {
     cropsMatured: number;
     bossDefeated: boolean;
   };
+  // Rev 4.0 Living World, Weather & Cavern Events
+  'weather:changed': {
+    prev: WeatherId;
+    next: WeatherId;
+    windSpeed: number;
+    rainIntensity: number;
+  };
+  'weather:lightning': {
+    wx: number;
+    wz: number;
+    distanceFactor: number;
+    intensity: number;
+  };
+  'cavern:portalDiscovered': {
+    portalId: number;
+    surfaceTx: number;
+    surfaceTy: number;
+    cavernBiome: CavernBiomeId;
+  };
+  'cavern:layerChanged': {
+    layer: WorldLayer;
+    portalId?: number;
+    focusX: number;
+    focusY: number;
+  };
+  'wildlife:spooked': {
+    wildlifeId: WildlifeId;
+    wx: number;
+    wz: number;
+  };
+  'flora:bloomed': {
+    tx: number;
+    ty: number;
+    layer: WorldLayer;
+    kind: 'wildflower' | 'glowcap';
+  };
   'onboarding:advanced': { step: OnboardingStepId };
   'notice:feedback': {
     code:
@@ -183,7 +228,9 @@ export type SimEventMap = {
       | 'lantern_night'
       | 'ferry_arrived'
       | 'legacy_migrated'
-      | 'lighthouse_victory';
+      | 'lighthouse_victory'
+      | 'cavern_discovered'
+      | 'weather_storm_warning';
     severity: 'info' | 'good' | 'warn';
     param?: string;
   };
@@ -199,7 +246,7 @@ export type SimEvent<K extends SimEventType = SimEventType> = {
 
 type EventListener<K extends SimEventType> = (payload: SimEventMap[K]) => void;
 
-const MAX_BUFFERED_FRAME_EVENTS = 512;
+const MAX_BUFFERED_FRAME_EVENTS = 2048;
 
 export class SimulationEventBus {
   private readonly listeners = new Map<SimEventType, Set<EventListener<never>>>();

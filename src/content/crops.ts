@@ -3,9 +3,11 @@ import {
   BIOME_IDS,
   CROP_IDS,
   RESOURCE_IDS,
+  WORLD_LAYERS,
   type BiomeId,
   type CropId,
   type ResourceId,
+  type WorldLayer,
 } from '../core/types.ts';
 
 export interface CropDef {
@@ -13,6 +15,9 @@ export interface CropDef {
   readonly label: string;
   readonly icon: string;
   readonly unlockBiome: BiomeId;
+  readonly layer: WorldLayer;
+  readonly minElevation?: number;
+  readonly selfHydrating?: boolean;
   readonly growthDays: number;
   readonly perennial: boolean;
   readonly seedCostEmbers: number;
@@ -29,6 +34,9 @@ export const CROP_DEF_SCHEMA: SchemaValidator<CropDef> = s.object({
   label: s.string({ minLength: 1 }),
   icon: s.string({ minLength: 1 }),
   unlockBiome: s.oneOf(BIOME_IDS),
+  layer: s.oneOf(WORLD_LAYERS),
+  minElevation: s.optional(s.number({ min: -4, max: 20 })),
+  selfHydrating: s.optional(s.boolean()),
   growthDays: s.int({ min: 1, max: 10 }),
   perennial: s.boolean(),
   seedCostEmbers: s.int({ min: 1, max: 200 }),
@@ -46,6 +54,7 @@ export const CROP_DEFS: readonly CropDef[] = [
     label: 'Cinder Pumpkin',
     icon: '🎃',
     unlockBiome: 'whispering_pine_woods',
+    layer: 0,
     growthDays: 2,
     perennial: false,
     seedCostEmbers: 6,
@@ -54,13 +63,14 @@ export const CROP_DEFS: readonly CropDef[] = [
     harvestItemId: 'cinder_pumpkin',
     bonusResourceId: null,
     glowColor: '#ff9e42',
-    description: 'Staple autumn gourd. Water daily for a crisp 2x harvest chime!',
+    description: 'Staple autumn gourd. Water daily (or let Autumn Drizzle soak it) for a crisp 2x harvest chime!',
   },
   {
     id: 'wisp_berry',
     label: 'Wisp Berry',
     icon: '🫐',
     unlockBiome: 'whispering_pine_woods',
+    layer: 0,
     growthDays: 2,
     perennial: false,
     seedCostEmbers: 8,
@@ -76,6 +86,7 @@ export const CROP_DEFS: readonly CropDef[] = [
     label: 'Bone Turnip',
     icon: '🥕',
     unlockBiome: 'pumpkin_patch_hollow',
+    layer: 0,
     growthDays: 1,
     perennial: false,
     seedCostEmbers: 5,
@@ -91,6 +102,7 @@ export const CROP_DEFS: readonly CropDef[] = [
     label: 'Moonbloom',
     icon: '🌙',
     unlockBiome: 'moonlit_graveyard',
+    layer: 0,
     growthDays: 3,
     perennial: false,
     seedCostEmbers: 16,
@@ -106,6 +118,7 @@ export const CROP_DEFS: readonly CropDef[] = [
     label: 'Cinder Apple',
     icon: '🍎',
     unlockBiome: 'cinder_orchard',
+    layer: 0,
     growthDays: 2,
     perennial: true,
     seedCostEmbers: 14,
@@ -121,6 +134,7 @@ export const CROP_DEFS: readonly CropDef[] = [
     label: 'Salt Lavender',
     icon: '🪻',
     unlockBiome: 'haunted_shoals',
+    layer: 0,
     growthDays: 2,
     perennial: false,
     seedCostEmbers: 12,
@@ -130,5 +144,39 @@ export const CROP_DEFS: readonly CropDef[] = [
     bonusResourceId: 'sea_salt',
     glowColor: '#8ec5ff',
     description: 'Fragrant coastal bloom yielding Sea Salt to push back Sea-Fog tendrils.',
+  },
+  {
+    id: 'glowcap_mushroom',
+    label: 'Glowcap Shroom',
+    icon: '🍄',
+    unlockBiome: 'obsidian_crags',
+    layer: 1,
+    selfHydrating: true,
+    growthDays: 2,
+    perennial: false,
+    seedCostEmbers: 12,
+    harvestEmbers: 12,
+    harvestProvisions: 2,
+    harvestItemId: 'glowcap_mushroom',
+    bonusResourceId: null,
+    glowColor: '#54e5d1',
+    description: 'Cultivated in Cavern Mycelium Hollows or Glowcap Beds; self-hydrated and immune to Frost & Sea-Fog.',
+  },
+  {
+    id: 'frostleaf_mint',
+    label: 'Frostleaf Mint',
+    icon: '🌿',
+    unlockBiome: 'obsidian_crags',
+    layer: 0,
+    minElevation: 4.5,
+    growthDays: 2,
+    perennial: false,
+    seedCostEmbers: 11,
+    harvestEmbers: 14,
+    harvestProvisions: 1,
+    harvestItemId: 'frostleaf_mint',
+    bonusResourceId: null,
+    glowColor: '#a8e6ff',
+    description: 'Highland herb (elev >= 4.5m) gaining 2x yield during Moonlit Frost or Autumn Drizzle.',
   },
 ];

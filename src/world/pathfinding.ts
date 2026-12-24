@@ -1,31 +1,47 @@
-import { isWalkableTerrainId } from './autotile.ts';
-import type { EntityId, TileCoord } from '../core/types.ts';
+import type { EntityId, WorldLayer } from '../core/types.ts';
+import { isTraversableCavernTile, isTraversableSurfaceTile } from './autotile.ts';
 import {
   MOVE_COST_BUILDING_BREACH,
   MOVE_COST_IMPASSABLE,
   MOVE_COST_PATH,
   MOVE_COST_WALL_BREACH,
   TILE_FLAG_PATH,
+  type CavePortal,
+  type CavernGrid,
   type PathHandle,
+  type PathWaypoint,
   type WorldGrid,
 } from './types.ts';
 
 export const DEFAULT_ASTAR_BUDGET = 250;
 export const DEFAULT_ASTAR_LRU_CAPACITY = 256;
 const VILLAGER_SAFE_MIASMA_MAX = 0.45;
+const PORTAL_TRAVERSAL_COST = 2;
 const SQRT2 = Math.SQRT2;
 const OCTILE_DIAG = Math.SQRT2 - 1;
 
+interface ActivePortalEdge {
+  readonly portalId: number;
+  readonly surfaceIdx: number;
+  readonly surfaceExitIdx: number;
+  readonly cavernIdx: number;
+}
+
 interface PendingPathJob {
   readonly key: string;
-  readonly startIdx: number;
-  readonly goalIdx: number;
+  readonly startNode: number;
+  readonly goalNode: number;
+  readonly startLayer: WorldLayer;
+  readonly goalLayer: WorldLayer;
+  readonly explicitLayers: boolean;
   readonly startBuildingId: number;
   readonly goalBuildingId: number;
   readonly navVersion: number;
+  readonly cavernVersion: number;
   readonly handle: PathHandle;
   readonly allowMiasma: boolean;
   readonly startInMiasma: boolean;
+  readonly activePortals: readonly ActivePortalEdge[];
   initialized: boolean;
 }
 
@@ -37,18 +53,27 @@ export interface AStarCacheStats {
   readonly pendingCount: number;
 }
 
+export interface LayeredPathRequestOptions {
+  /** Override to permit routing through undiscovered portals (e.g. exploration/debug). */
+  readonly allowUndiscoveredPortals?: boolean;
+  /** Restrict cross-layer transitions to a specific portal id when specified. */
+  readonly preferredPortalId?: number;
+}
+
 /**
- * Epoch-stamped Time-Sliced Binary-Heap A* pathfinder with 256-entry LRU cache
- * keyed by `(startIdx, goalIdx, navVersion)` and duplicate pending-request deduplication.
- * Enforces a hard per-tick node expansion cap (default <= 250 nodes/tick).
+ * Epoch-stamped Portal-Aware Layered Time-Sliced Binary-Heap A* pathfinder with 256-entry LRU cache
+ * and duplicate pending-request deduplication.
+ * Supports seamless Surface (`layer 0`) <-> Subterranean Cavern (`layer 1`) routing across
+ * bidirectional discovered `CavePortal` edges with an admissible portal-guided heuristic.
  */
 export class TimeSlicedAStar {
   private readonly width: number;
   private readonly height: number;
   private readonly size: number;
+  private readonly totalNodes: number;
   private readonly lruCapacity: number;
 
-  // Epoch-stamped flat TypedArrays (O(1) reset between searches)
+  // Epoch-stamped flat TypedArrays across both layers [0 .. 2*size) for O(1) reset
   private readonly gScore: Float32Array;
   private readonly cameFrom: Int32Array;
   private readonly seenEpoch: Uint32Array;
@@ -66,9 +91,10 @@ export class TimeSlicedAStar {
   private readonly queue: PendingPathJob[] = [];
   private readonly pendingByKey = new Map<string, PendingPathJob>();
 
-  // LRU cache keyed by `${navVersion}:${startIdx}:${goalIdx}`
-  private readonly lru = new Map<string, TileCoord[]>();
+  // LRU cache keyed by `${navVersion}:${cavernVersion}:${portalMask}:${startLayer}:${goalLayer}:${explicit}:${startIdx}:${goalIdx}`
+  private readonly lru = new Map<string, PathWaypoint[]>();
   private lastNavVersion = -1;
+  private lastCavernVersion = -1;
   private cacheHits = 0;
   private cacheMisses = 0;
   private dedupHits = 0;
@@ -77,33 +103,57 @@ export class TimeSlicedAStar {
     this.width = width;
     this.height = height;
     this.size = width * height;
+    this.totalNodes = this.size * 2;
     this.lruCapacity = lruCapacity;
 
-    this.gScore = new Float32Array(this.size);
-    this.cameFrom = new Int32Array(this.size);
-    this.seenEpoch = new Uint32Array(this.size);
-    this.closedEpoch = new Uint32Array(this.size);
+    this.gScore = new Float32Array(this.totalNodes);
+    this.cameFrom = new Int32Array(this.totalNodes);
+    this.seenEpoch = new Uint32Array(this.totalNodes);
+    this.closedEpoch = new Uint32Array(this.totalNodes);
 
     const initialHeapCap = Math.max(512, this.size);
     this.heapNodes = new Int32Array(initialHeapCap);
     this.heapF = new Float32Array(initialHeapCap);
   }
 
-  private makeKey(navVersion: number, startIdx: number, goalIdx: number): string {
-    return `${navVersion}:${startIdx}:${goalIdx}`;
-  }
-
-  private syncNavVersion(navVersion: number): void {
-    if (this.lastNavVersion !== navVersion) {
+  private syncVersions(navVersion: number, cavernVersion: number): void {
+    if (this.lastNavVersion !== navVersion || this.lastCavernVersion !== cavernVersion) {
       this.lru.clear();
       this.lastNavVersion = navVersion;
+      this.lastCavernVersion = cavernVersion;
     }
   }
 
+  private collectActivePortals(
+    portals: readonly CavePortal[] | undefined,
+    options?: LayeredPathRequestOptions,
+  ): { edges: ActivePortalEdge[]; mask: number } {
+    if (!portals || portals.length === 0) return { edges: [], mask: 0 };
+    const allowAll = options?.allowUndiscoveredPortals === true;
+    const preferredId = options?.preferredPortalId;
+
+    const edges: ActivePortalEdge[] = [];
+    let mask = 0;
+    for (let i = 0; i < portals.length; i++) {
+      const p = portals[i];
+      if (preferredId !== undefined && p.id !== preferredId) continue;
+      if (!allowAll && !p.discovered && preferredId === undefined) continue;
+      edges.push({
+        portalId: p.id,
+        surfaceIdx: p.surfaceTy * this.width + p.surfaceTx,
+        surfaceExitIdx: p.surfaceExitTy * this.width + p.surfaceExitTx,
+        cavernIdx: p.cavernTy * this.width + p.cavernTx,
+      });
+      if (p.id > 0 && p.id <= 30) {
+        mask |= 1 << (p.id - 1);
+      }
+    }
+    return { edges, mask };
+  }
+
   /**
-   * Requests a path from `(startTx, startTy)` to `(goalTx, goalTy)`.
-   * Returns immediately from the 256-entry LRU cache on hit, or returns the existing
-   * pending `PathHandle` if an identical request is already queued/in-flight.
+   * Requests a path from `(startTx, startTy, startLayer)` to `(goalTx, goalTy, goalLayer)`.
+   * Omit `startLayer` and `goalLayer` for surface-only paths; pass `0` or `1` for layered / cross-layer routing.
    */
   requestPath(
     grid: WorldGrid,
@@ -111,8 +161,13 @@ export class TimeSlicedAStar {
     startTy: number,
     goalTx: number,
     goalTy: number,
+    startLayer?: WorldLayer,
+    goalLayer?: WorldLayer,
+    cavern?: CavernGrid,
+    portals?: readonly CavePortal[],
+    options?: LayeredPathRequestOptions,
   ): PathHandle {
-    const { width, height } = this;
+    const { width, height, size } = this;
     if (
       startTx < 0 ||
       startTy < 0 ||
@@ -126,25 +181,50 @@ export class TimeSlicedAStar {
       return { id: this.nextHandleId++, status: 'failed', waypoints: [] };
     }
 
-    const startIdx = startTy * width + startTx;
-    const goalIdx = goalTy * width + goalTx;
+    const explicitLayers = startLayer !== undefined || goalLayer !== undefined;
+    const sLayer: WorldLayer = startLayer ?? 0;
+    const gLayer: WorldLayer = goalLayer ?? 0;
 
-    if (startIdx === goalIdx) {
-      return { id: this.nextHandleId++, status: 'ready', waypoints: [] };
-    }
-
-    if (!isWalkableTerrainId(grid.terrainId[goalIdx])) {
+    if ((sLayer === 1 || gLayer === 1) && !cavern) {
       return { id: this.nextHandleId++, status: 'failed', waypoints: [] };
     }
 
-    this.syncNavVersion(grid.navVersion);
-    const key = this.makeKey(grid.navVersion, startIdx, goalIdx);
+    const startIdx = startTy * width + startTx;
+    const goalIdx = goalTy * width + goalTx;
+    const startNode = sLayer * size + startIdx;
+    const goalNode = gLayer * size + goalIdx;
+
+    if (startNode === goalNode) {
+      return { id: this.nextHandleId++, status: 'ready', waypoints: [] };
+    }
+
+    if (gLayer === 0) {
+      if (!isTraversableSurfaceTile(grid, goalIdx)) {
+        return { id: this.nextHandleId++, status: 'failed', waypoints: [] };
+      }
+    } else if (!cavern || !isTraversableCavernTile(cavern, goalIdx)) {
+      return { id: this.nextHandleId++, status: 'failed', waypoints: [] };
+    }
+
+    let activePortals: ActivePortalEdge[] = [];
+    let portalMask = 0;
+    if (sLayer !== gLayer) {
+      const collected = this.collectActivePortals(portals, options);
+      activePortals = collected.edges;
+      portalMask = collected.mask;
+      if (activePortals.length === 0) {
+        return { id: this.nextHandleId++, status: 'failed', waypoints: [] };
+      }
+    }
+
+    const cavernVersion = cavern ? cavern.cavernVersion : 0;
+    this.syncVersions(grid.navVersion, cavernVersion);
+    const key = `${grid.navVersion}:${cavernVersion}:${portalMask}:${sLayer}:${gLayer}:${explicitLayers ? 1 : 0}:${startIdx}:${goalIdx}`;
 
     // 1. Check LRU cache
     const cached = this.lru.get(key);
     if (cached !== undefined) {
       this.cacheHits++;
-      // Refresh recency
       this.lru.delete(key);
       this.lru.set(key, cached);
       return {
@@ -154,7 +234,7 @@ export class TimeSlicedAStar {
       };
     }
 
-    // 2. Guard against duplicate pending requests (Board #10 Amendment 5)
+    // 2. Guard against duplicate pending requests
     const existing = this.pendingByKey.get(key);
     if (existing !== undefined) {
       this.dedupHits++;
@@ -167,16 +247,42 @@ export class TimeSlicedAStar {
       status: 'pending',
       waypoints: [],
     };
+
+    const startBuildingId = sLayer === 0 ? grid.buildingAt[startIdx] : cavern!.buildingAt[startIdx];
+    const goalBuildingId = gLayer === 0 ? grid.buildingAt[goalIdx] : cavern!.buildingAt[goalIdx];
+
+    let allowMiasma = gLayer === 0 && grid.islandMiasma[goalIdx] >= VILLAGER_SAFE_MIASMA_MAX;
+    const startInMiasma = sLayer === 0 && grid.islandMiasma[startIdx] >= VILLAGER_SAFE_MIASMA_MAX;
+
+    // For cross-layer paths, allow crossing miasma (with standard penalty) if every discovered portal sits in shrouded ground
+    if (sLayer !== gLayer && !allowMiasma) {
+      let anyClearPortal = false;
+      for (let i = 0; i < activePortals.length; i++) {
+        if (grid.islandMiasma[activePortals[i].surfaceExitIdx] < VILLAGER_SAFE_MIASMA_MAX) {
+          anyClearPortal = true;
+          break;
+        }
+      }
+      if (!anyClearPortal) {
+        allowMiasma = true;
+      }
+    }
+
     const job: PendingPathJob = {
       key,
-      startIdx,
-      goalIdx,
-      startBuildingId: grid.buildingAt[startIdx],
-      goalBuildingId: grid.buildingAt[goalIdx],
+      startNode,
+      goalNode,
+      startLayer: sLayer,
+      goalLayer: gLayer,
+      explicitLayers,
+      startBuildingId,
+      goalBuildingId,
       navVersion: grid.navVersion,
+      cavernVersion,
       handle,
-      allowMiasma: grid.islandMiasma[goalIdx] >= VILLAGER_SAFE_MIASMA_MAX,
-      startInMiasma: grid.islandMiasma[startIdx] >= VILLAGER_SAFE_MIASMA_MAX,
+      allowMiasma,
+      startInMiasma,
+      activePortals,
       initialized: false,
     };
 
@@ -189,7 +295,11 @@ export class TimeSlicedAStar {
    * Advances pending A* searches by at most `maxNodes` node expansions.
    * Returns the exact number of nodes expanded during this slice.
    */
-  stepBudget(grid: WorldGrid, maxNodes = DEFAULT_ASTAR_BUDGET): number {
+  stepBudget(
+    grid: WorldGrid,
+    maxNodes = DEFAULT_ASTAR_BUDGET,
+    cavern?: CavernGrid,
+  ): number {
     if (maxNodes <= 0) return 0;
     let expanded = 0;
 
@@ -220,20 +330,21 @@ export class TimeSlicedAStar {
       this.closedEpoch[curr] = this.searchEpoch;
       expanded++;
 
-      if (curr === job.goalIdx) {
-        const path = this.reconstructPath(job.startIdx, job.goalIdx);
+      if (curr === job.goalNode) {
+        const path = this.reconstructPath(job);
         job.handle.waypoints = path;
         job.handle.status = 'ready';
         this.pendingByKey.delete(job.key);
 
-        if (job.navVersion === grid.navVersion) {
+        const curCavernV = cavern ? cavern.cavernVersion : 0;
+        if (job.navVersion === grid.navVersion && job.cavernVersion === curCavernV) {
           this.putLru(job.key, path.slice());
         }
         this.activeJob = null;
         continue;
       }
 
-      this.expandNeighbors(grid, job, curr);
+      this.expandNeighbors(grid, cavern, job, curr);
     }
 
     return expanded;
@@ -248,13 +359,13 @@ export class TimeSlicedAStar {
     }
 
     this.heapSize = 0;
-    const { startIdx, goalIdx } = job;
-    this.seenEpoch[startIdx] = this.searchEpoch;
-    this.gScore[startIdx] = 0;
-    this.cameFrom[startIdx] = -1;
+    const { startNode } = job;
+    this.seenEpoch[startNode] = this.searchEpoch;
+    this.gScore[startNode] = 0;
+    this.cameFrom[startNode] = -1;
 
-    const h = this.octileHeuristic(startIdx, goalIdx);
-    this.heapPush(startIdx, h);
+    const h = this.nodeHeuristic(startNode, job);
+    this.heapPush(startNode, h);
     job.initialized = true;
   }
 
@@ -270,23 +381,48 @@ export class TimeSlicedAStar {
     return maxD + OCTILE_DIAG * minD;
   }
 
-  /**
-   * Evaluates villager traversal cost for tile `idx`. Returns `< 0` if impassable.
-   * Cobble paths and friendly briar_wall gates are preferred (cost = 1).
-   * Villagers remain inside reclaimed safe territory (`islandMiasma < 0.45`) whenever possible.
-   */
-  private tileCostForVillager(
+  /** Admissible portal-aware heuristic across Surface (layer 0) and Cavern (layer 1). */
+  private nodeHeuristic(nodeId: number, job: PendingPathJob): number {
+    const nodeLayer: WorldLayer = nodeId >= this.size ? 1 : 0;
+    const nodeTile = nodeLayer === 1 ? nodeId - this.size : nodeId;
+    const goalTile = job.goalLayer === 1 ? job.goalNode - this.size : job.goalNode;
+
+    if (nodeLayer === job.goalLayer) {
+      return this.octileHeuristic(nodeTile, goalTile);
+    }
+
+    // Cross-layer: shortest admissible distance via any active discovered portal
+    let best = Infinity;
+    const portals = job.activePortals;
+    for (let i = 0; i < portals.length; i++) {
+      const p = portals[i];
+      const d =
+        nodeLayer === 0
+          ? this.octileHeuristic(nodeTile, p.surfaceExitIdx) +
+            PORTAL_TRAVERSAL_COST +
+            this.octileHeuristic(p.cavernIdx, goalTile)
+          : this.octileHeuristic(nodeTile, p.cavernIdx) +
+            PORTAL_TRAVERSAL_COST +
+            this.octileHeuristic(p.surfaceExitIdx, goalTile);
+      if (d < best) best = d;
+    }
+    return best === Infinity ? this.octileHeuristic(nodeTile, goalTile) + PORTAL_TRAVERSAL_COST : best;
+  }
+
+  private surfaceTileCostForVillager(
     grid: WorldGrid,
     job: PendingPathJob,
     idx: number,
   ): number {
-    if (!isWalkableTerrainId(grid.terrainId[idx])) return -1;
+    if (!isTraversableSurfaceTile(grid, idx)) return -1;
 
     const rawCost = grid.moveCost[idx];
-    const isGoal = idx === job.goalIdx;
+    const isGoal = job.goalLayer === 0 && idx === job.goalNode;
     const bId = grid.buildingAt[idx];
     const isOwnBuildingFootprint =
-      bId !== 0 && (bId === job.startBuildingId || bId === job.goalBuildingId);
+      bId !== 0 &&
+      ((job.startLayer === 0 && bId === job.startBuildingId) ||
+        (job.goalLayer === 0 && bId === job.goalBuildingId));
 
     if (!isGoal) {
       if (rawCost >= MOVE_COST_IMPASSABLE) return -1;
@@ -312,7 +448,6 @@ export class TimeSlicedAStar {
       return 1 + miasmaPenalty;
     }
     if (rawCost === MOVE_COST_WALL_BREACH) {
-      // Friendly briar_wall gates are freely usable by villagers
       return 1 + miasmaPenalty;
     }
     if ((isGoal || isOwnBuildingFootprint) && rawCost >= MOVE_COST_BUILDING_BREACH) {
@@ -321,73 +456,146 @@ export class TimeSlicedAStar {
     return rawCost + miasmaPenalty;
   }
 
-  private expandNeighbors(grid: WorldGrid, job: PendingPathJob, curr: number): void {
-    const { width, height } = this;
-    const cx = curr % width;
-    const cy = (curr / width) | 0;
+  private cavernTileCostForVillager(
+    cavern: CavernGrid,
+    job: PendingPathJob,
+    idx: number,
+  ): number {
+    if (!isTraversableCavernTile(cavern, idx)) return -1;
+
+    const rawCost = cavern.moveCost[idx];
+    const isGoal = job.goalLayer === 1 && this.size + idx === job.goalNode;
+    const bId = cavern.buildingAt[idx];
+    const isOwnBuildingFootprint =
+      bId !== 0 &&
+      ((job.startLayer === 1 && bId === job.startBuildingId) ||
+        (job.goalLayer === 1 && bId === job.goalBuildingId));
+
+    if (!isGoal) {
+      if (rawCost >= MOVE_COST_IMPASSABLE) return -1;
+      if (cavern.obstacleAt[idx] !== 0) return -1;
+      if (bId !== 0 && rawCost === MOVE_COST_BUILDING_BREACH && !isOwnBuildingFootprint) {
+        return -1;
+      }
+    }
+
+    if ((cavern.tileFlags[idx] & TILE_FLAG_PATH) !== 0 || rawCost === MOVE_COST_PATH) {
+      return 1;
+    }
+    if ((isGoal || isOwnBuildingFootprint) && rawCost >= MOVE_COST_BUILDING_BREACH) {
+      return 2;
+    }
+    return rawCost;
+  }
+
+  private expandNeighbors(
+    grid: WorldGrid,
+    cavern: CavernGrid | undefined,
+    job: PendingPathJob,
+    curr: number,
+  ): void {
+    const { width, height, size } = this;
+    const layer: WorldLayer = curr >= size ? 1 : 0;
+    const tileIdx = layer === 1 ? curr - size : curr;
+    const layerOffset = layer * size;
+    const cx = tileIdx % width;
+    const cy = (tileIdx / width) | 0;
     const baseG = this.gScore[curr];
 
-    const cW = cx > 0 ? this.tileCostForVillager(grid, job, curr - 1) : -1;
-    const cE = cx + 1 < width ? this.tileCostForVillager(grid, job, curr + 1) : -1;
-    const cN = cy > 0 ? this.tileCostForVillager(grid, job, curr - width) : -1;
-    const cS = cy + 1 < height ? this.tileCostForVillager(grid, job, curr + width) : -1;
+    const tileCost = (idx: number): number =>
+      layer === 0
+        ? this.surfaceTileCostForVillager(grid, job, idx)
+        : cavern
+          ? this.cavernTileCostForVillager(cavern, job, idx)
+          : -1;
 
-    if (cW > 0) this.relaxNeighbor(job, curr, curr - 1, baseG + cW);
-    if (cE > 0) this.relaxNeighbor(job, curr, curr + 1, baseG + cE);
-    if (cN > 0) this.relaxNeighbor(job, curr, curr - width, baseG + cN);
-    if (cS > 0) this.relaxNeighbor(job, curr, curr + width, baseG + cS);
+    const cW = cx > 0 ? tileCost(tileIdx - 1) : -1;
+    const cE = cx + 1 < width ? tileCost(tileIdx + 1) : -1;
+    const cN = cy > 0 ? tileCost(tileIdx - width) : -1;
+    const cS = cy + 1 < height ? tileCost(tileIdx + width) : -1;
+
+    if (cW > 0) this.relaxNeighbor(job, curr, layerOffset + tileIdx - 1, baseG + cW);
+    if (cE > 0) this.relaxNeighbor(job, curr, layerOffset + tileIdx + 1, baseG + cE);
+    if (cN > 0) this.relaxNeighbor(job, curr, layerOffset + tileIdx - width, baseG + cN);
+    if (cS > 0) this.relaxNeighbor(job, curr, layerOffset + tileIdx + width, baseG + cS);
 
     // 4 diagonals with strict no-corner-cutting guard
     if (cN > 0 && cW > 0) {
-      const nIdx = curr - width - 1;
-      const c = this.tileCostForVillager(grid, job, nIdx);
-      if (c > 0) this.relaxNeighbor(job, curr, nIdx, baseG + c * SQRT2);
+      const nTile = tileIdx - width - 1;
+      const c = tileCost(nTile);
+      if (c > 0) this.relaxNeighbor(job, curr, layerOffset + nTile, baseG + c * SQRT2);
     }
     if (cN > 0 && cE > 0) {
-      const nIdx = curr - width + 1;
-      const c = this.tileCostForVillager(grid, job, nIdx);
-      if (c > 0) this.relaxNeighbor(job, curr, nIdx, baseG + c * SQRT2);
+      const nTile = tileIdx - width + 1;
+      const c = tileCost(nTile);
+      if (c > 0) this.relaxNeighbor(job, curr, layerOffset + nTile, baseG + c * SQRT2);
     }
     if (cS > 0 && cW > 0) {
-      const nIdx = curr + width - 1;
-      const c = this.tileCostForVillager(grid, job, nIdx);
-      if (c > 0) this.relaxNeighbor(job, curr, nIdx, baseG + c * SQRT2);
+      const nTile = tileIdx + width - 1;
+      const c = tileCost(nTile);
+      if (c > 0) this.relaxNeighbor(job, curr, layerOffset + nTile, baseG + c * SQRT2);
     }
     if (cS > 0 && cE > 0) {
-      const nIdx = curr + width + 1;
-      const c = this.tileCostForVillager(grid, job, nIdx);
-      if (c > 0) this.relaxNeighbor(job, curr, nIdx, baseG + c * SQRT2);
+      const nTile = tileIdx + width + 1;
+      const c = tileCost(nTile);
+      if (c > 0) this.relaxNeighbor(job, curr, layerOffset + nTile, baseG + c * SQRT2);
+    }
+
+    // Bidirectional CavePortal edges (layer 0 <-> layer 1) for cross-layer requests
+    if (job.activePortals.length > 0 && cavern) {
+      const portals = job.activePortals;
+      for (let i = 0; i < portals.length; i++) {
+        const p = portals[i];
+        if (layer === 0 && (tileIdx === p.surfaceExitIdx || tileIdx === p.surfaceIdx)) {
+          if (isTraversableCavernTile(cavern, p.cavernIdx)) {
+            this.relaxNeighbor(job, curr, size + p.cavernIdx, baseG + PORTAL_TRAVERSAL_COST);
+          }
+        } else if (layer === 1 && tileIdx === p.cavernIdx) {
+          if (isTraversableSurfaceTile(grid, p.surfaceExitIdx)) {
+            this.relaxNeighbor(job, curr, p.surfaceExitIdx, baseG + PORTAL_TRAVERSAL_COST);
+          }
+        }
+      }
     }
   }
 
   private relaxNeighbor(
     job: PendingPathJob,
     curr: number,
-    nIdx: number,
+    nNode: number,
     tentativeG: number,
   ): void {
     const epoch = this.searchEpoch;
-    if (this.closedEpoch[nIdx] === epoch) return;
+    if (this.closedEpoch[nNode] === epoch) return;
 
-    const alreadySeen = this.seenEpoch[nIdx] === epoch;
-    if (alreadySeen && tentativeG >= this.gScore[nIdx]) return;
+    const alreadySeen = this.seenEpoch[nNode] === epoch;
+    if (alreadySeen && tentativeG >= this.gScore[nNode]) return;
 
-    this.seenEpoch[nIdx] = epoch;
-    this.gScore[nIdx] = tentativeG;
-    this.cameFrom[nIdx] = curr;
+    this.seenEpoch[nNode] = epoch;
+    this.gScore[nNode] = tentativeG;
+    this.cameFrom[nNode] = curr;
 
-    const f = tentativeG + this.octileHeuristic(nIdx, job.goalIdx);
-    this.heapPush(nIdx, f);
+    const f = tentativeG + this.nodeHeuristic(nNode, job);
+    this.heapPush(nNode, f);
   }
 
-  private reconstructPath(startIdx: number, goalIdx: number): TileCoord[] {
-    const rev: TileCoord[] = [];
-    const { width, cameFrom } = this;
-    let cur = goalIdx;
+  private reconstructPath(job: PendingPathJob): PathWaypoint[] {
+    const rev: PathWaypoint[] = [];
+    const { width, size, cameFrom } = this;
+    const includeLayer = job.explicitLayers || job.startLayer !== job.goalLayer;
+    let cur = job.goalNode;
     let guard = 0;
 
-    while (cur !== startIdx && cur !== -1 && guard <= this.size) {
-      rev.push({ tx: cur % width, ty: (cur / width) | 0 });
+    while (cur !== job.startNode && cur !== -1 && guard <= this.totalNodes) {
+      const layer: WorldLayer = cur >= size ? 1 : 0;
+      const tileIdx = layer === 1 ? cur - size : cur;
+      const tx = tileIdx % width;
+      const ty = (tileIdx / width) | 0;
+      if (includeLayer || layer === 1) {
+        rev.push({ tx, ty, layer });
+      } else {
+        rev.push({ tx, ty });
+      }
       cur = cameFrom[cur];
       guard++;
     }
@@ -396,7 +604,7 @@ export class TimeSlicedAStar {
     return rev;
   }
 
-  private putLru(key: string, waypoints: TileCoord[]): void {
+  private putLru(key: string, waypoints: PathWaypoint[]): void {
     if (this.lru.has(key)) {
       this.lru.delete(key);
     } else if (this.lru.size >= this.lruCapacity) {

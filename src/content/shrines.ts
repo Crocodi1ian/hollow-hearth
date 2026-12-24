@@ -5,11 +5,13 @@ import {
   RESOURCE_IDS,
   SHRINE_IDS,
   VILLAGER_ARCHETYPE_IDS,
+  WORLD_LAYERS,
   type BiomeId,
   type PetId,
   type ResourceCost,
   type ShrineId,
   type VillagerArchetypeId,
+  type WorldLayer,
 } from '../core/types.ts';
 
 export interface ShrineDef {
@@ -17,6 +19,7 @@ export interface ShrineDef {
   readonly label: string;
   readonly icon: string;
   readonly biomeId: BiomeId;
+  readonly layer: WorldLayer;
   readonly countsTowardSixShrines: boolean;
   readonly isFerryPier: boolean;
   readonly isLighthouseCape: boolean;
@@ -38,6 +41,7 @@ export const SHRINE_DEF_SCHEMA: SchemaValidator<ShrineDef> = s.object({
   label: s.string({ minLength: 1 }),
   icon: s.string({ minLength: 1 }),
   biomeId: s.oneOf(BIOME_IDS),
+  layer: s.oneOf(WORLD_LAYERS),
   countsTowardSixShrines: s.boolean(),
   isFerryPier: s.boolean(),
   isLighthouseCape: s.boolean(),
@@ -55,6 +59,7 @@ export const SHRINE_DEFS: readonly ShrineDef[] = [
     label: 'Hollow Hearth Stump',
     icon: '🪵',
     biomeId: 'whispering_pine_woods',
+    layer: 0,
     countsTowardSixShrines: true,
     isFerryPier: false,
     isLighthouseCape: false,
@@ -70,6 +75,7 @@ export const SHRINE_DEFS: readonly ShrineDef[] = [
     label: 'Sun-Gourd Scarecrow Shrine',
     icon: '🎃',
     biomeId: 'pumpkin_patch_hollow',
+    layer: 0,
     countsTowardSixShrines: true,
     isFerryPier: false,
     isLighthouseCape: false,
@@ -85,6 +91,7 @@ export const SHRINE_DEFS: readonly ShrineDef[] = [
     label: 'Forgotten Wishing Well',
     icon: '⛲',
     biomeId: 'misty_saltmarsh',
+    layer: 0,
     countsTowardSixShrines: true,
     isFerryPier: false,
     isLighthouseCape: false,
@@ -100,6 +107,7 @@ export const SHRINE_DEFS: readonly ShrineDef[] = [
     label: 'Ancient Runed Waystone',
     icon: '🪨',
     biomeId: 'moonlit_graveyard',
+    layer: 0,
     countsTowardSixShrines: true,
     isFerryPier: false,
     isLighthouseCape: false,
@@ -115,6 +123,7 @@ export const SHRINE_DEFS: readonly ShrineDef[] = [
     label: 'Cinder Press Arbor',
     icon: '🍎',
     biomeId: 'cinder_orchard',
+    layer: 0,
     countsTowardSixShrines: true,
     isFerryPier: false,
     isLighthouseCape: false,
@@ -130,6 +139,7 @@ export const SHRINE_DEFS: readonly ShrineDef[] = [
     label: 'Witchstone Bell-Tower',
     icon: '🔔',
     biomeId: 'obsidian_crags',
+    layer: 0,
     countsTowardSixShrines: true,
     isFerryPier: false,
     isLighthouseCape: false,
@@ -145,6 +155,7 @@ export const SHRINE_DEFS: readonly ShrineDef[] = [
     label: 'Old Ferry Pier',
     icon: '⛵',
     biomeId: 'haunted_shoals',
+    layer: 0,
     countsTowardSixShrines: false,
     isFerryPier: true,
     isLighthouseCape: false,
@@ -160,6 +171,7 @@ export const SHRINE_DEFS: readonly ShrineDef[] = [
     label: 'Sunken Lighthouse Cape',
     icon: '🗼',
     biomeId: 'haunted_shoals',
+    layer: 0,
     countsTowardSixShrines: false,
     isFerryPier: false,
     isLighthouseCape: true,
@@ -169,5 +181,21 @@ export const SHRINE_DEFS: readonly ShrineDef[] = [
     unlocksPetId: null,
     dailyBlessingLabel: 'Sweep Golden Lighthouse Beam',
     loreSummary: 'Build & light the Grand Harbor Lighthouse here to banish Ancient Miasma forever!',
+  },
+  {
+    id: 'deepheart_sanctum',
+    label: 'Deepheart Crystal Sanctum',
+    icon: '🔮',
+    biomeId: 'obsidian_crags',
+    layer: 1,
+    countsTowardSixShrines: false,
+    isFerryPier: false,
+    isLighthouseCape: false,
+    cleanseCost: { stone: 15, embers: 40, witchstone: 2 },
+    fogPushRadius: 18,
+    rescuesVillagerId: null,
+    unlocksPetId: null,
+    dailyBlessingLabel: 'Deepheart Blessing (+2 Witchstone & Storm Shield)',
+    loreSummary: 'Ancient subterranean prism monolith beneath the Obsidian Mountains that lights cavern ways and shields hearths from storm chill.',
   },
 ];

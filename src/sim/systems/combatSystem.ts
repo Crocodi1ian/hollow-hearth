@@ -1,6 +1,8 @@
 import type { ContentRegistries } from '../../content/registry.ts';
 import type { SimulationEventBus } from '../../core/events.ts';
 import {
+  AGENT_FLAG_BEACON,
+  AGENT_FLAG_BUILDING,
   AGENT_FLAG_ENEMY,
   AGENT_FLAG_VILLAGER,
   type SpatialHashGrid,
@@ -16,24 +18,27 @@ import {
   MOVE_COST_IMPASSABLE,
   MOVE_COST_NORMAL,
   TerrainId,
+  type FlowSample,
 } from '../../world/types.ts';
-import {
-  getWarmthTier,
-  type BuildingEntity,
-  type EnemyEntity,
-  type ProjectileEntity,
-  type SimState,
-} from '../state.ts';
+import { getWarmthTier } from '../state.ts';
+import type {
+  BuildingEntity,
+  EnemyEntity,
+  ProjectileEntity,
+  SimState,
+} from '../types.ts';
 import { getPetStars } from './economySystem.ts';
-import { hasUnlockedVillagerPerk } from './fogSystem.ts';
 import { spawnEnemyEntity, stepWaveSpawning } from './waveSystem.ts';
 
-// Pre-allocated zero-GC spatial query scratch buffers
+// Pre-allocated zero-GC spatial query & flow-field scratch buffers
 const ENEMY_QUERY_BUF = new Int32Array(256);
 const SPLASH_QUERY_BUF = new Int32Array(128);
 const SEP_QUERY_BUF = new Int32Array(64);
 const WATCH_QUERY_BUF = new Int32Array(32);
 const VILLAGER_QUERY_BUF = new Int32Array(32);
+const BUILDING_QUERY_BUF = new Int32Array(128);
+const BEACON_QUERY_BUF = new Int32Array(64);
+const FLOW_SCRATCH: FlowSample = { vx: 0, vy: 0, dist: 0 };
 
 const FOGBORN_ENEMY_IDS: ReadonlySet<EnemyId> = new Set<EnemyId>([
   'fog_wisp',
@@ -54,6 +59,16 @@ const PROJECTILE_COLORS: Readonly<Record<ProjectileKind, string>> = {
 const MAX_ACTIVE_ENEMIES = 160;
 const NIGHT_WATCH_MANNING_RADIUS = 3.2;
 const NIGHT_WATCH_LANTERN_RADIUS = 3.5;
+const BOSS_FOG_TRAIL_CADENCE_TICKS = 15; // Strict 4 Hz (never 60 Hz!)
+
+function hasUnlockedArchetypePerk(state: SimState, archetypeId: string): boolean {
+  for (const v of state.villagers.values()) {
+    if (v.archetypeId === archetypeId && v.perkUnlocked) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function getPipistrelleRangeMult(state: SimState, content: ContentRegistries): number {
   if (state.phase !== 'night') return 1.0;
@@ -90,23 +105,33 @@ function isEnemyInBoundsWalkable(
   if (!state.world.inBounds(tx, ty)) return false;
   if (flying) return true;
   const idx = state.world.tileIndex(tx, ty);
-  const terrain = state.world.grid.terrainId[idx];
+  const grid = state.world.grid;
+  const terrain = grid.terrainId[idx];
   if (
     terrain === TerrainId.DEEP_OCEAN ||
     terrain === TerrainId.SHALLOW_WATER ||
-    terrain === TerrainId.CLIFF_ROCK
+    terrain === TerrainId.CLIFF_ROCK ||
+    terrain === TerrainId.FRESHWATER_POND
   ) {
     return false;
   }
-  if (state.world.grid.obstacleAt[idx] !== 0 || state.world.grid.moveCost[idx] >= MOVE_COST_IMPASSABLE) {
-    return false;
-  }
-  const bId = state.world.grid.buildingAt[idx];
+
+  // Timber Footbridge allows ground enemies & villagers to cross deep streams cleanly
+  const bId = grid.buildingAt[idx];
   if (bId !== 0) {
     const b = state.buildings.get(bId);
-    if (b && !b.ruined && !content.buildings.get(b.defId).walkableTrap) {
-      return false;
+    if (b && !b.ruined) {
+      const bDef = content.buildings.get(b.defId);
+      if (bDef.isBridge) return true;
+      if (!bDef.walkableTrap) return false;
     }
+  }
+
+  if (terrain === TerrainId.FRESHWATER_STREAM && grid.waterDepth[idx] >= 0.25) {
+    return false;
+  }
+  if (grid.obstacleAt[idx] !== 0 || grid.moveCost[idx] >= MOVE_COST_IMPASSABLE) {
+    return false;
   }
   return true;
 }
@@ -139,6 +164,7 @@ function spawnProjectile(
   const proj: ProjectileEntity = {
     id,
     kind,
+    layer: 0,
     x,
     y,
     prevX: x,
@@ -222,6 +248,7 @@ function killEnemy(
   const dropId = state.nextEntityId++;
   state.drops.set(dropId, {
     id: dropId,
+    layer: 0,
     x: enemy.x,
     y: enemy.y,
     embers,
@@ -270,7 +297,7 @@ export function damageBuilding(
           const px = building.tx + dx;
           const py = building.ty + dy;
           if (state.world.inBounds(px, py)) {
-            state.world.updateMoveCostAt(px, py, MOVE_COST_NORMAL);
+            state.world.updateMoveCostOnLayer(px, py, building.layer, MOVE_COST_NORMAL);
           }
         }
       }
@@ -305,10 +332,11 @@ function checkNightWatchManning(
     NIGHT_WATCH_MANNING_RADIUS,
     AGENT_FLAG_VILLAGER,
     WATCH_QUERY_BUF,
+    0,
   );
   for (let i = 0; i < count; i++) {
     const v = state.villagers.get(WATCH_QUERY_BUF[i]);
-    if (v && v.jobId === 'night_watch' && !v.indoors && v.spookedTimer <= 0) {
+    if (v && v.layer === 0 && v.jobId === 'night_watch' && !v.indoors && v.spookedTimer <= 0) {
       return true;
     }
   }
@@ -318,18 +346,39 @@ function checkNightWatchManning(
 function getNearbyBeaconDamageMult(
   state: SimState,
   content: ContentRegistries,
+  spatialHash: SpatialHashGrid,
   bx: number,
   by: number,
 ): number {
   let mult = 1.0;
+
+  if (spatialHash.count > 0) {
+    const count = spatialHash.queryRadius(bx, by, 6.5, AGENT_FLAG_BEACON, BEACON_QUERY_BUF, 0);
+    for (let i = 0; i < count; i++) {
+      const b = state.buildings.get(BEACON_QUERY_BUF[i]);
+      if (!b || b.ruined || b.layer !== 0 || b.constructionProgress < 1) continue;
+      if (b.defId === 'cabin_hearth') continue;
+      const dx = b.tx + b.width * 0.5 - bx;
+      const dy = b.ty + b.height * 0.5 - by;
+      if (dx * dx + dy * dy <= 36) {
+        if (b.overbright || b.crystalLensInstalled || state.buffs.incenseNightsLeft > 0) {
+          mult = Math.max(mult, 1.15);
+        } else if (b.defId === 'hearth_beacon' && b.level > 1) {
+          mult = Math.max(mult, 1.1);
+        }
+      }
+    }
+    return mult;
+  }
+
   for (const b of state.buildings.values()) {
-    if (b.ruined || b.constructionProgress < 1) continue;
+    if (b.ruined || b.layer !== 0 || b.constructionProgress < 1) continue;
     const def = content.buildings.get(b.defId);
     if (!def.isFogAnchor || b.defId === 'cabin_hearth') continue;
     const dx = b.tx + b.width * 0.5 - bx;
     const dy = b.ty + b.height * 0.5 - by;
     if (dx * dx + dy * dy <= 36) {
-      if (b.overbright || state.buffs.incenseNightsLeft > 0) {
+      if (b.overbright || b.crystalLensInstalled || state.buffs.incenseNightsLeft > 0) {
         mult = Math.max(mult, 1.15);
       } else if (b.defId === 'hearth_beacon' && b.level > 1) {
         mult = Math.max(mult, 1.1);
@@ -357,7 +406,7 @@ function selectTowerTarget(
     const eId = ENEMY_QUERY_BUF[i];
     if (eId === excludeId) continue;
     const e = state.enemies.get(eId);
-    if (!e || e.hp <= 0) continue;
+    if (!e || e.hp <= 0 || e.layer !== 0) continue;
     if (e.flying && !antiAir) continue;
     if (e.stealthed && !stripsShroud) continue;
 
@@ -404,7 +453,7 @@ function stepNightWatchAndPetAuras(
 ): void {
   // Night Watch storm-lantern sweep slows nearby enemies & T2 Watchpost reveals stealth
   for (const v of state.villagers.values()) {
-    if (v.jobId !== 'night_watch' || v.indoors || v.spookedTimer > 0) continue;
+    if (v.jobId !== 'night_watch' || v.indoors || v.layer !== 0 || v.spookedTimer > 0) continue;
     const wp = v.workplaceId ? state.buildings.get(v.workplaceId) : null;
     const revealsStealth = wp !== null && wp !== undefined && !wp.ruined && wp.level >= 2;
 
@@ -414,6 +463,7 @@ function stepNightWatchAndPetAuras(
       NIGHT_WATCH_LANTERN_RADIUS,
       AGENT_FLAG_ENEMY,
       ENEMY_QUERY_BUF,
+      0,
     );
     for (let i = 0; i < hitCount; i++) {
       const e = state.enemies.get(ENEMY_QUERY_BUF[i]);
@@ -428,7 +478,7 @@ function stepNightWatchAndPetAuras(
 
   // Wisp the Ghost Pup spectral aura slows nearby enemies & exposes stealthed Bog Wraiths
   const wisp = state.pets.get('wisp_pup');
-  if (wisp && wisp.adopted) {
+  if (wisp && wisp.adopted && wisp.layer === 0) {
     const slowFactor = getWispSlowFactor(state, content);
     const hitCount = spatialHash.queryRadius(
       wisp.x,
@@ -436,6 +486,7 @@ function stepNightWatchAndPetAuras(
       5.0,
       AGENT_FLAG_ENEMY,
       ENEMY_QUERY_BUF,
+      0,
     );
     for (let i = 0; i < hitCount; i++) {
       const e = state.enemies.get(ENEMY_QUERY_BUF[i]);
@@ -459,8 +510,8 @@ function stepTowersAndTraps(
   const isToasty = getWarmthTier(state.cabinWarmth) === 'toasty';
   const baseWarmthRateMult = isToasty ? 1.15 : 1.0;
   const pipistrelleRangeMult = getPipistrelleRangeMult(state, content);
-  const hasCorvusPerk = hasUnlockedVillagerPerk(state, 'corvus_watch');
-  const hasTobyPerk = hasUnlockedVillagerPerk(state, 'toby_wick');
+  const hasCorvusPerk = hasUnlockedArchetypePerk(state, 'corvus_watch');
+  const hasTobyPerk = hasUnlockedArchetypePerk(state, 'toby_wick');
 
   for (const b of state.buildings.values()) {
     if (b.pulseTimer > 0) {
@@ -470,7 +521,7 @@ function stepTowersAndTraps(
       b.cooldown = Math.max(0, b.cooldown - dt);
     }
 
-    if (b.ruined || b.constructionProgress < 1) continue;
+    if (b.ruined || b.layer !== 0 || b.constructionProgress < 1) continue;
 
     const bx = b.tx + b.width * 0.5;
     const by = b.ty + b.height * 0.5;
@@ -480,13 +531,14 @@ function stepTowersAndTraps(
       if (state.cabinWardCooldown <= 0 && state.enemies.size > 0) {
         const tierIdx = Math.min(content.cabinTiers.length - 1, Math.max(0, b.level - 1));
         const tier = content.cabinTiers[tierIdx];
-        const wardRange = 5.5 + (b.level - 1) * 0.5;
+        const wardRange = 5.5 + (b.level - 1) * 0.5 + (b.crystalLensInstalled ? 1.5 : 0);
         const count = spatialHash.queryRadius(
           bx,
           by,
           wardRange,
           AGENT_FLAG_ENEMY,
           ENEMY_QUERY_BUF,
+          0,
         );
         const target = selectTowerTarget(state, content, b, bx, by, count, true, true);
         if (target) {
@@ -541,17 +593,18 @@ function stepTowersAndTraps(
             ? 0.6
             : 0.4
         : 0;
+    const lensRangeBonus = b.crystalLensInstalled ? 1.5 : 0;
     const corvusRangeMult = manned && hasCorvusPerk ? 1.15 : 1.0;
     const effectiveRange =
-      (combat.range + levelRangeBonus) * pipistrelleRangeMult * corvusRangeMult;
-    const beaconDmgMult = getNearbyBeaconDamageMult(state, content, bx, by);
+      (combat.range + levelRangeBonus + lensRangeBonus) * pipistrelleRangeMult * corvusRangeMult;
+    const beaconDmgMult = getNearbyBeaconDamageMult(state, content, spatialHash, bx, by);
     const effectiveDamage =
       combat.damage * (b.level > 1 ? 1.35 : 1.0) * beaconDmgMult;
     const effectiveCooldown = combat.cooldown / fireRateMult;
 
     const count =
       state.enemies.size > 0
-        ? spatialHash.queryRadius(bx, by, effectiveRange, AGENT_FLAG_ENEMY, ENEMY_QUERY_BUF)
+        ? spatialHash.queryRadius(bx, by, effectiveRange, AGENT_FLAG_ENEMY, ENEMY_QUERY_BUF, 0)
         : 0;
     if (count === 0 && b.defId !== 'salt_bell_ward') continue;
 
@@ -661,17 +714,27 @@ function stepTowersAndTraps(
             }
           }
           if (fogRepelled) {
-            grid.fogVersion++;
+            grid.seaFogVersion++;
           }
         }
       }
 
       if (hitAny || fogRepelled) {
-        // T2 Resonant Carillon heals nearby damaged fences
+        // T2 Resonant Carillon heals nearby damaged fences via O(1) spatial query
         if (b.level > 1) {
-          for (const ally of state.buildings.values()) {
-            if (ally.ruined || ally.hp >= ally.maxHp) continue;
-            if (ally.defId !== 'briar_wall') continue;
+          const nearWalls = spatialHash.queryRadius(
+            bx,
+            by,
+            4.0,
+            AGENT_FLAG_BUILDING,
+            BUILDING_QUERY_BUF,
+            0,
+          );
+          for (let i = 0; i < nearWalls; i++) {
+            const ally = state.buildings.get(BUILDING_QUERY_BUF[i]);
+            if (!ally || ally.ruined || ally.hp >= ally.maxHp || ally.defId !== 'briar_wall') {
+              continue;
+            }
             const ddx = ally.tx + 0.5 - bx;
             const ddy = ally.ty + 0.5 - by;
             if (ddx * ddx + ddy * ddy <= 12.25) {
@@ -883,6 +946,7 @@ function stepProjectiles(
           p.splashRadius,
           AGENT_FLAG_ENEMY,
           SPLASH_QUERY_BUF,
+          0,
         );
         for (let i = 0; i < hitCount; i++) {
           const e = state.enemies.get(SPLASH_QUERY_BUF[i]);
@@ -899,6 +963,7 @@ function stepProjectiles(
             0.9,
             AGENT_FLAG_ENEMY,
             SPLASH_QUERY_BUF,
+            0,
           );
           if (nearCount > 0) {
             hitEnemy = state.enemies.get(SPLASH_QUERY_BUF[0]);
@@ -927,9 +992,14 @@ function stepProjectiles(
   }
 }
 
-function findNearestAttackableBuilding(
+/**
+ * O(1) spatial-hash local building lookup eliminating 60 Hz O(E x B) full building scans!
+ * Pads query radius by +2.5 tiles to account for up-to-3x3 building centers vs edges.
+ */
+function findNearestAttackableBuildingSpatial(
   state: SimState,
   content: ContentRegistries,
+  spatialHash: SpatialHashGrid,
   wx: number,
   wy: number,
   maxRange: number,
@@ -939,10 +1009,10 @@ function findNearestAttackableBuilding(
   let best: BuildingEntity | null = null;
   let bestScore = Infinity;
 
-  for (const b of state.buildings.values()) {
-    if (b.ruined) continue;
+  const evaluate = (b: BuildingEntity): void => {
+    if (b.ruined || b.layer !== 0) return;
     const def = content.buildings.get(b.defId);
-    if (def.isPathFlag || def.walkableTrap) continue;
+    if (def.isPathFlag || def.walkableTrap || def.isBridge) return;
 
     if (
       flyerPriorityOnly &&
@@ -951,11 +1021,11 @@ function findNearestAttackableBuilding(
       b.defId !== 'lantern_spire' &&
       def.combat === null
     ) {
-      continue;
+      return;
     }
 
     const dist = distToBuildingEdge(wx, wy, b);
-    if (dist > maxRange) continue;
+    if (dist > maxRange) return;
 
     let bias = 0;
     if (preferPriority === 'beacon' && (b.defId === 'hearth_beacon' || b.defId === 'lantern_spire')) {
@@ -971,8 +1041,50 @@ function findNearestAttackableBuilding(
       bestScore = score;
       best = b;
     }
+  };
+
+  if (spatialHash.count > 0) {
+    const count = spatialHash.queryRadius(
+      wx,
+      wy,
+      maxRange + 2.5,
+      AGENT_FLAG_BUILDING,
+      BUILDING_QUERY_BUF,
+      0,
+    );
+    for (let i = 0; i < count; i++) {
+      const b = state.buildings.get(BUILDING_QUERY_BUF[i]);
+      if (b) evaluate(b);
+    }
+    return best;
   }
 
+  for (const b of state.buildings.values()) {
+    evaluate(b);
+  }
+  return best;
+}
+
+function findFlyerSteeringTarget(
+  flyerTargets: readonly BuildingEntity[],
+  wx: number,
+  wy: number,
+): BuildingEntity | null {
+  let best: BuildingEntity | null = null;
+  let bestScore = Infinity;
+
+  for (let i = 0; i < flyerTargets.length; i++) {
+    const b = flyerTargets[i];
+    if (b.ruined) continue;
+    const dist = distToBuildingEdge(wx, wy, b);
+    const bias =
+      b.defId === 'hearth_beacon' || b.defId === 'lantern_spire' ? -6 : 0;
+    const score = dist + bias;
+    if (score < bestScore) {
+      bestScore = score;
+      best = b;
+    }
+  }
   return best;
 }
 
@@ -989,6 +1101,7 @@ function spookNearbyVillagers(
     2.6,
     AGENT_FLAG_VILLAGER,
     VILLAGER_QUERY_BUF,
+    0,
   );
   if (count === 0) return;
 
@@ -998,7 +1111,7 @@ function spookNearbyVillagers(
 
   for (let i = 0; i < count; i++) {
     const v = state.villagers.get(VILLAGER_QUERY_BUF[i]);
-    if (!v || v.indoors || v.spookedTimer > 0) continue;
+    if (!v || v.layer !== 0 || v.indoors || v.spookedTimer > 0) continue;
 
     // 5-Heart Hearthkin immunity
     if (v.playerFriendship >= 500) continue;
@@ -1050,6 +1163,10 @@ function spookNearbyVillagers(
   }
 }
 
+/**
+ * Throttled strictly to 4 Hz (called only when state.tick % 15 === 0).
+ * Bumps ONLY `grid.seaFogVersion` (never `miasmaVersion`!).
+ */
 function depositBossSeaFogTrail(state: SimState, wx: number, wy: number): void {
   const grid = state.world.grid;
   const cx = Math.floor(wx);
@@ -1076,7 +1193,7 @@ function depositBossSeaFogTrail(state: SimState, wx: number, wy: number): void {
     }
   }
   if (changed) {
-    grid.fogVersion++;
+    grid.seaFogVersion++;
   }
 }
 
@@ -1094,11 +1211,38 @@ function stepEnemies(
   const cabinY = cabin ? cabin.ty + cabin.height * 0.5 : state.world.cabinAnchor.ty + 1.5;
 
   const incenseSlowMult = state.buffs.incenseNightsLeft > 0 ? 0.85 : 1.0;
-  const hasFionaPerk = hasUnlockedVillagerPerk(state, 'fiona_tide');
+  const hasFionaPerk = hasUnlockedArchetypePerk(state, 'fiona_tide');
   const grid = state.world.grid;
+  const runBossFogTrailTick = state.tick % BOSS_FOG_TRAIL_CADENCE_TICKS === 0;
 
   // Snapshot IDs so summoning Fog Wisps or thorn-death does not disturb iteration
   const enemyIds = Array.from(state.enemies.keys());
+
+  // Build flyer priority target list ONCE per tick (only if any flyer exists) instead of O(E x B)!
+  let hasAnyFlyer = false;
+  for (let i = 0; i < enemyIds.length; i++) {
+    if (state.enemies.get(enemyIds[i])?.flying) {
+      hasAnyFlyer = true;
+      break;
+    }
+  }
+  let flyerTargets: BuildingEntity[] | null = null;
+  if (hasAnyFlyer) {
+    flyerTargets = [];
+    for (const b of state.buildings.values()) {
+      if (b.ruined || b.layer !== 0) continue;
+      const bDef = content.buildings.get(b.defId);
+      if (
+        b.defId === 'cabin_hearth' ||
+        b.defId === 'hearth_beacon' ||
+        b.defId === 'lantern_spire' ||
+        (bDef.combat !== null && !bDef.walkableTrap)
+      ) {
+        flyerTargets.push(b);
+      }
+    }
+  }
+
   const pendingSummons: Array<{
     defId: EnemyId;
     wx: number;
@@ -1132,9 +1276,11 @@ function stepEnemies(
 
     const def = content.enemies.get(e.defId);
 
-    // Boss trailing live Sea-Fog & periodic Fog Wisp summoning
+    // Boss trailing live Sea-Fog (strictly 4 Hz!) & periodic Fog Wisp summoning
     if (def.isBoss) {
-      depositBossSeaFogTrail(state, e.x, e.y);
+      if (runBossFogTrailTick) {
+        depositBossSeaFogTrail(state, e.x, e.y);
+      }
       if (def.summonsDefId && def.summonCooldown > 0) {
         e.summonTimer -= dt;
         if (e.summonTimer <= 0) {
@@ -1161,10 +1307,10 @@ function stepEnemies(
       }
     }
 
-    // Spook nearby exposed villagers (zero-death safe retreat)
+    // Spook nearby exposed surface villagers (zero-death safe retreat)
     spookNearbyVillagers(state, content, bus, spatialHash, e);
 
-    // Check melee or ranged building attack target
+    // O(1) spatial lookup for melee or ranged attackable building in reach
     const attackReach = Math.max(1.15, def.rangedAttackRange);
     const preferPriority: 'any' | 'beacon' | 'fence_or_beacon' =
       e.defId === 'dread_lantern'
@@ -1172,9 +1318,10 @@ function stepEnemies(
         : e.defId === 'cinder_imp'
           ? 'fence_or_beacon'
           : 'any';
-    const attackTarget = findNearestAttackableBuilding(
+    const attackTarget = findNearestAttackableBuildingSpatial(
       state,
       content,
+      spatialHash,
       e.x,
       e.y,
       attackReach,
@@ -1223,13 +1370,14 @@ function stepEnemies(
       continue;
     }
 
-    // Steering: Flow-Field for ground enemies, direct beacon/tower/cabin steering for flyers
+    // Steering: Zero-alloc Flow-Field for ground enemies, direct beacon/tower/cabin steering for flyers
     let steerX = 0;
     let steerY = 0;
+    let mistPhase = false;
 
     if (e.flying) {
       const flyTarget =
-        findNearestAttackableBuilding(state, content, e.x, e.y, 128, 'beacon', true) ?? cabin;
+        (flyerTargets ? findFlyerSteeringTarget(flyerTargets, e.x, e.y) : null) ?? cabin;
       const tx = flyTarget ? flyTarget.tx + flyTarget.width * 0.5 : cabinX;
       const ty = flyTarget ? flyTarget.ty + flyTarget.height * 0.5 : cabinY;
       const dx = tx - e.x;
@@ -1240,13 +1388,26 @@ function stepEnemies(
         steerY = dy / dist;
       }
     } else {
-      const flow = state.world.sampleFlow(e.x, e.y);
-      steerX = flow.vx;
-      steerY = flow.vy;
+      state.world.sampleFlowInto(e.x, e.y, FLOW_SCRATCH);
+      steerX = FLOW_SCRATCH.vx;
+      steerY = FLOW_SCRATCH.vy;
+      // Belt-and-suspenders: if a ground enemy is ever stranded on an unreachable coastal pocket
+      // (FLOW_INF), let it drift through sea-mist back onto flow-connected land so night never stalls!
+      if (FLOW_SCRATCH.dist >= 0x3ffffff0) {
+        mistPhase = true;
+      }
 
-      // Cinder Imp eagerly detours toward nearby fence or beacon
+      // Cinder Imp eagerly detours toward nearby fence or beacon via O(1) spatial query
       if (e.defId === 'cinder_imp') {
-        const nearby = findNearestAttackableBuilding(state, content, e.x, e.y, 3.8, 'fence_or_beacon');
+        const nearby = findNearestAttackableBuildingSpatial(
+          state,
+          content,
+          spatialHash,
+          e.x,
+          e.y,
+          3.8,
+          'fence_or_beacon',
+        );
         if (nearby) {
           const dx = nearby.tx + nearby.width * 0.5 - e.x;
           const dy = nearby.ty + nearby.height * 0.5 - e.y;
@@ -1278,6 +1439,7 @@ function stepEnemies(
       0.85,
       AGENT_FLAG_ENEMY,
       SEP_QUERY_BUF,
+      0,
     );
     for (let i = 0; i < nearCount; i++) {
       const otherId = SEP_QUERY_BUF[i];
@@ -1309,17 +1471,18 @@ function stepEnemies(
         }
       }
 
-      const effSpeed = e.speed * (1 - e.slowFactor) * incenseSlowMult * shoalsMult;
+      const effSpeed = e.speed * (1 - e.slowFactor) * incenseSlowMult * shoalsMult * (mistPhase ? 0.65 : 1.0);
       const stepDist = effSpeed * dt;
       const nx = e.x + (vx / vLen) * stepDist;
       const ny = e.y + (vy / vLen) * stepDist;
+      const bypassBlocks = e.flying || mistPhase;
 
-      if (isEnemyInBoundsWalkable(state, content, nx, ny, e.flying)) {
+      if (isEnemyInBoundsWalkable(state, content, nx, ny, bypassBlocks)) {
         e.x = nx;
         e.y = ny;
-      } else if (isEnemyInBoundsWalkable(state, content, nx, e.y, e.flying)) {
+      } else if (isEnemyInBoundsWalkable(state, content, nx, e.y, bypassBlocks)) {
         e.x = nx;
-      } else if (isEnemyInBoundsWalkable(state, content, e.x, ny, e.flying)) {
+      } else if (isEnemyInBoundsWalkable(state, content, e.x, ny, bypassBlocks)) {
         e.y = ny;
       }
 
@@ -1332,7 +1495,7 @@ function stepEnemies(
     }
   }
 
-  // Materialize boss summons safely onto walkable tiles (never ocean/cliff/buildings)
+  // Materialize boss summons safely onto walkable surface land (never ocean/cliff/buildings)
   for (let i = 0; i < pendingSummons.length; i++) {
     const s = pendingSummons[i];
     const summonDef = content.enemies.get(s.defId);
@@ -1375,13 +1538,13 @@ function stepDrops(state: SimState, bus: SimulationEventBus, dt: number): void {
   for (const drop of state.drops.values()) {
     drop.age += dt;
 
-    // Magnetic pull toward Cabin or adopted pets / active villagers
+    // Magnetic pull toward Cabin or adopted surface pets
     let magnetX = cabinX;
     let magnetY = cabinY;
     let bestDist = Math.hypot(cabinX - drop.x, cabinY - drop.y);
 
     for (const pet of state.pets.values()) {
-      if (!pet.adopted) continue;
+      if (!pet.adopted || pet.layer !== drop.layer) continue;
       const d = Math.hypot(pet.x - drop.x, pet.y - drop.y);
       if (d < bestDist) {
         bestDist = d;
@@ -1432,6 +1595,7 @@ function stepDrops(state: SimState, bus: SimulationEventBus, dt: number): void {
 
 /**
  * 60 Hz combat, projectile, enemy steering, tower targeting, and drop magnetism step.
+ * Enemies and combat remain strictly on layer = 0 (subterranean caverns stay safe sanctuaries).
  */
 export function stepCombat(
   state: SimState,
@@ -1597,6 +1761,5 @@ export function collectDropsNear(
     stone,
     witchstone,
   });
-
   return { ok: true, reason: 'ok' };
 }

@@ -74,6 +74,8 @@ export const OBSTACLE_DEFS: readonly ObstacleDef[] = [
   { kind: 'bramble_patch', label: 'Briar Bramble', maxHp: 1, drops: { timber: 2, embers: 3 } },
   { kind: 'witchstone_vein', label: 'Witchstone Geode', maxHp: 4, drops: { stone: 3, witchstone: 2 } },
   { kind: 'driftwood_pile', label: 'Salt Driftwood', maxHp: 2, drops: { timber: 4, sea_salt: 1 } },
+  { kind: 'stalagmite', label: 'Basalt Stalagmite', maxHp: 3, drops: { stone: 4 } },
+  { kind: 'glowcap_cluster', label: 'Wild Glowcap Cluster', maxHp: 1, drops: { glowcap_mushroom: 2, embers: 6 } },
 ];
 
 export const RECLAMATION_TIERS: readonly ReclamationTierDef[] = [

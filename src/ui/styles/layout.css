@@ -1,216 +1,205 @@
-/* Fullscreen viewport shell, canvas stage, and HUD pointer passthrough */
+@layer layout {
+  .hh-shell {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    height: 100dvh;
+    overflow: hidden;
+    background: var(--bg-void);
+    font-size: calc(var(--text-sm) * var(--ui-scale));
+  }
 
-.hh-shell {
-  position: relative;
-  width: 100%;
-  height: 100%;
-  overflow: hidden;
-  background: var(--bg-void);
-  isolation: isolate;
-}
+  .hh-stage {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    overflow: hidden;
+  }
 
-.hh-stage {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  overflow: hidden;
-  background: var(--bg-void);
-  touch-action: none;
-  z-index: 1;
-}
+  .game-canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+    cursor: grab;
+  }
 
-.game-canvas {
-  display: block;
-  width: 100%;
-  height: 100%;
-  touch-action: none;
-}
+  .game-canvas:active {
+    cursor: grabbing;
+  }
 
-.hh-hud-layer {
-  position: absolute;
-  inset: 0;
-  z-index: 10;
-  pointer-events: none;
-  transition: opacity 0.22s ease;
-}
+  .hh-hud-layer {
+    position: absolute;
+    inset: 0;
+    z-index: 10;
+    pointer-events: none;
+    transition: opacity 0.2s ease;
+  }
 
-.hh-hud-layer > * {
-  pointer-events: none;
-}
+  .hh-shell.is-title-active .hh-hud-layer,
+  .hh-shell.is-photo-mode .hh-hud-layer {
+    opacity: 0;
+    pointer-events: none;
+    visibility: hidden;
+  }
 
-.hh-pod,
-.hh-interactive {
-  pointer-events: auto;
-}
+  .hh-shell.hud-minimal .hh-status-row,
+  .hh-shell.hud-minimal .hh-onboarding-pill,
+  .hh-shell.hud-minimal .hh-minimap-card {
+    opacity: 0.25;
+  }
 
-.hh-glass {
-  background: var(--glass-bg);
-  border: 1px solid var(--border-amber);
-  box-shadow: var(--shadow-pod);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-}
+  .hh-interactive {
+    pointer-events: auto;
+  }
 
-/* HUD Opacity & Photo Mode */
-.hh-shell.hud-minimal .hh-hud-layer .hh-pod {
-  opacity: 0.76;
-  transition: opacity 0.18s ease;
-}
+  .is-hidden {
+    display: none !important;
+  }
 
-.hh-shell.hud-minimal .hh-hud-layer .hh-pod:hover,
-.hh-shell.hud-minimal .hh-hud-layer .hh-pod:focus-within {
-  opacity: 1;
-}
+  .hh-sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+  }
 
-.hh-shell.is-photo-mode .hh-hud-layer {
-  opacity: 0;
-  pointer-events: none;
-}
+  .hh-num {
+    font-variant-numeric: tabular-nums;
+  }
 
-.hh-shell.is-photo-mode .hh-hud-layer .hh-pod,
-.hh-shell.is-photo-mode .hh-hud-layer .hh-interactive {
-  pointer-events: none;
-}
-
-.hh-photo-exit {
-  position: absolute;
-  bottom: max(calc(16px * var(--ui-scale)), var(--safe-bottom));
-  right: max(var(--hud-inset-x), var(--safe-right));
-  z-index: 35;
-  min-height: calc(44px * var(--ui-scale));
-  padding: 0 calc(14px * var(--ui-scale));
-  border-radius: 999px;
-  font-size: calc(13px * var(--ui-scale));
-  font-weight: 800;
-  color: var(--gold-bright);
-  transition: transform 0.14s ease, border-color 0.18s ease;
-}
-
-.hh-photo-exit:hover {
-  border-color: var(--gold);
-  transform: translateY(-1px);
-}
-
-/* Shared Cozy Buttons */
-.hh-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: calc(6px * var(--ui-scale));
-  min-height: calc(44px * var(--ui-scale));
-  padding: calc(7px * var(--ui-scale)) calc(14px * var(--ui-scale));
-  border-radius: calc(12px * var(--ui-scale));
-  font-size: calc(13px * var(--ui-scale));
-  font-weight: 800;
-  line-height: 1.15;
-  text-align: center;
-  transition: transform 0.12s ease, border-color 0.18s ease, background-color 0.18s ease, box-shadow 0.18s ease;
-}
-
-.hh-btn:active:not(:disabled) {
-  transform: scale(0.97);
-}
-
-.hh-btn--sm {
-  min-height: calc(36px * var(--ui-scale));
-  padding: calc(5px * var(--ui-scale)) calc(10px * var(--ui-scale));
-  font-size: calc(11.5px * var(--ui-scale));
-  border-radius: calc(10px * var(--ui-scale));
-}
-
-.hh-btn--primary {
-  background: linear-gradient(180deg, rgba(255, 207, 108, 0.94) 0%, rgba(235, 134, 54, 0.95) 100%);
-  color: #211006;
-  border: 1px solid rgba(255, 236, 188, 0.85);
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.36);
-}
-
-.hh-btn--primary:hover:not(:disabled) {
-  box-shadow: 0 8px 22px rgba(255, 146, 62, 0.32);
-}
-
-.hh-btn--secondary {
-  background: rgba(34, 25, 56, 0.92);
-  color: var(--parchment);
-  border: 1px solid var(--border-amber);
-}
-
-.hh-btn--secondary:hover:not(:disabled) {
-  border-color: var(--border-amber-strong);
-  background: rgba(48, 35, 76, 0.96);
-}
-
-.hh-btn--danger {
-  background: linear-gradient(180deg, rgba(255, 118, 92, 0.86) 0%, rgba(196, 52, 46, 0.92) 100%);
-  color: #fff3eb;
-  border: 1px solid #ffb3a3;
-}
-
-.hh-btn--ghost-danger {
-  background: rgba(196, 52, 46, 0.14);
-  color: #ffb8ad;
-  border: 1px solid rgba(255, 107, 107, 0.42);
-}
-
-.hh-btn--ghost-danger:hover:not(:disabled) {
-  background: rgba(196, 52, 46, 0.28);
-  border-color: rgba(255, 138, 122, 0.72);
-}
-
-.hh-btn-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: calc(6px * var(--ui-scale));
-}
-
-.hh-btn-row > .hh-btn {
-  flex: 1 1 auto;
-}
-
-/* Desktop-only keycap badge (auto-hidden when touch is active) */
-.hh-kbd {
-  display: none;
-}
-
-@media (hover: hover) and (pointer: fine) and (min-width: 900px) and (min-height: 560px) {
-  .hh-kbd {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-width: calc(16px * var(--ui-scale));
-    height: calc(16px * var(--ui-scale));
-    padding: 0 calc(4px * var(--ui-scale));
-    border-radius: 4px;
-    background: rgba(12, 9, 24, 0.9);
-    border: 1px solid rgba(246, 183, 86, 0.36);
-    color: var(--gold-bright);
-    font-size: calc(9.5px * var(--ui-scale));
-    font-weight: 800;
-    line-height: 1;
+  /* ── TOP BAR 3-COLUMN NON-OVERLAPPING ERGONOMIC FLEX ──────────────────── */
+  .hh-topbar {
+    position: absolute;
+    top: max(8px, var(--safe-top));
+    left: max(var(--hud-inset-x), var(--safe-left));
+    right: max(var(--hud-inset-x), var(--safe-right));
+    z-index: 20;
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
     pointer-events: none;
   }
 
-  .hh-shell.is-touch-input .hh-kbd {
-    display: none;
+  .hh-top-left {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 5px;
+    min-width: 0;
+    pointer-events: none;
   }
-}
 
-/* Reduced Motion */
-.hh-shell.is-reduced-motion *,
-.hh-shell.is-reduced-motion *::before,
-.hh-shell.is-reduced-motion *::after {
-  animation-duration: 0.01ms !important;
-  animation-iteration-count: 1 !important;
-  transition-duration: 0.01ms !important;
-}
+  .hh-top-center {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    flex-shrink: 0;
+    pointer-events: none;
+  }
 
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+  .hh-top-right {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 6px;
+    flex-shrink: 0;
+    pointer-events: none;
+  }
+
+  /* ── BOTTOM DOCK AREA ─────────────────────────────────────────────────── */
+  .hh-dock-wrap {
+    position: absolute;
+    left: 50%;
+    bottom: max(8px, var(--safe-bottom));
+    transform: translateX(-50%);
+    z-index: 22;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 5px;
+    max-width: min(736px, calc(100vw - var(--hud-inset-x) * 2 - 24px));
+    pointer-events: none;
+  }
+
+  .hh-shell.has-open-drawer .hh-dock-wrap {
+    left: calc(50% - min(180px, 16vw));
+  }
+
+  /* ── RIGHT-HAND SIDE DRAWER (DESKTOP) ─────────────────────────────────── */
+  .hh-drawer {
+    position: absolute;
+    top: calc(max(8px, var(--safe-top)) + 48px);
+    right: max(var(--hud-inset-x), var(--safe-right));
+    bottom: max(10px, var(--safe-bottom));
+    width: min(var(--drawer-width), calc(100vw - 24px));
+    z-index: 30;
+    display: flex;
+    flex-direction: column;
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+    container-type: inline-size;
+    container-name: drawer;
+  }
+
+  .hh-drawer-body {
+    flex: 1;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 12px 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  /* ── TOAST SAFE RAIL (BOTTOM-LEFT, NEVER COVERS CENTER CABIN OR DOCK!) ── */
+  .hh-toast-rail {
+    position: absolute;
+    left: max(var(--hud-inset-x), var(--safe-left));
+    bottom: max(12px, var(--safe-bottom));
+    z-index: 35;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-width: min(296px, 23vw);
+    pointer-events: none;
+  }
+
+  /* ── DIEGETIC WORLD CALLOUTS & THREAT CHEVRONS ───────────────────────── */
+  .hh-world-callouts,
+  .hh-threat-layer {
+    position: absolute;
+    inset: 0;
+    z-index: 12;
+    pointer-events: none;
+    overflow: hidden;
+  }
+
+  .hh-callout,
+  .hh-threat-chevron,
+  .hh-cursor-chip {
+    position: fixed;
+    top: 0;
+    left: 0;
+    will-change: transform;
+  }
+
+  /* ── PHOTO MODE EXIT BUTTON ───────────────────────────────────────────── */
+  .hh-photo-exit {
+    position: absolute;
+    top: max(16px, var(--safe-top));
+    right: max(16px, var(--safe-right));
+    z-index: 60;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 16px;
+    border-radius: var(--radius-pill);
+    font-weight: 600;
+    cursor: pointer;
   }
 }

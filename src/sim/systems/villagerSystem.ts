@@ -1,6 +1,11 @@
-import { PROCEDURAL_FIRST_NAMES, PROCEDURAL_LAST_NAMES } from '../../content/villagers.ts';
 import type { ContentRegistries } from '../../content/registry.ts';
+import { PROCEDURAL_FIRST_NAMES, PROCEDURAL_LAST_NAMES } from '../../content/villagers.ts';
 import type { SimulationEventBus } from '../../core/events.ts';
+import {
+  AGENT_FLAG_BUILDING,
+  AGENT_FLAG_OBSTACLE,
+  type SpatialHashGrid,
+} from '../../core/spatialHash.ts';
 import {
   CROP_IDS,
   JOB_IDS,
@@ -11,6 +16,7 @@ import {
   type ObstacleKind,
   type TraitId,
   type VillagerArchetypeId,
+  type WorldLayer,
 } from '../../core/types.ts';
 import {
   DIRTY_NAV,
@@ -18,21 +24,28 @@ import {
   MOVE_COST_IMPASSABLE,
   TILE_FLAG_PATH,
   TILE_FLAG_TILLED,
+  type CavePortal,
 } from '../../world/types.ts';
-import type { BuildingEntity, PendingVisitor, SimState, VillagerEntity } from '../state.ts';
+import type { BuildingEntity, ObstacleEntity, PendingVisitor, SimState, VillagerEntity } from '../types.ts';
 import {
   getBuildingBedCount,
   getBuildingJobSlots,
+  getCavernLanternSpeedMultAt,
   isBuildingInTinkerRange,
   tryTinkerRepairBuilding,
 } from './buildingSystem.ts';
+import { recomputeCavernLightField } from './cavernSystem.ts';
 import { craftRecipe, getMoodEfficiencyMultiplier } from './economySystem.ts';
 import { clearObstacle, tendTile, waterCropTile } from './farmingSystem.ts';
 import { markOnboardingFlag } from './onboardingSystem.ts';
 import { hasGoodCompanyAura } from './relationshipSystem.ts';
 
 const BUILDING_RES_OFFSET = 1_000_000;
+const CAVERN_TILE_RES_OFFSET = 2_000_000;
 const COZINESS_VISITOR_MILESTONES: readonly number[] = [25, 60, 110, 180, 260, 360];
+
+// Pre-allocated zero-GC scratch buffer for spatial obstacle/building queries
+const VILLAGER_QUERY_BUF = new Int32Array(256);
 
 export function countTownBeds(state: SimState, content: ContentRegistries): number {
   let beds = 0;
@@ -94,6 +107,36 @@ function detachFromBuilding(
   }
 }
 
+function findNearestDiscoveredPortal(
+  state: SimState,
+  wx: number,
+  wy: number,
+  fromLayer: WorldLayer = 0,
+): CavePortal | null {
+  let best: CavePortal | null = null;
+  let bestDistSq = Infinity;
+  for (let i = 0; i < state.world.portals.length; i++) {
+    const portal = state.world.portals[i];
+    if (!portal.discovered) continue;
+    const px = fromLayer === 1 ? portal.cavernTx + 0.5 : portal.surfaceExitTx + 0.5;
+    const py = fromLayer === 1 ? portal.cavernTy + 0.5 : portal.surfaceExitTy + 0.5;
+    const dSq = (px - wx) * (px - wx) + (py - wy) * (py - wy);
+    if (dSq < bestDistSq) {
+      bestDistSq = dSq;
+      best = portal;
+    }
+  }
+  return best;
+}
+
+function hasDiscoveredCavePortal(state: SimState): boolean {
+  if (state.discoveredPortalsCount > 0) return true;
+  for (let i = 0; i < state.world.portals.length; i++) {
+    if (state.world.portals[i].discovered) return true;
+  }
+  return false;
+}
+
 export function spawnVillagerFromArchetype(
   state: SimState,
   content: ContentRegistries,
@@ -125,6 +168,7 @@ export function spawnVillagerFromArchetype(
     traits: tmpl.traits,
     preferredJob: tmpl.preferredJob,
     favoriteGift: tmpl.favoriteGift,
+    layer: 0,
     x: wx,
     y: wy,
     prevX: wx,
@@ -143,6 +187,8 @@ export function spawnVillagerFromArchetype(
     pendingPath: null,
     reservedKey: null,
     indoors: false,
+    wearingCloak: false,
+    shelteredInCave: false,
     warmth: 90,
     rest: 95,
     social: 80,
@@ -326,6 +372,7 @@ export function welcomeVisitor(
     traits: pv.traits,
     preferredJob: pv.preferredJob,
     favoriteGift: pv.favoriteGift,
+    layer: 0,
     x: spawnX,
     y: spawnY,
     prevX: spawnX,
@@ -344,6 +391,8 @@ export function welcomeVisitor(
     pendingPath: null,
     reservedKey: null,
     indoors: false,
+    wearingCloak: false,
+    shelteredInCave: false,
     warmth: 90,
     rest: 95,
     social: 85,
@@ -536,51 +585,127 @@ export function assignVillagerHome(
   return { ok: true, reason: 'ok', entityId: v.id };
 }
 
-function getHomeAnchor(state: SimState, v: VillagerEntity): { x: number; y: number } {
+function getHomeAnchor(state: SimState, v: VillagerEntity): { x: number; y: number; layer: WorldLayer } {
   if (v.homeId !== null) {
     const home = state.buildings.get(v.homeId);
     if (home && !home.ruined) {
-      return { x: home.tx + home.width * 0.5, y: home.ty + home.height * 0.5 };
+      return { x: home.tx + home.width * 0.5, y: home.ty + home.height * 0.5, layer: home.layer };
     }
   }
-  return { x: state.world.porchCoord.tx + 0.5, y: state.world.porchCoord.ty + 0.5 };
+  return { x: state.world.porchCoord.tx + 0.5, y: state.world.porchCoord.ty + 0.5, layer: 0 };
 }
 
-function getWorkAnchor(state: SimState, v: VillagerEntity): { x: number; y: number; building: BuildingEntity | null } {
+function getWorkAnchor(
+  state: SimState,
+  v: VillagerEntity,
+): { x: number; y: number; layer: WorldLayer; building: BuildingEntity | null } {
   if (v.workplaceId !== null) {
     const wp = state.buildings.get(v.workplaceId);
     if (wp && !wp.ruined) {
-      return { x: wp.tx + wp.width * 0.5, y: wp.ty + wp.height * 0.5, building: wp };
+      return {
+        x: wp.tx + wp.width * 0.5,
+        y: wp.ty + wp.height * 0.5,
+        layer: wp.layer,
+        building: wp,
+      };
     }
   }
   return {
     x: state.world.porchCoord.tx + 0.5,
     y: state.world.porchCoord.ty + 0.5,
+    layer: 0,
     building: null,
   };
 }
 
-function navigateVillagerTo(state: SimState, v: VillagerEntity, targetX: number, targetY: number): void {
+function pickStormShelter(
+  state: SimState,
+  v: VillagerEntity,
+): { x: number; y: number; layer: WorldLayer; isCave: boolean; portal?: CavePortal } {
+  // Already underground: safely sheltered inside cavern!
+  if (v.layer === 1) {
+    return { x: v.x, y: v.y, layer: 1, isCave: true };
+  }
+
+  const home = getHomeAnchor(state, v);
+  let bestX = home.x;
+  let bestY = home.y;
+  let bestLayer: WorldLayer = home.layer;
+  let bestIsCave = false;
+  let bestPortal: CavePortal | undefined;
+  let bestDistSq = (home.x - v.x) ** 2 + (home.y - v.y) ** 2;
+
+  // Cabin Porch shelter option
+  const porchX = state.world.porchCoord.tx + 0.5;
+  const porchY = state.world.porchCoord.ty + 0.5;
+  const porchDistSq = (porchX - v.x) ** 2 + (porchY - v.y) ** 2;
+  if (porchDistSq < bestDistSq) {
+    bestDistSq = porchDistSq;
+    bestX = porchX;
+    bestY = porchY;
+    bestLayer = 0;
+  }
+
+  // Hearth Bakery shelter option
+  for (const b of state.buildings.values()) {
+    if (b.ruined || b.layer !== 0 || b.defId !== 'hearth_bakery') continue;
+    const bx = b.tx + b.width * 0.5;
+    const by = b.ty + b.height * 0.5;
+    const dSq = (bx - v.x) ** 2 + (by - v.y) ** 2;
+    if (dSq < bestDistSq) {
+      bestDistSq = dSq;
+      bestX = bx;
+      bestY = by;
+      bestLayer = 0;
+    }
+  }
+
+  // Nearest discovered CavePortal emergency storm shelter!
+  const portal = findNearestDiscoveredPortal(state, v.x, v.y, 0);
+  if (portal) {
+    const px = portal.surfaceExitTx + 0.5;
+    const py = portal.surfaceExitTy + 0.5;
+    const dSq = (px - v.x) ** 2 + (py - v.y) ** 2;
+    if (dSq < bestDistSq) {
+      bestDistSq = dSq;
+      bestX = portal.cavernTx + 0.5;
+      bestY = portal.cavernTy + 0.5;
+      bestLayer = 1;
+      bestIsCave = true;
+      bestPortal = portal;
+    }
+  }
+
+  return { x: bestX, y: bestY, layer: bestLayer, isCave: bestIsCave, portal: bestPortal };
+}
+
+function navigateVillagerTo(
+  state: SimState,
+  v: VillagerEntity,
+  targetX: number,
+  targetY: number,
+  targetLayer: WorldLayer = 0,
+): void {
   const prevDist = Math.hypot(v.taskTargetX - targetX, v.taskTargetY - targetY);
   v.taskTargetX = targetX;
   v.taskTargetY = targetY;
 
   // Duplicate A* request guard (#10): never re-enqueue while a PathHandle is pending
   if (v.pendingPath && v.pendingPath.status === 'pending') return;
-  if (prevDist < 0.75 && v.activePath.length > v.pathIndex) return;
+  if (prevDist < 0.75 && v.layer === targetLayer && v.activePath.length > v.pathIndex) return;
 
   const startTx = Math.max(0, Math.min(state.world.grid.width - 1, Math.floor(v.x)));
   const startTy = Math.max(0, Math.min(state.world.grid.height - 1, Math.floor(v.y)));
   const goalTx = Math.max(0, Math.min(state.world.grid.width - 1, Math.floor(targetX)));
   const goalTy = Math.max(0, Math.min(state.world.grid.height - 1, Math.floor(targetY)));
 
-  if (startTx === goalTx && startTy === goalTy) {
+  if (startTx === goalTx && startTy === goalTy && v.layer === targetLayer) {
     v.activePath = [];
     v.pathIndex = 0;
     return;
   }
 
-  const handle = state.world.requestPath(startTx, startTy, goalTx, goalTy);
+  const handle = state.world.requestPath(startTx, startTy, goalTx, goalTy, v.layer, targetLayer);
   if (handle.status === 'ready') {
     v.activePath = handle.waypoints;
     v.pathIndex = 0;
@@ -607,6 +732,61 @@ function reserveSingleTarget(state: SimState, v: VillagerEntity, key: number): b
   return false;
 }
 
+function findNearestObstacleSpatial(
+  state: SimState,
+  spatialHash: SpatialHashGrid | undefined,
+  anchorX: number,
+  anchorY: number,
+  radius: number,
+  layer: WorldLayer,
+  predicate: (obs: ObstacleEntity) => boolean,
+  onInspect?: (obs: ObstacleEntity, distSq: number) => void,
+): ObstacleEntity | null {
+  let bestObs: ObstacleEntity | null = null;
+  let bestDistSq = radius * radius;
+  const grid = state.world.grid;
+
+  const evaluate = (obs: ObstacleEntity): void => {
+    if (obs.layer !== layer) return;
+    if (!predicate(obs)) return;
+    if (layer === 0) {
+      const idx = state.world.tileIndex(obs.tx, obs.ty);
+      if (grid.islandMiasma[idx] >= 0.35) return;
+    }
+    const dSq = (obs.tx + 0.5 - anchorX) ** 2 + (obs.ty + 0.5 - anchorY) ** 2;
+    if (onInspect) onInspect(obs, dSq);
+    if (dSq < bestDistSq) {
+      bestDistSq = dSq;
+      bestObs = obs;
+    }
+  };
+
+  if (spatialHash && spatialHash.count > 0) {
+    const n = spatialHash.queryRadius(
+      anchorX,
+      anchorY,
+      radius,
+      AGENT_FLAG_OBSTACLE,
+      VILLAGER_QUERY_BUF,
+      layer,
+    );
+    if (n > 0) {
+      for (let i = 0; i < n; i++) {
+        const obs = state.obstacles.get(VILLAGER_QUERY_BUF[i]);
+        if (obs) evaluate(obs);
+      }
+      return bestObs;
+    }
+    // Check whether obstacles are indexed at all (zero obstacles in radius is normal when cleared!)
+    return null;
+  }
+
+  for (const obs of state.obstacles.values()) {
+    evaluate(obs);
+  }
+  return bestObs;
+}
+
 function runWoodcutterAI(
   state: SimState,
   content: ContentRegistries,
@@ -615,31 +795,29 @@ function runWoodcutterAI(
   anchorX: number,
   anchorY: number,
   workplace: BuildingEntity | null,
+  spatialHash?: SpatialHashGrid,
 ): void {
-  const validKinds: readonly ObstacleKind[] = [
-    'pine_tree',
-    'autumn_maple',
-    'bramble_patch',
-    'driftwood_pile',
-  ];
-
-  let bestObs = null;
-  let bestDistSq = 18 * 18;
   let nearbyTreeCount = 0;
+  const isWoodKind = (kind: ObstacleKind): boolean =>
+    kind === 'pine_tree' ||
+    kind === 'autumn_maple' ||
+    kind === 'bramble_patch' ||
+    kind === 'driftwood_pile';
 
-  for (const obs of state.obstacles.values()) {
-    if (!validKinds.includes(obs.kind)) continue;
-    const idx = state.world.tileIndex(obs.tx, obs.ty);
-    if (state.world.grid.islandMiasma[idx] >= 0.35) continue;
-    const dSq = (obs.tx + 0.5 - anchorX) ** 2 + (obs.ty + 0.5 - anchorY) ** 2;
-    if (dSq <= 14 * 14 && (obs.kind === 'pine_tree' || obs.kind === 'autumn_maple')) {
-      nearbyTreeCount++;
-    }
-    if (dSq < bestDistSq) {
-      bestDistSq = dSq;
-      bestObs = obs;
-    }
-  }
+  const bestObs = findNearestObstacleSpatial(
+    state,
+    spatialHash,
+    anchorX,
+    anchorY,
+    18,
+    0,
+    (obs) => isWoodKind(obs.kind),
+    (obs, dSq) => {
+      if (dSq <= 196 && (obs.kind === 'pine_tree' || obs.kind === 'autumn_maple')) {
+        nearbyTreeCount++;
+      }
+    },
+  );
 
   if (bestObs) {
     const key = state.world.tileIndex(bestObs.tx, bestObs.ty);
@@ -647,20 +825,20 @@ function runWoodcutterAI(
       v.taskKind = 'work';
       const tx = bestObs.tx + 0.5;
       const ty = bestObs.ty + 0.5;
-      if (Math.hypot(v.x - tx, v.y - ty) <= 1.8) {
+      if (v.layer === 0 && Math.hypot(v.x - tx, v.y - ty) <= 1.8) {
         if (v.taskTimer <= 0) {
-          clearObstacle(state, content, bus, bestObs.tx, bestObs.ty);
+          clearObstacle(state, content, bus, bestObs.tx, bestObs.ty, 0);
           v.taskTimer = 1.6;
         }
       } else {
-        navigateVillagerTo(state, v, tx, ty);
+        navigateVillagerTo(state, v, tx, ty, 0);
       }
       return;
     }
   }
 
   // Auto-replant pine sapling near Lumber Mill if nearby woods run sparse
-  if (workplace && nearbyTreeCount < 3 && v.taskTimer <= 0) {
+  if (workplace && nearbyTreeCount < 3 && v.taskTimer <= 0 && v.layer === 0) {
     const grid = state.world.grid;
     for (let attempt = 0; attempt < 8; attempt++) {
       const rx = Math.floor(anchorX + state.rngSim.range(-7, 7));
@@ -673,6 +851,8 @@ function runWoodcutterAI(
         grid.obstacleAt[rIdx] !== 0 ||
         grid.cropAt[rIdx] !== 0 ||
         grid.shrineAt[rIdx] !== 0 ||
+        grid.waterDepth[rIdx] > 0 ||
+        grid.cavePortalAt[rIdx] !== 0 ||
         (grid.tileFlags[rIdx] & (TILE_FLAG_PATH | TILE_FLAG_TILLED)) !== 0
       ) {
         continue;
@@ -684,11 +864,12 @@ function runWoodcutterAI(
         kind: 'pine_tree',
         tx: rx,
         ty: ry,
+        layer: 0,
         hp: treeDef.maxHp,
         maxHp: treeDef.maxHp,
       });
       grid.obstacleAt[rIdx] = id;
-      state.world.updateMoveCostAt(rx, ry, MOVE_COST_IMPASSABLE);
+      state.world.updateMoveCostOnLayer(rx, ry, 0, MOVE_COST_IMPASSABLE);
       state.world.markChunkDirty(rx, ry, DIRTY_TERRAIN | DIRTY_NAV);
       state.flowFieldDirty = true;
       v.taskTimer = 8.0;
@@ -697,7 +878,7 @@ function runWoodcutterAI(
   }
 
   v.taskKind = 'work';
-  navigateVillagerTo(state, v, anchorX, anchorY);
+  navigateVillagerTo(state, v, anchorX, anchorY, 0);
 }
 
 function runPumpkinFarmerAI(
@@ -710,8 +891,9 @@ function runPumpkinFarmerAI(
 ): void {
   const maxRadius = 7;
 
-  // Priority 1: Harvest ripe crop in 7x7 / 7-tile zone around Farmstead (or Cabin if workplaceId===null)
+  // Priority 1: Harvest ripe surface crop or water dry crop in 7-tile zone around Farmstead (or Cabin)
   for (const crop of state.crops.values()) {
+    if (crop.layer !== 0) continue;
     const dx = crop.tx + 0.5 - anchorX;
     const dy = crop.ty + 0.5 - anchorY;
     if (Math.abs(dx) > maxRadius || Math.abs(dy) > maxRadius) continue;
@@ -725,68 +907,78 @@ function runPumpkinFarmerAI(
     v.taskKind = 'work';
     const tx = crop.tx + 0.5;
     const ty = crop.ty + 0.5;
-    if (Math.hypot(v.x - tx, v.y - ty) <= 1.8) {
+    if (v.layer === 0 && Math.hypot(v.x - tx, v.y - ty) <= 1.8) {
       if (v.taskTimer <= 0) {
         if (ripe) {
-          tendTile(state, content, bus, crop.tx, crop.ty);
+          tendTile(state, content, bus, crop.tx, crop.ty, undefined, 0);
         } else {
-          waterCropTile(state, bus, crop.tx, crop.ty, { byVillager: v.id });
+          waterCropTile(state, bus, crop.tx, crop.ty, { byVillager: v.id }, 0);
         }
         v.taskTimer = 1.4;
       }
     } else {
-      navigateVillagerTo(state, v, tx, ty);
+      navigateVillagerTo(state, v, tx, ty, 0);
     }
     return;
   }
 
-  // Priority 2: Plant seeds into empty tilled plots inside zone
-  let seedToPlant = state.seeds[state.selectedSeed] > 0 ? state.selectedSeed : null;
-  if (!seedToPlant) {
-    for (const cId of CROP_IDS) {
-      if (state.seeds[cId] > 0) {
-        seedToPlant = cId;
-        break;
-      }
+  // Priority 2: Plant surface seeds into empty tilled plots inside zone
+  const grid = state.world.grid;
+  const pickSurfaceSeed = (elev: number): (typeof CROP_IDS)[number] | null => {
+    const selDef = content.crops.tryGet(state.selectedSeed);
+    if (
+      selDef &&
+      selDef.layer === 0 &&
+      state.seeds[state.selectedSeed] > 0 &&
+      (selDef.minElevation === undefined || elev >= selDef.minElevation)
+    ) {
+      return state.selectedSeed;
     }
-  }
+    for (const cId of CROP_IDS) {
+      if (state.seeds[cId] <= 0) continue;
+      const cDef = content.crops.get(cId);
+      if (cDef.layer !== 0) continue;
+      if (cDef.minElevation !== undefined && elev < cDef.minElevation) continue;
+      return cId;
+    }
+    return null;
+  };
 
-  if (seedToPlant) {
-    const grid = state.world.grid;
-    const minX = Math.max(0, Math.floor(anchorX - 3));
-    const maxX = Math.min(grid.width - 1, Math.ceil(anchorX + 3));
-    const minY = Math.max(0, Math.floor(anchorY - 3));
-    const maxY = Math.min(grid.height - 1, Math.ceil(anchorY + 3));
+  const minX = Math.max(0, Math.floor(anchorX - 3));
+  const maxX = Math.min(grid.width - 1, Math.ceil(anchorX + 3));
+  const minY = Math.max(0, Math.floor(anchorY - 3));
+  const maxY = Math.min(grid.height - 1, Math.ceil(anchorY + 3));
 
-    for (let ty = minY; ty <= maxY; ty++) {
-      for (let tx = minX; tx <= maxX; tx++) {
-        const idx = state.world.tileIndex(tx, ty);
-        if (
-          (grid.tileFlags[idx] & TILE_FLAG_TILLED) === 0 ||
-          grid.cropAt[idx] !== 0 ||
-          grid.buildingAt[idx] !== 0 ||
-          grid.obstacleAt[idx] !== 0 ||
-          grid.islandMiasma[idx] >= 0.35
-        ) {
-          continue;
-        }
-        if (!reserveSingleTarget(state, v, idx)) continue;
-        v.taskKind = 'work';
-        if (Math.hypot(v.x - (tx + 0.5), v.y - (ty + 0.5)) <= 1.8) {
-          if (v.taskTimer <= 0) {
-            tendTile(state, content, bus, tx, ty, seedToPlant);
-            v.taskTimer = 1.4;
-          }
-        } else {
-          navigateVillagerTo(state, v, tx + 0.5, ty + 0.5);
-        }
-        return;
+  for (let ty = minY; ty <= maxY; ty++) {
+    for (let tx = minX; tx <= maxX; tx++) {
+      const idx = state.world.tileIndex(tx, ty);
+      if (
+        (grid.tileFlags[idx] & TILE_FLAG_TILLED) === 0 ||
+        grid.cropAt[idx] !== 0 ||
+        grid.buildingAt[idx] !== 0 ||
+        grid.obstacleAt[idx] !== 0 ||
+        grid.islandMiasma[idx] >= 0.35
+      ) {
+        continue;
       }
+      const seedToPlant = pickSurfaceSeed(grid.elevation[idx]);
+      if (!seedToPlant) continue;
+      if (!reserveSingleTarget(state, v, idx)) continue;
+      v.taskKind = 'work';
+      if (v.layer === 0 && Math.hypot(v.x - (tx + 0.5), v.y - (ty + 0.5)) <= 1.8) {
+        if (v.taskTimer <= 0) {
+          tendTile(state, content, bus, tx, ty, seedToPlant, 0);
+          v.taskTimer = 1.4;
+        }
+      } else {
+        navigateVillagerTo(state, v, tx + 0.5, ty + 0.5, 0);
+      }
+      return;
     }
   }
 
   v.taskKind = 'work';
-  navigateVillagerTo(state, v, anchorX, anchorY);
+  navigateVillagerTo(state, v, anchorX, anchorY, 0);
 }
 
 function runStoneMasonAI(
@@ -796,50 +988,112 @@ function runStoneMasonAI(
   v: VillagerEntity,
   anchorX: number,
   anchorY: number,
+  spatialHash?: SpatialHashGrid,
 ): void {
-  let bestObs = null;
-  let bestDistSq = 20 * 20;
+  // Priority 1: Surface stone boulders & witchstone veins (spatial O(1) query!)
+  const surfaceObs = findNearestObstacleSpatial(
+    state,
+    spatialHash,
+    anchorX,
+    anchorY,
+    20,
+    0,
+    (obs) => obs.kind === 'stone_boulder' || obs.kind === 'witchstone_vein',
+  );
 
-  for (const obs of state.obstacles.values()) {
-    if (obs.kind !== 'stone_boulder' && obs.kind !== 'witchstone_vein') continue;
-    const idx = state.world.tileIndex(obs.tx, obs.ty);
-    if (state.world.grid.islandMiasma[idx] >= 0.35) continue;
-    const dSq = (obs.tx + 0.5 - anchorX) ** 2 + (obs.ty + 0.5 - anchorY) ** 2;
-    if (dSq < bestDistSq) {
-      bestDistSq = dSq;
-      bestObs = obs;
-    }
-  }
-
-  if (bestObs) {
-    const key = state.world.tileIndex(bestObs.tx, bestObs.ty);
+  if (surfaceObs) {
+    const key = state.world.tileIndex(surfaceObs.tx, surfaceObs.ty);
     if (reserveSingleTarget(state, v, key)) {
       v.taskKind = 'work';
-      const tx = bestObs.tx + 0.5;
-      const ty = bestObs.ty + 0.5;
-      if (Math.hypot(v.x - tx, v.y - ty) <= 1.8) {
+      const tx = surfaceObs.tx + 0.5;
+      const ty = surfaceObs.ty + 0.5;
+      if (v.layer === 0 && Math.hypot(v.x - tx, v.y - ty) <= 1.8) {
         if (v.taskTimer <= 0) {
-          clearObstacle(state, content, bus, bestObs.tx, bestObs.ty);
+          clearObstacle(state, content, bus, surfaceObs.tx, surfaceObs.ty, 0);
           v.taskTimer = 1.8;
         }
       } else {
-        navigateVillagerTo(state, v, tx, ty);
+        navigateVillagerTo(state, v, tx, ty, 0);
       }
       return;
     }
   }
 
-  // Wall reinforcement aura: reinforce nearby briar_walls slightly
-  for (const b of state.buildings.values()) {
-    if (b.ruined || b.defId !== 'briar_wall') continue;
-    const dSq = (b.tx + 0.5 - anchorX) ** 2 + (b.ty + 0.5 - anchorY) ** 2;
-    if (dSq <= 144 && b.hp < b.maxHp) {
-      b.hp = Math.min(b.maxHp, b.hp + 4);
+  // Priority 2: Subterranean Commuting! Mine Witchstone veins & stalagmites through discovered CavePortals!
+  if (hasDiscoveredCavePortal(state)) {
+    const portal = findNearestDiscoveredPortal(state, v.x, v.y, v.layer);
+    const searchX = v.layer === 1 ? v.x : portal ? portal.cavernTx + 0.5 : anchorX;
+    const searchY = v.layer === 1 ? v.y : portal ? portal.cavernTy + 0.5 : anchorY;
+
+    const caveVein =
+      findNearestObstacleSpatial(
+        state,
+        spatialHash,
+        searchX,
+        searchY,
+        24,
+        1,
+        (obs) => obs.kind === 'witchstone_vein',
+      ) ??
+      findNearestObstacleSpatial(
+        state,
+        spatialHash,
+        searchX,
+        searchY,
+        24,
+        1,
+        (obs) => obs.kind === 'stalagmite' || obs.kind === 'stone_boulder',
+      );
+
+    if (caveVein) {
+      const key = CAVERN_TILE_RES_OFFSET + state.world.tileIndex(caveVein.tx, caveVein.ty);
+      if (reserveSingleTarget(state, v, key)) {
+        v.taskKind = 'work';
+        const tx = caveVein.tx + 0.5;
+        const ty = caveVein.ty + 0.5;
+        if (v.layer === 1 && Math.hypot(v.x - tx, v.y - ty) <= 1.8) {
+          if (v.taskTimer <= 0) {
+            clearObstacle(state, content, bus, caveVein.tx, caveVein.ty, 1);
+            const speedMult = getCavernLanternSpeedMultAt(state, v.x, v.y);
+            v.taskTimer = 1.8 / speedMult;
+          }
+        } else {
+          navigateVillagerTo(state, v, tx, ty, 1);
+        }
+        return;
+      }
+    }
+  }
+
+  // Wall reinforcement aura: spatial query for nearby briar_walls instead of full map scan
+  if (spatialHash && spatialHash.count > 0) {
+    const n = spatialHash.queryRadius(
+      anchorX,
+      anchorY,
+      12,
+      AGENT_FLAG_BUILDING,
+      VILLAGER_QUERY_BUF,
+      0,
+    );
+    for (let i = 0; i < n; i++) {
+      const b = state.buildings.get(VILLAGER_QUERY_BUF[i]);
+      if (!b || b.ruined || b.defId !== 'briar_wall') continue;
+      if (b.hp < b.maxHp) {
+        b.hp = Math.min(b.maxHp, b.hp + 4);
+      }
+    }
+  } else {
+    for (const b of state.buildings.values()) {
+      if (b.ruined || b.layer !== 0 || b.defId !== 'briar_wall') continue;
+      const dSq = (b.tx + 0.5 - anchorX) ** 2 + (b.ty + 0.5 - anchorY) ** 2;
+      if (dSq <= 144 && b.hp < b.maxHp) {
+        b.hp = Math.min(b.maxHp, b.hp + 4);
+      }
     }
   }
 
   v.taskKind = 'work';
-  navigateVillagerTo(state, v, anchorX, anchorY);
+  navigateVillagerTo(state, v, anchorX, anchorY, 0);
 }
 
 function runTinkerAI(
@@ -859,40 +1113,76 @@ function runTinkerAI(
     }
   }
 
-  // Priority 1: Nearest incomplete construction or damaged/ruined structure in range
-  const candidates: Array<{ building: BuildingEntity; needsBuild: boolean; distSq: number }> = [];
-  for (const b of state.buildings.values()) {
-    if (b.defId === 'cabin_hearth') continue;
+  // Zero-alloc top-3 nearest repair/build candidate selection (avoids array alloc & sort at 6 Hz!)
+  let best1: BuildingEntity | null = null;
+  let best1Build = false;
+  let best1DistSq = Infinity;
+  let best2: BuildingEntity | null = null;
+  let best2Build = false;
+  let best2DistSq = Infinity;
+  let best3: BuildingEntity | null = null;
+  let best3Build = false;
+  let best3DistSq = Infinity;
+
+  const inspectBuilding = (b: BuildingEntity): void => {
+    if (b.defId === 'cabin_hearth') return;
+    if (b.layer === 1 && !hasDiscoveredCavePortal(state)) return;
     const needsBuild = !b.ruined && b.constructionProgress < 1;
     const needsRepair = b.ruined || b.hp < b.maxHp;
-    if (!needsBuild && !needsRepair) continue;
-    if (!isBuildingInTinkerRange(b, islandWide, sheds)) continue;
+    if (!needsBuild && !needsRepair) return;
+    if (b.layer === 0 && !isBuildingInTinkerRange(b, islandWide, sheds)) return;
     const bx = b.tx + b.width * 0.5;
     const by = b.ty + b.height * 0.5;
-    candidates.push({
-      building: b,
-      needsBuild,
-      distSq: (bx - v.x) ** 2 + (by - v.y) ** 2,
-    });
-  }
-  candidates.sort((a, b) => a.distSq - b.distSq);
+    const distSq = (bx - v.x) ** 2 + (by - v.y) ** 2 + (b.layer !== v.layer ? 400 : 0);
 
-  for (let i = 0; i < candidates.length; i++) {
-    const { building: b, needsBuild } = candidates[i];
+    if (distSq < best1DistSq) {
+      best3 = best2;
+      best3Build = best2Build;
+      best3DistSq = best2DistSq;
+      best2 = best1;
+      best2Build = best1Build;
+      best2DistSq = best1DistSq;
+      best1 = b;
+      best1Build = needsBuild;
+      best1DistSq = distSq;
+    } else if (distSq < best2DistSq) {
+      best3 = best2;
+      best3Build = best2Build;
+      best3DistSq = best2DistSq;
+      best2 = b;
+      best2Build = needsBuild;
+      best2DistSq = distSq;
+    } else if (distSq < best3DistSq) {
+      best3 = b;
+      best3Build = needsBuild;
+      best3DistSq = distSq;
+    }
+  };
+
+  // Always scan state.buildings directly (zero-alloc top-3 scalars) because ruined buildings are excluded from spatialHash
+  for (const b of state.buildings.values()) {
+    inspectBuilding(b);
+  }
+
+  const tryPick = (b: BuildingEntity | null, needsBuild: boolean): boolean => {
+    if (!b) return false;
     const key = BUILDING_RES_OFFSET + b.id;
-    if (!reserveSingleTarget(state, v, key)) continue;
+    if (!reserveSingleTarget(state, v, key)) return false;
 
     v.taskKind = 'repair';
     const tx = b.tx + b.width * 0.5;
     const ty = b.ty + b.height * 0.5;
-    if (Math.hypot(v.x - tx, v.y - ty) <= 2.2) {
+    if (v.layer === b.layer && Math.hypot(v.x - tx, v.y - ty) <= 2.2) {
       if (v.taskTimer <= 0) {
         if (needsBuild) {
           b.constructionProgress = Math.min(1, b.constructionProgress + 0.35);
           if (b.constructionProgress >= 1) {
             const def = content.buildings.get(b.defId);
             state.cozinessDirty = true;
-            if (def.fogPushRadius > 0 || def.isFogAnchor) {
+            if (b.layer === 1 && b.defId === 'cavern_lantern') {
+              recomputeCavernLightField(state, content);
+              state.lightsDirty = true;
+            } else if (def.fogPushRadius > 0 || def.isFogAnchor) {
               state.wardFieldDirty = true;
               state.lightsDirty = true;
             }
@@ -904,13 +1194,17 @@ function runTinkerAI(
         v.taskTimer = 1.5;
       }
     } else {
-      navigateVillagerTo(state, v, tx, ty);
+      navigateVillagerTo(state, v, tx, ty, b.layer);
     }
-    return;
-  }
+    return true;
+  };
+
+  if (tryPick(best1, best1Build)) return;
+  if (tryPick(best2, best2Build)) return;
+  if (tryPick(best3, best3Build)) return;
 
   v.taskKind = 'work';
-  navigateVillagerTo(state, v, anchorX, anchorY);
+  navigateVillagerTo(state, v, anchorX, anchorY, 0);
 }
 
 function runApothecaryAI(
@@ -920,26 +1214,116 @@ function runApothecaryAI(
   v: VillagerEntity,
   anchorX: number,
   anchorY: number,
+  anchorLayer: WorldLayer,
+  spatialHash?: SpatialHashGrid,
 ): void {
   // Priority 1: Cure any Spooked villager
   for (const other of state.villagers.values()) {
     if (other.id === v.id || other.spookedTimer <= 0) continue;
     v.taskKind = 'work';
-    if (Math.hypot(v.x - other.x, v.y - other.y) <= 2.4) {
+    if (v.layer === other.layer && Math.hypot(v.x - other.x, v.y - other.y) <= 2.4) {
       other.spookedTimer = 0;
       if (other.mood === 'spooked') other.mood = 'cozy';
       v.speechTopic = 'cider';
       v.speechTimer = 3.0;
       v.taskTimer = 2.5;
     } else {
-      navigateVillagerTo(state, v, other.x, other.y);
+      navigateVillagerTo(state, v, other.x, other.y, other.layer);
     }
     return;
   }
 
-  // Priority 2: Auto-brew Hearth Oil or Warding Incense when surplus ingredients exist
+  // Priority 2: Subterranean Commuting! Tend Glowcap Beds / harvest Glowcap Shrooms / forage Glowcap clusters!
+  if (hasDiscoveredCavePortal(state)) {
+    // 2a. Harvest ripe subterranean glowcap crops
+    for (const crop of state.crops.values()) {
+      if (crop.layer !== 1) continue;
+      const def = content.crops.get(crop.cropId);
+      const ripe = crop.growth >= def.growthDays && crop.perennialCooldown <= 0;
+      if (!ripe) continue;
+      const key = CAVERN_TILE_RES_OFFSET + state.world.tileIndex(crop.tx, crop.ty);
+      if (!reserveSingleTarget(state, v, key)) continue;
+      v.taskKind = 'work';
+      const tx = crop.tx + 0.5;
+      const ty = crop.ty + 0.5;
+      if (v.layer === 1 && Math.hypot(v.x - tx, v.y - ty) <= 1.8) {
+        if (v.taskTimer <= 0) {
+          tendTile(state, content, bus, crop.tx, crop.ty, 'glowcap_mushroom', 1);
+          const speedMult = getCavernLanternSpeedMultAt(state, v.x, v.y);
+          v.taskTimer = 1.4 / speedMult;
+        }
+      } else {
+        navigateVillagerTo(state, v, tx, ty, 1);
+      }
+      return;
+    }
+
+    // 2b. Plant glowcap_mushroom spores on empty Glowcap Bed tiles if seeds are stocked
+    if (state.seeds.glowcap_mushroom > 0) {
+      for (const b of state.buildings.values()) {
+        if (b.ruined || b.layer !== 1 || b.defId !== 'glowcap_bed' || b.constructionProgress < 1) {
+          continue;
+        }
+        for (let dy = 0; dy < b.height; dy++) {
+          for (let dx = 0; dx < b.width; dx++) {
+            const ptx = b.tx + dx;
+            const pty = b.ty + dy;
+            const idx = state.world.tileIndex(ptx, pty);
+            if (state.world.cavern.cropAt[idx] !== 0) continue;
+            const key = CAVERN_TILE_RES_OFFSET + idx;
+            if (!reserveSingleTarget(state, v, key)) continue;
+            v.taskKind = 'work';
+            if (v.layer === 1 && Math.hypot(v.x - (ptx + 0.5), v.y - (pty + 0.5)) <= 1.8) {
+              if (v.taskTimer <= 0) {
+                tendTile(state, content, bus, ptx, pty, 'glowcap_mushroom', 1);
+                const speedMult = getCavernLanternSpeedMultAt(state, v.x, v.y);
+                v.taskTimer = 1.4 / speedMult;
+              }
+            } else {
+              navigateVillagerTo(state, v, ptx + 0.5, pty + 0.5, 1);
+            }
+            return;
+          }
+        }
+      }
+    }
+
+    // 2c. Forage wild subterranean Glowcap clusters
+    const portal = findNearestDiscoveredPortal(state, v.x, v.y, v.layer);
+    const searchX = v.layer === 1 ? v.x : portal ? portal.cavernTx + 0.5 : anchorX;
+    const searchY = v.layer === 1 ? v.y : portal ? portal.cavernTy + 0.5 : anchorY;
+    const glowCluster = findNearestObstacleSpatial(
+      state,
+      spatialHash,
+      searchX,
+      searchY,
+      24,
+      1,
+      (obs) => obs.kind === 'glowcap_cluster',
+    );
+    if (glowCluster) {
+      const key = CAVERN_TILE_RES_OFFSET + state.world.tileIndex(glowCluster.tx, glowCluster.ty);
+      if (reserveSingleTarget(state, v, key)) {
+        v.taskKind = 'work';
+        const tx = glowCluster.tx + 0.5;
+        const ty = glowCluster.ty + 0.5;
+        if (v.layer === 1 && Math.hypot(v.x - tx, v.y - ty) <= 1.8) {
+          if (v.taskTimer <= 0) {
+            clearObstacle(state, content, bus, glowCluster.tx, glowCluster.ty, 1);
+            const speedMult = getCavernLanternSpeedMultAt(state, v.x, v.y);
+            v.taskTimer = 1.5 / speedMult;
+          }
+        } else {
+          navigateVillagerTo(state, v, tx, ty, 1);
+        }
+        return;
+      }
+    }
+  }
+
+  // Priority 3: Auto-brew Hearth Oil, Warding Incense, or Frostward Tea when surplus ingredients exist
   v.taskKind = 'work';
-  if (Math.hypot(v.x - anchorX, v.y - anchorY) <= 2.2 && v.taskTimer <= 0) {
+  if (v.layer === anchorLayer && Math.hypot(v.x - anchorX, v.y - anchorY) <= 2.2 && v.taskTimer <= 0) {
     if (
       state.wallet.hearth_oil < 2 &&
       state.wallet.timber >= 9 &&
@@ -954,9 +1338,16 @@ function runApothecaryAI(
     ) {
       craftRecipe(state, content, bus, 'warding_incense');
       v.taskTimer = 18.0;
+    } else if (
+      state.wallet.frostward_tea < 2 &&
+      state.wallet.frostleaf_mint >= 2 &&
+      state.wallet.cinder_apple >= 2
+    ) {
+      craftRecipe(state, content, bus, 'frostward_tea');
+      v.taskTimer = 18.0;
     }
   } else {
-    navigateVillagerTo(state, v, anchorX, anchorY);
+    navigateVillagerTo(state, v, anchorX, anchorY, anchorLayer);
   }
 }
 
@@ -968,14 +1359,25 @@ function runLanternsmithAI(
   anchorX: number,
   anchorY: number,
 ): void {
-  // Fuel un-overbright Hearth Beacons & Lantern Spires to Overbright (+2 fog push)
+  // Priority 1: Fuel un-overbright Surface Hearth Beacons & Lantern Spires (+2 fog push)
   let bestBeacon: BuildingEntity | null = null;
   let bestDistSq = Infinity;
+  const allowCavern = hasDiscoveredCavePortal(state);
+
   for (const b of state.buildings.values()) {
     if (b.ruined || b.overbright) continue;
+    if (b.layer === 1) {
+      if (!allowCavern || b.defId !== 'cavern_lantern') continue;
+      const dSq = (b.tx + 0.5 - v.x) ** 2 + (b.ty + 0.5 - v.y) ** 2 + (v.layer === 1 ? 0 : 120);
+      if (dSq < bestDistSq) {
+        bestDistSq = dSq;
+        bestBeacon = b;
+      }
+      continue;
+    }
     const def = content.buildings.get(b.defId);
     if (!def.isFogAnchor || def.overbrightBonus <= 0 || b.defId === 'cabin_hearth') continue;
-    const dSq = (b.tx + 0.5 - v.x) ** 2 + (b.ty + 0.5 - v.y) ** 2;
+    const dSq = (b.tx + 0.5 - v.x) ** 2 + (b.ty + 0.5 - v.y) ** 2 + (v.layer === 0 ? 0 : 120);
     if (dSq < bestDistSq) {
       bestDistSq = dSq;
       bestBeacon = b;
@@ -988,23 +1390,27 @@ function runLanternsmithAI(
       v.taskKind = 'work';
       const tx = bestBeacon.tx + 0.5;
       const ty = bestBeacon.ty + 0.5;
-      if (Math.hypot(v.x - tx, v.y - ty) <= 2.0) {
+      if (v.layer === bestBeacon.layer && Math.hypot(v.x - tx, v.y - ty) <= 2.0) {
         if (v.taskTimer <= 0) {
           bestBeacon.overbright = true;
-          state.wardFieldDirty = true;
+          if (bestBeacon.layer === 1) {
+            recomputeCavernLightField(state, content);
+          } else {
+            state.wardFieldDirty = true;
+          }
           state.lightsDirty = true;
           state.uiRevision++;
           v.taskTimer = 4.0;
         }
       } else {
-        navigateVillagerTo(state, v, tx, ty);
+        navigateVillagerTo(state, v, tx, ty, bestBeacon.layer);
       }
       return;
     }
   }
 
   v.taskKind = 'work';
-  navigateVillagerTo(state, v, anchorX, anchorY);
+  navigateVillagerTo(state, v, anchorX, anchorY, 0);
 }
 
 function runNightWatchAI(
@@ -1015,32 +1421,57 @@ function runNightWatchAI(
   anchorX: number,
   anchorY: number,
 ): void {
-  // Prefer manning nearest defense tower (combat != null) or outer Hearth Beacon
+  // Prefer manning outer surface defense towers (combat != null) or outer Hearth Beacons
   const cabin = state.buildings.get(state.cabinBuildingId);
   const cx = cabin ? cabin.tx + 1.5 : state.world.cabinAnchor.tx + 1.5;
   const cy = cabin ? cabin.ty + 1.5 : state.world.cabinAnchor.ty + 1.5;
 
-  const candidates: Array<{ building: BuildingEntity; score: number }> = [];
+  // Zero-alloc top-4 scored candidate tracking (supports up to 4 concurrent Watch constables cleanly)
+  let top1: BuildingEntity | null = null;
+  let score1 = -Infinity;
+  let top2: BuildingEntity | null = null;
+  let score2 = -Infinity;
+  let top3: BuildingEntity | null = null;
+  let score3 = -Infinity;
+  let top4: BuildingEntity | null = null;
+  let score4 = -Infinity;
+
   for (const b of state.buildings.values()) {
-    if (b.ruined || b.defId === 'cabin_hearth') continue;
+    if (b.ruined || b.layer !== 0 || b.defId === 'cabin_hearth') continue;
     const def = content.buildings.get(b.defId);
     if (def.combat === null && !def.isFogAnchor) continue;
     const distFromCabin = Math.hypot(b.tx + 0.5 - cx, b.ty + 0.5 - cy);
     const score = (def.combat !== null ? 30 : 10) + distFromCabin;
-    candidates.push({ building: b, score });
-  }
-  candidates.sort((a, b) => b.score - a.score);
 
-  v.taskKind = 'patrol';
-  for (let i = 0; i < candidates.length; i++) {
-    const post = candidates[i].building;
-    if (reserveSingleTarget(state, v, BUILDING_RES_OFFSET + post.id)) {
-      navigateVillagerTo(state, v, post.tx + 0.5, post.ty + 0.5);
-      return;
+    if (score > score1) {
+      top4 = top3; score4 = score3;
+      top3 = top2; score3 = score2;
+      top2 = top1; score2 = score1;
+      top1 = b; score1 = score;
+    } else if (score > score2) {
+      top4 = top3; score4 = score3;
+      top3 = top2; score3 = score2;
+      top2 = b; score2 = score;
+    } else if (score > score3) {
+      top4 = top3; score4 = score3;
+      top3 = b; score3 = score;
+    } else if (score > score4) {
+      top4 = b; score4 = score;
     }
   }
 
-  navigateVillagerTo(state, v, anchorX, anchorY);
+  v.taskKind = 'patrol';
+  const tryPost = (post: BuildingEntity | null): boolean => {
+    if (!post) return false;
+    if (reserveSingleTarget(state, v, BUILDING_RES_OFFSET + post.id)) {
+      navigateVillagerTo(state, v, post.tx + 0.5, post.ty + 0.5, 0);
+      return true;
+    }
+    return false;
+  };
+
+  if (tryPost(top1) || tryPost(top2) || tryPost(top3) || tryPost(top4)) return;
+  navigateVillagerTo(state, v, anchorX, anchorY, 0);
 }
 
 function runBakerAI(
@@ -1052,10 +1483,10 @@ function runBakerAI(
   anchorY: number,
 ): void {
   v.taskKind = state.isLanternNight ? 'socialize' : 'work';
-  navigateVillagerTo(state, v, anchorX, anchorY);
-  if (Math.hypot(v.x - anchorX, v.y - anchorY) <= 2.5 && v.taskTimer <= 0) {
+  navigateVillagerTo(state, v, anchorX, anchorY, 0);
+  if (v.layer === 0 && Math.hypot(v.x - anchorX, v.y - anchorY) <= 2.5 && v.taskTimer <= 0) {
     for (const other of state.villagers.values()) {
-      if (other.id === v.id || other.indoors) continue;
+      if (other.id === v.id || other.indoors || other.layer !== 0) continue;
       if ((other.x - v.x) ** 2 + (other.y - v.y) ** 2 <= 36) {
         other.warmth = Math.min(100, other.warmth + 4);
         other.social = Math.min(100, other.social + 4);
@@ -1065,19 +1496,22 @@ function runBakerAI(
   }
 }
 
-function pickSocialSpot(state: SimState, v: VillagerEntity): { x: number; y: number } {
+function pickSocialSpot(
+  state: SimState,
+  v: VillagerEntity,
+): { x: number; y: number; layer: WorldLayer } {
   // Prefer Hearth Bakery on Lantern Nights, then Autumn Benches, else Cabin porch
   if (state.isLanternNight || state.buffs.festivalActiveTonight) {
     for (const b of state.buildings.values()) {
-      if (!b.ruined && b.defId === 'hearth_bakery') {
-        return { x: b.tx + b.width * 0.5, y: b.ty + b.height + 0.5 };
+      if (!b.ruined && b.layer === 0 && b.defId === 'hearth_bakery') {
+        return { x: b.tx + b.width * 0.5, y: b.ty + b.height + 0.5, layer: 0 };
       }
     }
   }
   let nearestBench: BuildingEntity | null = null;
   let bestDist = Infinity;
   for (const b of state.buildings.values()) {
-    if (b.ruined || b.defId !== 'autumn_bench') continue;
+    if (b.ruined || b.defId !== 'autumn_bench' || b.layer !== v.layer) continue;
     const d = (b.tx + 0.5 - v.x) ** 2 + (b.ty + 0.5 - v.y) ** 2;
     if (d < bestDist) {
       bestDist = d;
@@ -1085,14 +1519,14 @@ function pickSocialSpot(state: SimState, v: VillagerEntity): { x: number; y: num
     }
   }
   if (nearestBench) {
-    return { x: nearestBench.tx + 0.5, y: nearestBench.ty + 0.5 };
+    return { x: nearestBench.tx + 0.5, y: nearestBench.ty + 0.5, layer: nearestBench.layer };
   }
   for (const b of state.buildings.values()) {
-    if (!b.ruined && b.defId === 'hearth_bakery') {
-      return { x: b.tx + b.width * 0.5, y: b.ty + b.height + 0.5 };
+    if (!b.ruined && b.layer === 0 && b.defId === 'hearth_bakery') {
+      return { x: b.tx + b.width * 0.5, y: b.ty + b.height + 0.5, layer: 0 };
     }
   }
-  return { x: state.world.porchCoord.tx + 0.5, y: state.world.porchCoord.ty + 0.5 };
+  return { x: state.world.porchCoord.tx + 0.5, y: state.world.porchCoord.ty + 0.5, layer: 0 };
 }
 
 function stepVillagerMovement(
@@ -1129,7 +1563,7 @@ function stepVillagerMovement(
   if (hasGoodCompanyAura(state, v)) speed *= 1.15;
 
   const emberFox = state.pets.get('ember_fox');
-  if (emberFox && emberFox.adopted) {
+  if (emberFox && emberFox.adopted && emberFox.layer === v.layer) {
     const dSq = (emberFox.x - v.x) ** 2 + (emberFox.y - v.y) ** 2;
     if (dSq <= 16) speed *= 1.1;
   }
@@ -1141,14 +1575,30 @@ function stepVillagerMovement(
 
   const curTx = Math.max(0, Math.min(state.world.grid.width - 1, Math.floor(v.x)));
   const curTy = Math.max(0, Math.min(state.world.grid.height - 1, Math.floor(v.y)));
-  if ((state.world.grid.tileFlags[state.world.tileIndex(curTx, curTy)] & TILE_FLAG_PATH) !== 0) {
+  const curIdx = state.world.tileIndex(curTx, curTy);
+  const pathFlags =
+    v.layer === 1 ? state.world.cavern.tileFlags[curIdx] : state.world.grid.tileFlags[curIdx];
+  if ((pathFlags & TILE_FLAG_PATH) !== 0) {
     speed *= 1.3;
+  }
+  if (v.layer === 1) {
+    speed *= getCavernLanternSpeedMultAt(state, v.x, v.y);
   }
 
   let goalX = v.taskTargetX;
   let goalY = v.taskTargetY;
   if (v.pathIndex < v.activePath.length) {
     const wp = v.activePath[v.pathIndex];
+    // Seamless bidirectional CavePortal layer transition
+    if (wp.layer !== undefined && wp.layer !== v.layer) {
+      v.layer = wp.layer;
+      v.x = wp.tx + 0.5;
+      v.y = wp.ty + 0.5;
+      v.prevX = v.x;
+      v.prevY = v.y;
+      v.pathIndex++;
+      return;
+    }
     goalX = wp.tx + 0.5;
     goalY = wp.ty + 0.5;
   }
@@ -1167,11 +1617,22 @@ function stepVillagerMovement(
   const step = Math.min(dist, speed * dt);
   const nx = v.x + (dx / dist) * step;
   const ny = v.y + (dy / dist) * step;
-  if (!state.world.isWalkableTerrain(Math.floor(nx), Math.floor(ny))) {
+  const nextTx = Math.floor(nx);
+  const nextTy = Math.floor(ny);
+
+  // Layer-aware walkability guard (allows Timber Footbridges on stream tiles!)
+  const walkable =
+    v.layer === 1
+      ? state.world.isWalkableOnLayer(nextTx, nextTy, 1)
+      : state.world.isWalkableTerrain(nextTx, nextTy) ||
+        (state.world.inBounds(nextTx, nextTy) &&
+          state.world.grid.moveCost[state.world.tileIndex(nextTx, nextTy)] < MOVE_COST_IMPASSABLE);
+  if (!walkable) {
     v.activePath = [];
     v.pathIndex = 0;
     return;
   }
+
   v.x = nx;
   v.y = ny;
   if (Math.abs(dx) > 0.02) {
@@ -1185,20 +1646,34 @@ export function stepVillagers(
   bus: SimulationEventBus,
   dt: number,
   staggerSlot: number,
+  spatialHash?: SpatialHashGrid,
 ): void {
   if (state.paused || state.phase === 'dawn_summary' || dt <= 0) return;
+
+  const weather = state.weather.current;
+  const isThunderstorm = weather === 'thunderstorm';
+  const isRainOrStorm =
+    weather === 'autumn_drizzle' ||
+    isThunderstorm ||
+    state.weather.rainIntensity >= 0.3;
 
   for (const v of state.villagers.values()) {
     stepVillagerMovement(state, content, v, dt);
 
-    // Zero-death Spooked retreat & Night Shelter checks
+    // Keep rain/storm cloak synced immediately
+    v.wearingCloak = isRainOrStorm && !v.indoors && v.layer === 0;
+
+    // Zero-death Spooked retreat, Night Shelter & Thunderstorm Shelter checks
     const home = getHomeAnchor(state, v);
+    const isWatch = v.jobId === 'night_watch';
+    const stormShelter = isThunderstorm && !isWatch;
     const mustShelter =
-      (v.spookedTimer > 0 && v.jobId !== 'night_watch') ||
+      (v.spookedTimer > 0 && !isWatch) ||
+      stormShelter ||
       v.scheduleBlock === 'night_shelter' ||
       v.scheduleBlock === 'watch_sleep' ||
       (v.scheduleBlock === 'dusk_ritual' &&
-        v.jobId !== 'night_watch' &&
+        !isWatch &&
         v.jobId !== 'tinker_carpenter' &&
         !state.isLanternNight &&
         !state.buffs.festivalActiveTonight);
@@ -1206,19 +1681,65 @@ export function stepVillagers(
     if (mustShelter) {
       const targetKind = v.spookedTimer > 0 ? 'retreat' : 'shelter';
       v.taskKind = targetKind;
-      if (Math.hypot(v.x - home.x, v.y - home.y) <= 1.6) {
+
+      if (stormShelter && v.spookedTimer <= 0 && v.scheduleBlock !== 'night_shelter') {
+        const shelter = pickStormShelter(state, v);
+        if (shelter.isCave) {
+          if (v.layer === 1) {
+            v.shelteredInCave = true;
+            v.indoors = false;
+            v.activePath = [];
+            v.pendingPath = null;
+          } else if (
+            shelter.portal &&
+            Math.hypot(
+              v.x - (shelter.portal.surfaceExitTx + 0.5),
+              v.y - (shelter.portal.surfaceExitTy + 0.5),
+            ) <= 1.8
+          ) {
+            v.layer = 1;
+            v.x = shelter.portal.cavernTx + 0.5;
+            v.y = shelter.portal.cavernTy + 0.5;
+            v.prevX = v.x;
+            v.prevY = v.y;
+            v.shelteredInCave = true;
+            v.indoors = false;
+            v.activePath = [];
+            v.pendingPath = null;
+          } else if (staggerSlot < 0 || v.id % 10 === staggerSlot) {
+            navigateVillagerTo(state, v, shelter.x, shelter.y, 1);
+          }
+          continue;
+        }
+
+        if (v.layer === 0 && Math.hypot(v.x - shelter.x, v.y - shelter.y) <= 1.6) {
+          v.indoors = true;
+          v.shelteredInCave = false;
+          v.activePath = [];
+          v.pendingPath = null;
+        } else if (staggerSlot < 0 || v.id % 10 === staggerSlot) {
+          navigateVillagerTo(state, v, shelter.x, shelter.y, 0);
+        }
+        continue;
+      }
+
+      if (v.layer === home.layer && Math.hypot(v.x - home.x, v.y - home.y) <= 1.6) {
         v.indoors = true;
+        v.shelteredInCave = false;
         v.activePath = [];
         v.pendingPath = null;
       } else if (staggerSlot < 0 || v.id % 10 === staggerSlot) {
-        navigateVillagerTo(state, v, home.x, home.y);
+        navigateVillagerTo(state, v, home.x, home.y, home.layer);
       }
       continue;
     }
 
-    // Wake / step back outside
+    // Wake / step back outside after shelter or storm ends
     if (v.indoors) {
       v.indoors = false;
+    }
+    if (v.shelteredInCave) {
+      v.shelteredInCave = false;
     }
 
     // Staggered 6 Hz AI decision tick
@@ -1228,36 +1749,36 @@ export function stepVillagers(
       v.scheduleBlock === 'midday_social' ||
       ((state.isLanternNight || state.buffs.festivalActiveTonight) &&
         v.scheduleBlock === 'dusk_ritual' &&
-        v.jobId !== 'night_watch')
+        !isWatch)
     ) {
       v.taskKind = 'socialize';
       const spot = pickSocialSpot(state, v);
-      navigateVillagerTo(state, v, spot.x, spot.y);
+      navigateVillagerTo(state, v, spot.x, spot.y, spot.layer);
       continue;
     }
 
     if (v.scheduleBlock === 'dawn_wake' || v.jobId === null) {
       v.taskKind = 'idle';
-      navigateVillagerTo(state, v, home.x, home.y);
+      navigateVillagerTo(state, v, home.x, home.y, home.layer);
       continue;
     }
 
     const work = getWorkAnchor(state, v);
     switch (v.jobId) {
       case 'woodcutter':
-        runWoodcutterAI(state, content, bus, v, work.x, work.y, work.building);
+        runWoodcutterAI(state, content, bus, v, work.x, work.y, work.building, spatialHash);
         break;
       case 'pumpkin_farmer':
         runPumpkinFarmerAI(state, content, bus, v, work.x, work.y);
         break;
       case 'stone_mason':
-        runStoneMasonAI(state, content, bus, v, work.x, work.y);
+        runStoneMasonAI(state, content, bus, v, work.x, work.y, spatialHash);
         break;
       case 'tinker_carpenter':
         runTinkerAI(state, content, bus, v, work.x, work.y);
         break;
       case 'apothecary':
-        runApothecaryAI(state, content, bus, v, work.x, work.y);
+        runApothecaryAI(state, content, bus, v, work.x, work.y, work.layer, spatialHash);
         break;
       case 'lanternsmith':
         runLanternsmithAI(state, content, bus, v, work.x, work.y);
@@ -1275,6 +1796,16 @@ export function stepVillagers(
 export function resetVillagersForDawn(state: SimState): void {
   for (const v of state.villagers.values()) {
     v.indoors = false;
+    v.shelteredInCave = false;
+    v.wearingCloak = false;
+    if (v.layer === 1) {
+      const home = getHomeAnchor(state, v);
+      v.layer = 0;
+      v.x = home.x;
+      v.y = home.y;
+      v.prevX = v.x;
+      v.prevY = v.y;
+    }
     v.spookedTimer = 0;
     v.activePath = [];
     v.pathIndex = 0;

@@ -11,20 +11,39 @@ import type {
   ShrineId,
   SimSpeed,
   TowerTargeting,
+  WeatherId,
+  WorldLayer,
 } from './types.ts';
 
 export type GameCommand =
   // World & Farming
-  | { readonly type: 'TEND_TILE'; readonly tx: number; readonly ty: number; readonly seedId?: CropId }
+  | {
+      readonly type: 'TEND_TILE';
+      readonly tx: number;
+      readonly ty: number;
+      readonly seedId?: CropId;
+      readonly layer?: WorldLayer;
+    }
   | { readonly type: 'SELECT_SEED'; readonly cropId: CropId }
-  | { readonly type: 'CLEAR_OBSTACLE'; readonly tx: number; readonly ty: number }
+  | { readonly type: 'CLEAR_OBSTACLE'; readonly tx: number; readonly ty: number; readonly layer?: WorldLayer }
   | { readonly type: 'BUY_SEED'; readonly cropId: CropId; readonly count?: number }
   // Buildings, Fog & Defenses
-  | { readonly type: 'PLACE_BUILDING'; readonly defId: BuildingId; readonly tx: number; readonly ty: number }
+  | {
+      readonly type: 'PLACE_BUILDING';
+      readonly defId: BuildingId;
+      readonly tx: number;
+      readonly ty: number;
+      readonly layer?: WorldLayer;
+    }
   | { readonly type: 'UPGRADE_BUILDING'; readonly entityId: EntityId }
   | { readonly type: 'REPAIR_BUILDING'; readonly entityId: EntityId }
   | { readonly type: 'SALVAGE_BUILDING'; readonly entityId: EntityId }
   | { readonly type: 'SET_TOWER_TARGETING'; readonly entityId: EntityId; readonly targeting: TowerTargeting }
+  // Subterranean Caverns & Living Weather (Rev 4.0)
+  | { readonly type: 'SET_ACTIVE_LAYER'; readonly layer: WorldLayer; readonly portalId?: number }
+  | { readonly type: 'DISCOVER_CAVE_PORTAL'; readonly portalId: number }
+  | { readonly type: 'FORAGE_CAVERN_NODE'; readonly tx: number; readonly ty: number }
+  | { readonly type: 'SET_WEATHER_OVERRIDE'; readonly weatherId: WeatherId | null }
   // Cabin, Economy & Crafting
   | { readonly type: 'STOKE_HEARTH' }
   | { readonly type: 'UPGRADE_CABIN' }
