@@ -1,0 +1,247 @@
+import { s, type SchemaValidator } from '../core/schema.ts';
+import { RESOURCE_IDS, type ResourceId } from '../core/types.ts';
+
+export type ResourceCategory = 'material' | 'crop' | 'ingredient' | 'crafted';
+
+export interface ResourceDef {
+  readonly id: ResourceId;
+  readonly label: string;
+  readonly shortLabel: string;
+  readonly icon: string;
+  readonly category: ResourceCategory;
+  readonly hudPrimary: boolean;
+  readonly giftBasePoints: number;
+  readonly color: string;
+  readonly description: string;
+}
+
+export const RESOURCE_DEF_SCHEMA: SchemaValidator<ResourceDef> = s.object({
+  id: s.oneOf(RESOURCE_IDS),
+  label: s.string({ minLength: 1 }),
+  shortLabel: s.string({ minLength: 1 }),
+  icon: s.string({ minLength: 1 }),
+  category: s.oneOf(['material', 'crop', 'ingredient', 'crafted'] as const),
+  hudPrimary: s.boolean(),
+  giftBasePoints: s.int({ min: 0, max: 100 }),
+  color: s.string({ minLength: 4 }),
+  description: s.string({ minLength: 1 }),
+});
+
+export const RESOURCE_DEFS: readonly ResourceDef[] = [
+  // Primary Materials (5 Top HUD pills)
+  {
+    id: 'timber',
+    label: 'Timber',
+    shortLabel: 'Wood',
+    icon: '🪵',
+    category: 'material',
+    hudPrimary: true,
+    giftBasePoints: 6,
+    color: '#c98a52',
+    description: 'Warm pine & driftwood logs for cottages, workplaces, fences, and hearth fuel.',
+  },
+  {
+    id: 'stone',
+    label: 'Cut Stone',
+    shortLabel: 'Stone',
+    icon: '🪨',
+    category: 'material',
+    hudPrimary: true,
+    giftBasePoints: 6,
+    color: '#a69fb0',
+    description: 'Chiseled cairn and basalt stone for foundations, cobblestone paths, and defenses.',
+  },
+  {
+    id: 'embers',
+    label: 'Embers',
+    shortLabel: 'Embers',
+    icon: '✨',
+    category: 'material',
+    hudPrimary: true,
+    giftBasePoints: 8,
+    color: '#ffd166',
+    description: 'Cozy autumn sparks earned from harvests, night defense, and Lanternsmiths.',
+  },
+  {
+    id: 'provisions',
+    label: 'Provisions',
+    shortLabel: 'Food',
+    icon: '🎃',
+    category: 'material',
+    hudPrimary: true,
+    giftBasePoints: 10,
+    color: '#ff9e42',
+    description: 'Town pantry rations keeping villagers warm, fed, and cheerful each morning.',
+  },
+  {
+    id: 'witchstone',
+    label: 'Witchstone',
+    shortLabel: 'Witch',
+    icon: '🔮',
+    category: 'material',
+    hudPrimary: true,
+    giftBasePoints: 16,
+    color: '#b85cff',
+    description: 'Arcane purple crystal from Obsidian Crags used for Lantern Spires and the Lighthouse.',
+  },
+
+  // Harvested Crops (Pantry, Crafting & Gifts)
+  {
+    id: 'cinder_pumpkin',
+    label: 'Cinder Pumpkin',
+    shortLabel: 'Pumpkin',
+    icon: '🎃',
+    category: 'crop',
+    hudPrimary: false,
+    giftBasePoints: 12,
+    color: '#ff8533',
+    description: 'Glowing hearth-warm gourd prized for Pumpkin Spice Cider and Harvest Feasts.',
+  },
+  {
+    id: 'wisp_berry',
+    label: 'Wisp Berry',
+    shortLabel: 'Berry',
+    icon: '🫐',
+    category: 'crop',
+    hudPrimary: false,
+    giftBasePoints: 12,
+    color: '#4dd4b0',
+    description: 'Luminous marshland ghostberry that brews into calming Ghostberry Jam.',
+  },
+  {
+    id: 'bone_turnip',
+    label: 'Bone Turnip',
+    shortLabel: 'Turnip',
+    icon: '🥕',
+    category: 'crop',
+    hudPrimary: false,
+    giftBasePoints: 10,
+    color: '#f2e8d5',
+    description: 'Crisp pale 1-day root vegetable loved by Tinkers and Wisp the Ghost Pup.',
+  },
+  {
+    id: 'moonbloom',
+    label: 'Moonbloom',
+    shortLabel: 'Bloom',
+    icon: '🌙',
+    category: 'crop',
+    hudPrimary: false,
+    giftBasePoints: 18,
+    color: '#c9a7ff',
+    description: 'Silvery nocturnal blossom essential for Warding Incense and Ward Crystals.',
+  },
+  {
+    id: 'cinder_apple',
+    label: 'Cinder Apple',
+    shortLabel: 'Apple',
+    icon: '🍎',
+    category: 'crop',
+    hudPrimary: false,
+    giftBasePoints: 14,
+    color: '#e85d3f',
+    description: 'Spiced scarlet orchard fruit that smells like autumn pies.',
+  },
+  {
+    id: 'salt_lavender',
+    label: 'Salt Lavender',
+    shortLabel: 'Lavender',
+    icon: '🪻',
+    category: 'crop',
+    hudPrimary: false,
+    giftBasePoints: 15,
+    color: '#8ec5ff',
+    description: 'Sea-breeze coastal herb used in Sea-Ward Incense and soothing teas.',
+  },
+
+  // Specialty Ingredients
+  {
+    id: 'spectral_dust',
+    label: 'Spectral Dust',
+    shortLabel: 'Dust',
+    icon: '💫',
+    category: 'ingredient',
+    hudPrimary: false,
+    giftBasePoints: 12,
+    color: '#9d8ce8',
+    description: 'Shimmering graveyard essence harvested alongside Moonblooms.',
+  },
+  {
+    id: 'sea_salt',
+    label: 'Sea Salt',
+    shortLabel: 'Salt',
+    icon: '🧂',
+    category: 'ingredient',
+    hudPrimary: false,
+    giftBasePoints: 10,
+    color: '#6bd6d1',
+    description: 'Crisp coastal crystals that banish sea-fog shrouds and calm ghostly winds.',
+  },
+
+  // Crafted Cozy Goods & Wards
+  {
+    id: 'pumpkin_cider',
+    label: 'Pumpkin Spice Cider',
+    shortLabel: 'Cider',
+    icon: '☕',
+    category: 'crafted',
+    hudPrimary: false,
+    giftBasePoints: 20,
+    color: '#ffb84d',
+    description: 'Town Toast: +15 Morale to all villagers & +25 Hearth Warmth for 1 day.',
+  },
+  {
+    id: 'ghostberry_jam',
+    label: 'Ghostberry Jam',
+    shortLabel: 'Jam',
+    icon: '🫙',
+    category: 'crafted',
+    hudPrimary: false,
+    giftBasePoints: 22,
+    color: '#76f7df',
+    description: 'Instantly cures Spooked mood, restores villager rest, and makes a beloved gift.',
+  },
+  {
+    id: 'warding_incense',
+    label: 'Warding Incense',
+    shortLabel: 'Incense',
+    icon: '🕯️',
+    category: 'crafted',
+    hudPrimary: false,
+    giftBasePoints: 16,
+    color: '#c9a7ff',
+    description: 'Night Buff: All Beacons gain Overbright (+2 fog push) & fog-beasts move 15% slower.',
+  },
+  {
+    id: 'hearth_oil',
+    label: 'Bog-Peat Hearth Oil',
+    shortLabel: 'Oil',
+    icon: '🪔',
+    category: 'crafted',
+    hudPrimary: false,
+    giftBasePoints: 12,
+    color: '#ff9e42',
+    description: 'Auto-stokes Cabin Hearth (+40 Warmth) and keeps Beacons Overbright for 2 nights.',
+  },
+  {
+    id: 'ward_crystal',
+    label: 'Ward Crystal',
+    shortLabel: 'Crystal',
+    icon: '💎',
+    category: 'crafted',
+    hudPrimary: false,
+    giftBasePoints: 20,
+    color: '#b85cff',
+    description: 'Refined arcane lens for high-tier Biome Shrines, Lantern Spires & Salt-Bells.',
+  },
+  {
+    id: 'harvest_feast',
+    label: "All Hallows' Feast",
+    shortLabel: 'Feast',
+    icon: '🥧',
+    category: 'crafted',
+    hudPrimary: false,
+    giftBasePoints: 25,
+    color: '#ffd166',
+    description: 'Triggers a peaceful Lantern Festival tonight: 2x villager bonds & bonus Ferry visitor!',
+  },
+];

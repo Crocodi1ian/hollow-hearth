@@ -1,0 +1,245 @@
+import { deepFreeze } from '../core/schema.ts';
+import type {
+  BiomeId,
+  BuildingId,
+  CropId,
+  DifficultyPreset,
+  EnemyId,
+  JobId,
+  MoonModifier,
+  ObstacleKind,
+  PetId,
+  RecipeId,
+  ResourceId,
+  ShrineId,
+  TraitId,
+  VillagerArchetypeId,
+} from '../core/types.ts';
+import { BIOME_DEF_SCHEMA, BIOME_DEFS, type BiomeDef } from './biomes.ts';
+import {
+  BUILDING_DEF_SCHEMA,
+  BUILDING_DEFS,
+  CABIN_TIERS,
+  type BuildingDef,
+  type CabinTierDef,
+} from './buildings.ts';
+import { CROP_DEF_SCHEMA, CROP_DEFS, type CropDef } from './crops.ts';
+import { ENEMY_DEF_SCHEMA, ENEMY_DEFS, type EnemyDef } from './enemies.ts';
+import { JOB_DEF_SCHEMA, JOB_DEFS, type JobDef } from './jobs.ts';
+import { PET_DEF_SCHEMA, PET_DEFS, type PetDef } from './pets.ts';
+import {
+  COZINESS_STAR_THRESHOLDS,
+  DIFFICULTY_DEFS,
+  MOON_MODIFIERS,
+  OBSTACLE_DEF_SCHEMA,
+  OBSTACLE_DEFS,
+  ONBOARDING_STEPS,
+  RECLAMATION_TIERS,
+  type DifficultyDef,
+  type MoonModifierDef,
+  type ObstacleDef,
+  type OnboardingStepDef,
+  type ReclamationTierDef,
+} from './progression.ts';
+import { RECIPE_DEF_SCHEMA, RECIPE_DEFS, type RecipeDef } from './recipes.ts';
+import {
+  ContentTable,
+  runCrossReferenceValidation,
+  sortModPacks,
+  type ContentRegistries,
+  type ContentTableName,
+  type ModLoadDiagnostic,
+  type ModPack,
+} from './registry.ts';
+import { RESOURCE_DEF_SCHEMA, RESOURCE_DEFS, type ResourceDef } from './resources.ts';
+import { SHRINE_DEF_SCHEMA, SHRINE_DEFS, type ShrineDef } from './shrines.ts';
+import {
+  PROCEDURAL_FIRST_NAMES,
+  PROCEDURAL_LAST_NAMES,
+  TRAIT_DEF_SCHEMA,
+  TRAIT_DEFS,
+  VILLAGER_TEMPLATE_SCHEMA,
+  VILLAGER_TEMPLATES,
+  type TraitDef,
+  type VillagerTemplateDef,
+} from './villagers.ts';
+
+export function createContentRegistries(mods: readonly ModPack[] = []): ContentRegistries {
+  const biomes = new ContentTable<BiomeId, BiomeDef>('biomes', BIOME_DEF_SCHEMA);
+  const resources = new ContentTable<ResourceId, ResourceDef>('resources', RESOURCE_DEF_SCHEMA);
+  const crops = new ContentTable<CropId, CropDef>('crops', CROP_DEF_SCHEMA);
+  const recipes = new ContentTable<RecipeId, RecipeDef>('recipes', RECIPE_DEF_SCHEMA);
+  const buildings = new ContentTable<BuildingId, BuildingDef>('buildings', BUILDING_DEF_SCHEMA);
+  const jobs = new ContentTable<JobId, JobDef>('jobs', JOB_DEF_SCHEMA);
+  const traits = new ContentTable<TraitId, TraitDef>('traits', TRAIT_DEF_SCHEMA);
+  const villagers = new ContentTable<VillagerArchetypeId, VillagerTemplateDef>(
+    'villagers',
+    VILLAGER_TEMPLATE_SCHEMA,
+  );
+  const pets = new ContentTable<PetId, PetDef>('pets', PET_DEF_SCHEMA);
+  const enemies = new ContentTable<EnemyId, EnemyDef>('enemies', ENEMY_DEF_SCHEMA);
+  const shrines = new ContentTable<ShrineId, ShrineDef>('shrines', SHRINE_DEF_SCHEMA);
+
+  for (const def of BIOME_DEFS) biomes.register(def);
+  for (const def of RESOURCE_DEFS) resources.register(def);
+  for (const def of CROP_DEFS) crops.register(def);
+  for (const def of RECIPE_DEFS) recipes.register(def);
+  for (const def of BUILDING_DEFS) buildings.register(def);
+  for (const def of JOB_DEFS) jobs.register(def);
+  for (const def of TRAIT_DEFS) traits.register(def);
+  for (const def of VILLAGER_TEMPLATES) villagers.register(def);
+  for (const def of PET_DEFS) pets.register(def);
+  for (const def of ENEMY_DEFS) enemies.register(def);
+  for (const def of SHRINE_DEFS) shrines.register(def);
+
+  const tableMap: Record<ContentTableName, ContentTable<string, { readonly id: string }>> = {
+    biomes: biomes as unknown as ContentTable<string, { readonly id: string }>,
+    resources: resources as unknown as ContentTable<string, { readonly id: string }>,
+    crops: crops as unknown as ContentTable<string, { readonly id: string }>,
+    recipes: recipes as unknown as ContentTable<string, { readonly id: string }>,
+    buildings: buildings as unknown as ContentTable<string, { readonly id: string }>,
+    jobs: jobs as unknown as ContentTable<string, { readonly id: string }>,
+    traits: traits as unknown as ContentTable<string, { readonly id: string }>,
+    villagers: villagers as unknown as ContentTable<string, { readonly id: string }>,
+    pets: pets as unknown as ContentTable<string, { readonly id: string }>,
+    enemies: enemies as unknown as ContentTable<string, { readonly id: string }>,
+    shrines: shrines as unknown as ContentTable<string, { readonly id: string }>,
+  };
+
+  const diagnostics: ModLoadDiagnostic[] = [];
+  if (mods.length > 0) {
+    let ordered: ModPack[] = [];
+    try {
+      ordered = sortModPacks(mods);
+    } catch (err) {
+      diagnostics.push({
+        modId: 'mod-loader',
+        status: 'quarantined',
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+
+    for (const mod of ordered) {
+      const touchedTables = new Set<ContentTableName>();
+      const snapshots = new Map<ContentTableName, Map<string, Readonly<{ readonly id: string }>>>();
+      try {
+        for (const patch of mod.patches) {
+          const table = tableMap[patch.table];
+          if (!table) {
+            throw new Error(`Unknown content table "${String(patch.table)}"`);
+          }
+          if (!touchedTables.has(patch.table)) {
+            touchedTables.add(patch.table);
+            snapshots.set(patch.table, table.snapshot());
+          }
+          table.applyPatch(mod.modId, patch);
+        }
+        diagnostics.push({ modId: mod.modId, status: 'applied' });
+      } catch (err) {
+        for (const [tName, snap] of snapshots.entries()) {
+          tableMap[tName].restore(snap);
+        }
+        diagnostics.push({
+          modId: mod.modId,
+          status: 'quarantined',
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
+  const obstaclesRecord = {} as Record<ObstacleKind, Readonly<ObstacleDef>>;
+  for (const rawObs of OBSTACLE_DEFS) {
+    const parsed = OBSTACLE_DEF_SCHEMA.parse(rawObs, `core:obstacles:${rawObs.kind}`);
+    obstaclesRecord[parsed.kind] = deepFreeze(parsed);
+  }
+
+  const moonRecord = {} as Record<MoonModifier, Readonly<MoonModifierDef>>;
+  for (const m of MOON_MODIFIERS) {
+    moonRecord[m.id] = deepFreeze(m);
+  }
+
+  const diffRecord = {} as Record<DifficultyPreset, Readonly<DifficultyDef>>;
+  for (const d of DIFFICULTY_DEFS) {
+    diffRecord[d.id] = deepFreeze(d);
+  }
+
+  const registries: ContentRegistries = {
+    biomes,
+    resources,
+    crops,
+    recipes,
+    buildings,
+    jobs,
+    traits,
+    villagers,
+    pets,
+    enemies,
+    shrines,
+    cabinTiers: deepFreeze([...CABIN_TIERS]),
+    obstacles: deepFreeze(obstaclesRecord),
+    reclamationTiers: deepFreeze([...RECLAMATION_TIERS]),
+    moonModifiers: deepFreeze(moonRecord),
+    difficulties: deepFreeze(diffRecord),
+    onboardingSteps: deepFreeze([...ONBOARDING_STEPS]),
+    modDiagnostics: deepFreeze(diagnostics),
+    validateCrossReferences(): string[] {
+      return runCrossReferenceValidation(registries);
+    },
+  };
+
+  const crossRefErrors = registries.validateCrossReferences();
+  if (crossRefErrors.length > 0 && mods.length === 0) {
+    throw new Error(`[ContentRegistry] Core cross-reference errors:\n${crossRefErrors.join('\n')}`);
+  }
+
+  return Object.freeze(registries);
+}
+
+export const DEFAULT_CONTENT: ContentRegistries = createContentRegistries();
+
+export {
+  BIOME_DEFS,
+  BUILDING_DEFS,
+  CABIN_TIERS,
+  COZINESS_STAR_THRESHOLDS,
+  CROP_DEFS,
+  DIFFICULTY_DEFS,
+  ENEMY_DEFS,
+  JOB_DEFS,
+  MOON_MODIFIERS,
+  OBSTACLE_DEFS,
+  ONBOARDING_STEPS,
+  PET_DEFS,
+  PROCEDURAL_FIRST_NAMES,
+  PROCEDURAL_LAST_NAMES,
+  RECIPE_DEFS,
+  RECLAMATION_TIERS,
+  RESOURCE_DEFS,
+  SHRINE_DEFS,
+  TRAIT_DEFS,
+  VILLAGER_TEMPLATES,
+};
+
+export type {
+  BiomeDef,
+  BuildingDef,
+  CabinTierDef,
+  ContentRegistries,
+  CropDef,
+  DifficultyDef,
+  EnemyDef,
+  JobDef,
+  ModLoadDiagnostic,
+  ModPack,
+  MoonModifierDef,
+  ObstacleDef,
+  OnboardingStepDef,
+  PetDef,
+  RecipeDef,
+  ReclamationTierDef,
+  ResourceDef,
+  ShrineDef,
+  TraitDef,
+  VillagerTemplateDef,
+};
