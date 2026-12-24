@@ -1,0 +1,850 @@
+/* Side Drawer Shell, Town Panel, Character Card, Schedule Wheel, Pets, Cabin, Inspector, Guide, Settings */
+
+.hh-drawer-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  pointer-events: none;
+  display: flex;
+  justify-content: flex-end;
+  align-items: stretch;
+  padding:
+    max(calc(60px * var(--ui-scale)), var(--safe-top))
+    max(var(--hud-inset-x), var(--safe-right))
+    max(calc(12px * var(--ui-scale)), var(--safe-bottom))
+    12px;
+}
+
+.hh-drawer-backdrop.is-modal-scrim {
+  pointer-events: auto;
+  background: rgba(6, 4, 14, 0.62);
+  backdrop-filter: blur(3px);
+}
+
+.hh-sheet {
+  width: min(calc(390px * var(--ui-scale)), calc(100vw - 24px));
+  max-height: 100%;
+  border-radius: calc(20px * var(--ui-scale));
+  background: var(--panel-wood);
+  border: 1px solid rgba(246, 183, 86, 0.48);
+  box-shadow: 0 22px 56px rgba(0, 0, 0, 0.72);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: hh-drawer-in 0.18s ease-out;
+}
+
+.hh-sheet-grabber {
+  display: none;
+}
+
+.hh-sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: calc(11px * var(--ui-scale)) calc(12px * var(--ui-scale)) calc(9px * var(--ui-scale)) calc(15px * var(--ui-scale));
+  border-bottom: 1px solid rgba(246, 183, 86, 0.2);
+}
+
+.hh-sheet-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: calc(17px * var(--ui-scale));
+  font-weight: 700;
+  color: var(--gold-bright);
+}
+
+.hh-sheet-close {
+  width: calc(36px * var(--ui-scale));
+  height: calc(36px * var(--ui-scale));
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(246, 183, 86, 0.28);
+  color: var(--parchment);
+  font-size: calc(15px * var(--ui-scale));
+  font-weight: 800;
+}
+
+.hh-sheet-close:hover {
+  border-color: var(--gold);
+  background: rgba(246, 183, 86, 0.18);
+}
+
+.hh-drawer-nav {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 3px;
+  padding: calc(6px * var(--ui-scale)) calc(8px * var(--ui-scale));
+  background: rgba(12, 9, 24, 0.65);
+  border-bottom: 1px solid rgba(246, 183, 86, 0.16);
+}
+
+.hh-drawer-tab {
+  min-height: calc(40px * var(--ui-scale));
+  padding: 4px 2px;
+  border-radius: 9px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  color: var(--parchment-dim);
+  border: 1px solid transparent;
+}
+
+.hh-drawer-tab.is-active {
+  background: rgba(70, 48, 88, 0.9);
+  border-color: var(--gold);
+  color: var(--gold-bright);
+}
+
+.hh-drawer-tab-icon {
+  font-size: calc(14px * var(--ui-scale));
+  line-height: 1;
+}
+
+.hh-drawer-tab-label {
+  font-size: calc(9.5px * var(--ui-scale));
+  font-weight: 800;
+}
+
+.hh-sheet-body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: calc(11px * var(--ui-scale)) calc(12px * var(--ui-scale)) calc(16px * var(--ui-scale));
+  display: flex;
+  flex-direction: column;
+  gap: calc(10px * var(--ui-scale));
+}
+
+.hh-drawer-panel {
+  display: flex;
+  flex-direction: column;
+  gap: calc(10px * var(--ui-scale));
+}
+
+/* Shared Card, Tag & Control Primitives */
+.hh-panel-summary,
+.hh-tag-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}
+
+.hh-section-label {
+  font-size: calc(11px * var(--ui-scale));
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--gold);
+  margin-top: 2px;
+}
+
+.hh-muted-note {
+  font-size: calc(11.5px * var(--ui-scale));
+  line-height: 1.38;
+  color: var(--parchment-dim);
+}
+
+.hh-tag {
+  font-size: calc(10.5px * var(--ui-scale));
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--panel-card-deep);
+  border: 1px solid rgba(246, 183, 86, 0.22);
+  color: var(--parchment-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.hh-tag--mint {
+  border-color: rgba(118, 247, 223, 0.46);
+  color: var(--mint);
+}
+
+.hh-tag--gold {
+  border-color: rgba(246, 183, 86, 0.52);
+  color: var(--gold-bright);
+}
+
+.hh-tag--warn {
+  border-color: rgba(255, 123, 59, 0.65);
+  color: #ffc2a8;
+}
+
+.hh-card-list {
+  display: flex;
+  flex-direction: column;
+  gap: calc(8px * var(--ui-scale));
+}
+
+.hh-empty-card {
+  padding: calc(14px * var(--ui-scale));
+  border-radius: 14px;
+  background: var(--panel-card);
+  border: 1px dashed rgba(246, 183, 86, 0.32);
+  font-size: calc(12px * var(--ui-scale));
+  line-height: 1.45;
+  color: var(--parchment-dim);
+  text-align: center;
+}
+
+.hh-select {
+  width: 100%;
+  min-height: calc(36px * var(--ui-scale));
+  padding: 4px 10px;
+  border-radius: 10px;
+  background: var(--panel-card-deep);
+  border: 1px solid rgba(246, 183, 86, 0.34);
+  color: var(--parchment);
+  font-size: calc(12px * var(--ui-scale));
+  font-weight: 700;
+}
+
+.hh-mini-btn {
+  min-width: calc(34px * var(--ui-scale));
+  min-height: calc(34px * var(--ui-scale));
+  border-radius: 9px;
+  background: var(--panel-card-deep);
+  border: 1px solid rgba(246, 183, 86, 0.28);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: calc(14px * var(--ui-scale));
+}
+
+.hh-mini-btn:hover {
+  border-color: var(--gold);
+}
+
+.hh-subtabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.hh-subtab-btn {
+  min-height: calc(36px * var(--ui-scale));
+  padding: 4px 6px;
+  border-radius: 10px;
+  background: var(--panel-card-deep);
+  border: 1px solid rgba(246, 183, 86, 0.22);
+  font-size: calc(11px * var(--ui-scale));
+  font-weight: 800;
+  color: var(--parchment-dim);
+}
+
+.hh-subtab-btn.is-active {
+  background: rgba(70, 48, 88, 0.94);
+  border-color: var(--gold);
+  color: var(--gold-bright);
+}
+
+.hh-chip-scroll {
+  display: flex;
+  gap: 5px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.hh-filter-chip {
+  flex: 0 0 auto;
+  min-height: calc(32px * var(--ui-scale));
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--panel-card-deep);
+  border: 1px solid rgba(246, 183, 86, 0.24);
+  font-size: calc(11px * var(--ui-scale));
+  font-weight: 800;
+  color: var(--parchment-dim);
+}
+
+.hh-filter-chip.is-active {
+  background: rgba(246, 183, 86, 0.22);
+  border-color: var(--gold);
+  color: var(--gold-bright);
+}
+
+.hh-cost-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.hh-cost-chip {
+  font-size: calc(11px * var(--ui-scale));
+  font-weight: 800;
+  padding: 2px 7px;
+  border-radius: 8px;
+  background: var(--panel-card-deep);
+  border: 1px solid rgba(246, 183, 86, 0.22);
+  font-variant-numeric: tabular-nums;
+}
+
+.hh-cost-chip.is-missing {
+  color: var(--missing);
+  border-color: rgba(255, 138, 122, 0.45);
+}
+
+/* ===========================
+   TOWN PANEL & CHARACTER CARD
+   =========================== */
+
+.hh-job-balance-strip {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.hh-job-chip {
+  padding: 4px 2px;
+  border-radius: 8px;
+  background: var(--panel-card-deep);
+  border: 1px solid rgba(246, 183, 86, 0.16);
+  text-align: center;
+  font-size: calc(10.5px * var(--ui-scale));
+  font-weight: 800;
+  color: var(--parchment-dim);
+}
+
+.hh-job-chip.is-filled {
+  border-color: rgba(118, 247, 223, 0.42);
+  color: var(--parchment);
+}
+
+.hh-visitor-banner {
+  padding: 10px 11px;
+  border-radius: 13px;
+  background: linear-gradient(135deg, rgba(46, 76, 86, 0.46) 0%, rgba(34, 24, 56, 0.92) 100%);
+  border: 1px solid rgba(118, 247, 223, 0.48);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hh-visitor-name {
+  font-size: calc(12.5px * var(--ui-scale));
+  font-weight: 800;
+  color: var(--mint);
+}
+
+.hh-visitor-sub {
+  font-size: calc(11px * var(--ui-scale));
+  color: var(--parchment-dim);
+}
+
+.hh-roster-row,
+.hh-char-card,
+.hh-pet-card,
+.hh-cabin-card,
+.hh-shrine-card,
+.hh-insp-card,
+.hh-guide-card {
+  padding: calc(10px * var(--ui-scale));
+  border-radius: 14px;
+  background: var(--panel-card);
+  border: 1px solid var(--border-amber);
+  display: flex;
+  flex-direction: column;
+  gap: calc(7px * var(--ui-scale));
+}
+
+.hh-roster-top,
+.hh-char-head,
+.hh-pet-head,
+.hh-cabin-head,
+.hh-shrine-head,
+.hh-insp-head,
+.hh-guide-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hh-avatar {
+  flex: 0 0 auto;
+  width: calc(36px * var(--ui-scale));
+  height: calc(36px * var(--ui-scale));
+  border-radius: 11px;
+  border: 2px solid var(--gold);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: calc(17px * var(--ui-scale));
+}
+
+.hh-avatar--lg {
+  width: calc(44px * var(--ui-scale));
+  height: calc(44px * var(--ui-scale));
+  font-size: calc(21px * var(--ui-scale));
+}
+
+.hh-roster-meta,
+.hh-char-head-text,
+.hh-pet-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.hh-roster-name-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.hh-link-name {
+  font-size: calc(13px * var(--ui-scale));
+  font-weight: 800;
+  color: var(--gold-bright);
+  text-align: left;
+}
+
+.hh-link-name:hover {
+  text-decoration: underline;
+}
+
+.hh-roster-sub,
+.hh-pet-sub,
+.hh-char-title,
+.hh-char-task {
+  font-size: calc(11px * var(--ui-scale));
+  color: var(--parchment-dim);
+}
+
+.hh-char-name,
+.hh-pet-name,
+.hh-cabin-title,
+.hh-insp-title,
+.hh-guide-title,
+.hh-shrine-name {
+  font-family: var(--font-display);
+  font-size: calc(14px * var(--ui-scale));
+  font-weight: 700;
+  color: var(--gold-bright);
+}
+
+.hh-roster-actions {
+  display: flex;
+  gap: 4px;
+}
+
+.hh-mood-badge {
+  font-size: calc(10px * var(--ui-scale));
+  font-weight: 800;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--panel-card-deep);
+}
+
+.hh-mood-badge.is-radiant { color: var(--gold-bright); }
+.hh-mood-badge.is-cozy { color: var(--leaf); }
+.hh-mood-badge.is-spooked { color: var(--missing); }
+
+.hh-assign-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.hh-wheel-needs-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.hh-schedule-wheel {
+  flex: 0 0 auto;
+  width: calc(106px * var(--ui-scale));
+  height: calc(106px * var(--ui-scale));
+}
+
+.hh-needs-col {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hh-need-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.hh-need-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: calc(11px * var(--ui-scale));
+  font-weight: 700;
+  color: var(--parchment);
+}
+
+.hh-need-track {
+  width: 100%;
+  height: calc(7px * var(--ui-scale));
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+}
+
+.hh-need-track--lg {
+  height: calc(10px * var(--ui-scale));
+}
+
+.hh-need-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.2s ease;
+}
+
+.hh-need-fill.is-warmth,
+.hh-need-fill.is-warmth-toasty { background: linear-gradient(90deg, #ff7b3b, #ffd166); }
+.hh-need-fill.is-warmth-cozy { background: linear-gradient(90deg, #e08d42, #f6b756); }
+.hh-need-fill.is-warmth-chilly { background: linear-gradient(90deg, #6ba4e8, #9ad1ff); }
+.hh-need-fill.is-rest { background: linear-gradient(90deg, #8b74d6, #c9a7ff); }
+.hh-need-fill.is-social { background: linear-gradient(90deg, #4db89c, #76f7df); }
+.hh-need-fill.is-reclaim { background: linear-gradient(90deg, #ff8533, #ffd166, #76f7df); }
+.hh-need-fill.is-danger { background: linear-gradient(90deg, #ff4757, #ff8a7a); }
+
+.hh-perk-box,
+.hh-favor-box,
+.hh-upgrade-box,
+.hh-nook-banner,
+.hh-reclaim-card,
+.hh-lighthouse-card {
+  padding: 9px 10px;
+  border-radius: 12px;
+  background: var(--panel-card-deep);
+  border: 1px solid rgba(246, 183, 86, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.hh-perk-head,
+.hh-upgrade-head,
+.hh-nook-title,
+.hh-reclaim-title,
+.hh-lighthouse-title {
+  font-size: calc(12px * var(--ui-scale));
+  font-weight: 800;
+  color: var(--gold-bright);
+}
+
+.hh-perk-desc,
+.hh-favor-text,
+.hh-nook-sub,
+.hh-pet-perk {
+  font-size: calc(11.5px * var(--ui-scale));
+  line-height: 1.38;
+  color: var(--parchment);
+}
+
+.hh-gift-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 7px;
+  border-radius: 10px;
+  background: var(--panel-card-deep);
+  border: 1px solid rgba(246, 183, 86, 0.34);
+}
+
+.hh-gift-btn {
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: rgba(42, 30, 64, 0.9);
+  border: 1px solid rgba(246, 183, 86, 0.24);
+  font-size: calc(11px * var(--ui-scale));
+  font-weight: 700;
+}
+
+.hh-gift-btn.is-favorite {
+  border-color: var(--gold);
+  color: var(--gold-bright);
+}
+
+.hh-constellation-wrap {
+  padding: 10px;
+  border-radius: 14px;
+  background: var(--panel-card-deep);
+  border: 1px solid var(--border-amber);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.hh-constellation-svg {
+  width: 100%;
+  max-width: 300px;
+  height: auto;
+}
+
+.hh-constellation-legend {
+  font-size: calc(10.5px * var(--ui-scale));
+  color: var(--parchment-dim);
+  text-align: center;
+}
+
+/* Cabin Recipes, Shrines & Lighthouse */
+.hh-recipe-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 8px;
+}
+
+.hh-recipe-card {
+  padding: 9px 10px;
+  border-radius: 12px;
+  background: var(--panel-card);
+  border: 1px solid var(--border-amber);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.hh-recipe-card.is-locked {
+  opacity: 0.65;
+}
+
+.hh-recipe-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+
+.hh-recipe-name {
+  font-size: calc(12.5px * var(--ui-scale));
+  font-weight: 800;
+  color: var(--gold-bright);
+}
+
+.hh-recipe-desc {
+  font-size: calc(11px * var(--ui-scale));
+  color: var(--parchment);
+  line-height: 1.35;
+}
+
+.hh-lighthouse-card.is-lit {
+  border-color: var(--mint);
+  background: linear-gradient(135deg, rgba(44, 86, 82, 0.36) 0%, rgba(24, 18, 42, 0.92) 100%);
+}
+
+.hh-raid-row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 6px;
+  align-items: center;
+}
+
+.hh-shrine-card.is-cleansed {
+  border-color: rgba(118, 247, 223, 0.45);
+}
+
+.hh-shrine-card.is-shrouded {
+  opacity: 0.68;
+}
+
+.hh-insp-card.is-ruined {
+  border-color: rgba(255, 123, 59, 0.64);
+}
+
+.hh-target-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hh-color-swatch {
+  width: 18px;
+  height: 18px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  flex: 0 0 auto;
+}
+
+/* Settings, Sliders, Segmented & Save Code */
+.hh-setting-block {
+  padding: 9px 10px;
+  border-radius: 13px;
+  background: var(--panel-card);
+  border: 1px solid var(--border-amber);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.hh-segmented {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.hh-seg-btn {
+  flex: 1 1 auto;
+  min-height: calc(34px * var(--ui-scale));
+  padding: 4px 8px;
+  border-radius: 9px;
+  background: var(--panel-card-deep);
+  border: 1px solid rgba(246, 183, 86, 0.22);
+  font-size: calc(11px * var(--ui-scale));
+  font-weight: 800;
+  color: var(--parchment-dim);
+}
+
+.hh-seg-btn.is-active {
+  background: rgba(246, 183, 86, 0.24);
+  border-color: var(--gold);
+  color: var(--gold-bright);
+}
+
+.hh-toggle-row {
+  width: 100%;
+  min-height: calc(48px * var(--ui-scale));
+  padding: 8px 11px;
+  border-radius: 13px;
+  background: var(--panel-card);
+  border: 1px solid var(--border-amber);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+}
+
+.hh-toggle-row:hover {
+  border-color: var(--border-amber-strong);
+}
+
+.hh-toggle-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hh-toggle-title {
+  font-size: calc(12.5px * var(--ui-scale));
+  font-weight: 800;
+  color: var(--parchment);
+}
+
+.hh-toggle-sub {
+  font-size: calc(10.5px * var(--ui-scale));
+  color: var(--parchment-dim);
+}
+
+.hh-toggle-pill {
+  flex: 0 0 auto;
+  min-width: calc(62px * var(--ui-scale));
+  padding: 4px 9px;
+  border-radius: 999px;
+  text-align: center;
+  font-size: calc(10.5px * var(--ui-scale));
+  font-weight: 800;
+  background: rgba(136, 212, 152, 0.22);
+  color: #cdf5d4;
+  border: 1px solid rgba(136, 212, 152, 0.48);
+}
+
+.hh-toggle-pill.is-off {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--parchment-dim);
+  border-color: rgba(203, 187, 168, 0.24);
+}
+
+.hh-slider-row {
+  padding: 9px 11px;
+  border-radius: 13px;
+  background: var(--panel-card);
+  border: 1px solid var(--border-amber);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hh-slider-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: calc(12px * var(--ui-scale));
+  font-weight: 800;
+}
+
+.hh-slider-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.hh-slider-val {
+  font-size: calc(11px * var(--ui-scale));
+  color: var(--gold-bright);
+  font-variant-numeric: tabular-nums;
+}
+
+.hh-slider {
+  width: 100%;
+  accent-color: var(--gold);
+  cursor: pointer;
+}
+
+.hh-savecode-desc {
+  font-size: calc(11px * var(--ui-scale));
+  color: var(--parchment-dim);
+  line-height: 1.35;
+}
+
+.hh-savecode-input {
+  width: 100%;
+  min-height: 62px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--panel-card-deep);
+  border: 1px solid rgba(246, 183, 86, 0.28);
+  color: var(--parchment);
+  font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
+  font-size: calc(11px * var(--ui-scale));
+  resize: vertical;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.hh-settings-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.hh-hotkey-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: calc(11px * var(--ui-scale));
+  color: var(--parchment-dim);
+}
+
+.hh-hotkey-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hh-hotkey-key {
+  font-weight: 800;
+  color: var(--gold-bright);
+  background: var(--panel-card-deep);
+  border: 1px solid rgba(246, 183, 86, 0.3);
+  border-radius: 6px;
+  padding: 2px 6px;
+  font-size: calc(10px * var(--ui-scale));
+  white-space: nowrap;
+}

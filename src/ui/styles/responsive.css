@@ -1,0 +1,468 @@
+/* 5-Device Multi-OLED Responsive Rules:
+   Desktop Standard · 32:9 Super-Ultrawide (1920px safe zone) · 4K OLED TV (160% + overscan) ·
+   Hybrid Touch Laptop (.is-touch-input) · Mobile Compact Landscape (>=72% playfield) · Mobile Portrait (100dvh Bottom Sheets) */
+
+/* ================================================================
+   HYBRID TOUCH LAPTOP & COARSE POINTER ERGONOMICS
+   ================================================================ */
+
+.hh-shell.is-touch-input .hh-icon-btn,
+.hh-shell.is-touch-input .hh-res-pill--pantry,
+.hh-shell.is-touch-input .hh-dock-tab-btn,
+.hh-shell.is-touch-input .hh-btn {
+  min-height: calc(44px * var(--ui-scale));
+}
+
+.hh-shell.is-touch-input .hh-toast-layer {
+  bottom: calc(150px * var(--ui-scale));
+}
+
+/* ================================================================
+   32:9 SUPER-ULTRAWIDE OLED (1920px Centered Ergonomic Safe Zone)
+   ================================================================ */
+
+@media (min-width: 2400px) and (min-aspect-ratio: 2/1) {
+  .hh-shell {
+    --hud-inset-x: max(12px, calc((100vw - 1920px) / 2));
+  }
+}
+
+.hh-shell.tier-ultrawide-32-9 .hh-sheet {
+  width: min(calc(400px * var(--ui-scale)), 26vw);
+}
+
+/* ================================================================
+   4K OLED TV 10-FOOT MODE (160% Scale + Overscan Safe Framing)
+   ================================================================ */
+
+.hh-shell.tier-tv-4k-10ft .hh-top-left,
+.hh-shell.tier-tv-4k-10ft .hh-top-center,
+.hh-shell.tier-tv-4k-10ft .hh-top-right {
+  top: max(32px, var(--safe-top));
+}
+
+.hh-shell.tier-tv-4k-10ft .hh-bottom-area {
+  bottom: max(28px, var(--safe-bottom));
+}
+
+/* ================================================================
+   COMPACT MOBILE LANDSCAPE (max-height: 559px AND min-width: 560px)
+   Keeps >= 72% unobstructed vertical playfield & zero pod overlap!
+   ================================================================ */
+
+@media (max-height: 559px) and (min-width: 560px) {
+  .hh-top-left {
+    top: max(6px, var(--safe-top));
+    left: max(8px, var(--safe-left));
+    gap: 4px;
+    max-width: 38vw;
+  }
+
+  .hh-top-left-row {
+    flex-wrap: nowrap;
+    gap: 4px;
+  }
+
+  .hh-phase-btn,
+  .hh-time-cluster,
+  .hh-vital-btn {
+    min-height: 36px;
+    padding: 3px 6px;
+    border-radius: 10px;
+    gap: 4px;
+  }
+
+  .hh-phase-main {
+    font-size: 10.5px;
+  }
+
+  .hh-phase-chip,
+  .hh-warmth-pill {
+    font-size: 9.5px;
+    padding: 2px 5px;
+  }
+
+  .hh-time-mini-btn,
+  .hh-dusk-bell-btn {
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0 5px;
+    font-size: 10px;
+  }
+
+  .hh-hp-box {
+    width: 54px;
+  }
+
+  .hh-hp-text {
+    font-size: 9.5px;
+  }
+
+  .hh-status-pill,
+  .hh-wave-chip {
+    min-height: 26px;
+    padding: 2px 7px;
+    font-size: 10px;
+  }
+
+  .hh-quest-pill {
+    padding: 4px 6px 4px 8px;
+    max-width: 260px;
+  }
+
+  .hh-quest-detail {
+    display: none;
+  }
+
+  .hh-top-center {
+    top: max(6px, var(--safe-top));
+    left: 55%;
+  }
+
+  .hh-res-bar {
+    padding: 3px 4px;
+    gap: 3px;
+    border-radius: 10px;
+  }
+
+  .hh-res-pill {
+    min-height: 30px;
+    padding: 0 6px;
+    font-size: 11px;
+    gap: 3px;
+  }
+
+  .hh-top-right {
+    top: max(6px, var(--safe-top));
+    right: max(8px, var(--safe-right));
+    gap: 4px;
+  }
+
+  .hh-zoom-group,
+  .hh-icon-btn--desktop-only {
+    display: none;
+  }
+
+  .hh-icon-btn {
+    width: 36px;
+    height: 36px;
+    min-width: 36px;
+    min-height: 36px;
+    font-size: 14px;
+    border-radius: 10px;
+  }
+
+  .hh-minimap-canvas {
+    width: 120px;
+    height: 92px;
+  }
+
+  .hh-minimap-modes {
+    display: none;
+  }
+
+  /* Compact Single-Row Bottom Dock */
+  .hh-bottom-area {
+    left: max(8px, var(--safe-left));
+    right: max(8px, var(--safe-right));
+    bottom: max(5px, var(--safe-bottom));
+    gap: 3px;
+  }
+
+  .hh-mobile-info-ribbon {
+    display: block;
+    padding: 2px 9px;
+    font-size: 10px;
+    border-radius: 8px;
+    max-width: 72vw;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .hh-bottom-dock {
+    flex-direction: row;
+    align-items: center;
+    padding: 4px 6px;
+    gap: 5px;
+    border-radius: 13px;
+  }
+
+  .hh-dock-tab-btn {
+    min-height: 36px;
+    padding: 3px 7px;
+    font-size: 10px;
+  }
+
+  .hh-dock-tab-label {
+    display: none;
+  }
+
+  .hh-seed-pill,
+  .hh-build-pill {
+    min-width: 64px;
+    min-height: 40px;
+    padding: 3px 5px;
+    border-radius: 9px;
+  }
+
+  .hh-seed-name,
+  .hh-build-name {
+    font-size: 9.5px;
+  }
+
+  .hh-seed-badge,
+  .hh-build-cost {
+    font-size: 8.5px;
+  }
+
+  .hh-night-strip {
+    display: none;
+  }
+
+  .hh-drawer-backdrop {
+    padding: max(6px, var(--safe-top)) max(8px, var(--safe-right)) max(6px, var(--safe-bottom)) 8px;
+  }
+
+  .hh-sheet {
+    width: min(350px, 52vw);
+    border-radius: 15px;
+  }
+
+  .hh-toast-layer,
+  .hh-shell.is-touch-input .hh-toast-layer {
+    bottom: calc(82px + var(--safe-bottom));
+  }
+
+  /* Compact Landscape Title Screen */
+  .hh-title-hero-col {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    margin-left: 0;
+    width: 100%;
+    max-width: none;
+    padding: 6px max(24px, var(--safe-right)) max(14px, var(--safe-bottom)) max(24px, var(--safe-left));
+    gap: 18px;
+  }
+
+  .hh-title-logo {
+    font-size: clamp(26px, 4.4vw, 38px);
+  }
+
+  .hh-title-bottom {
+    width: min(290px, 38vw);
+  }
+
+  .hh-dawn-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+}
+
+/* ================================================================
+   MOBILE PORTRAIT (100dvh, Safe-Area Insets, 48dp Targets, Bottom Sheets)
+   ================================================================ */
+
+@media (max-width: 899px) and (min-height: 560px), (max-width: 559px) {
+  .hh-zoom-group,
+  .hh-icon-btn--desktop-only,
+  .hh-icon-btn--desktop-guide {
+    display: none;
+  }
+
+  .hh-top-left {
+    top: max(6px, var(--safe-top));
+    left: max(8px, var(--safe-left));
+    right: max(8px, var(--safe-right));
+    max-width: none;
+    gap: 5px;
+  }
+
+  .hh-top-left-row {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .hh-top-left-sub {
+    padding-top: 48px;
+  }
+
+  .hh-vital-btn {
+    display: none;
+  }
+
+  .hh-top-center {
+    top: max(calc(56px + var(--safe-top)), 58px);
+    left: 50%;
+    width: calc(100vw - 16px);
+  }
+
+  .hh-res-bar {
+    width: 100%;
+    justify-content: space-between;
+    padding: 4px 5px;
+    gap: 3px;
+  }
+
+  .hh-res-pill {
+    flex: 1 1 auto;
+    min-height: 36px;
+    padding: 0 5px;
+    font-size: 11.5px;
+    gap: 3px;
+  }
+
+  .hh-top-right {
+    top: auto;
+    bottom: max(calc(178px + var(--safe-bottom)), 182px);
+    right: max(8px, var(--safe-right));
+    flex-direction: column-reverse;
+  }
+
+  .hh-icon-btn {
+    width: 48px;
+    height: 48px;
+    min-width: 48px;
+    min-height: 48px;
+    font-size: 18px;
+  }
+
+  .hh-minimap-canvas {
+    width: 140px;
+    height: 112px;
+  }
+
+  .hh-mobile-info-ribbon {
+    display: block;
+    width: 100%;
+    padding: 5px 10px;
+    border-radius: 10px;
+    font-size: 11px;
+    font-weight: 700;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .hh-bottom-area {
+    left: max(6px, var(--safe-left));
+    right: max(6px, var(--safe-right));
+    bottom: max(6px, var(--safe-bottom));
+    gap: 5px;
+  }
+
+  .hh-bottom-dock {
+    width: 100%;
+    padding: 6px;
+    border-radius: 16px;
+  }
+
+  .hh-dock-tabs {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 4px;
+  }
+
+  .hh-dock-tab-btn {
+    min-height: 48px;
+    padding: 4px 2px;
+    flex-direction: column;
+    justify-content: center;
+    gap: 2px;
+  }
+
+  .hh-dock-tab-label {
+    font-size: 9.5px;
+  }
+
+  .hh-seed-pill,
+  .hh-build-pill {
+    min-width: 76px;
+    min-height: 48px;
+  }
+
+  /* Bottom Sheet Drawers (70dvh) */
+  .hh-drawer-backdrop {
+    padding: calc(16px + var(--safe-top)) 0 0;
+    align-items: flex-end;
+    justify-content: center;
+  }
+
+  .hh-drawer-backdrop.is-modal-scrim {
+    background: rgba(6, 4, 14, 0.72);
+  }
+
+  .hh-sheet {
+    width: 100%;
+    max-height: 70dvh;
+    border-radius: 22px 22px 0 0;
+    padding-bottom: var(--safe-bottom);
+    animation: hh-sheet-up 0.2s ease-out;
+  }
+
+  .hh-sheet--inspector {
+    max-height: 56dvh;
+  }
+
+  .hh-sheet-grabber {
+    display: flex;
+    justify-content: center;
+    padding: 8px 0 2px;
+  }
+
+  .hh-sheet-grab-bar {
+    width: 44px;
+    height: 4px;
+    border-radius: 999px;
+    background: rgba(246, 183, 86, 0.42);
+  }
+
+  .hh-setup-grid-3,
+  .hh-setup-grid-2 {
+    grid-template-columns: 1fr;
+  }
+
+  .hh-toast-layer,
+  .hh-shell.is-touch-input .hh-toast-layer {
+    bottom: calc(236px + var(--safe-bottom));
+  }
+
+  /* Portrait Mobile Title Screen */
+  .hh-title-art {
+    object-position: center 42%;
+  }
+
+  .hh-title-scrim {
+    background: linear-gradient(
+      180deg,
+      rgba(9, 7, 20, 0.88) 0%,
+      rgba(15, 11, 30, 0.42) 26%,
+      rgba(14, 10, 28, 0.08) 48%,
+      rgba(12, 9, 24, 0.54) 72%,
+      rgba(7, 5, 16, 0.96) 100%
+    );
+  }
+
+  .hh-title-hero-col {
+    align-items: center;
+    justify-content: space-between;
+    margin-left: 0;
+    width: 100%;
+    max-width: none;
+    padding: 8px 18px max(24px, var(--safe-bottom));
+  }
+
+  .hh-title-crest {
+    text-align: center;
+  }
+
+  .hh-title-divider {
+    margin: 8px auto 6px;
+  }
+
+  .hh-title-bottom {
+    max-width: 100%;
+  }
+}
