@@ -106,8 +106,13 @@ export class SimulationEngine {
         return { ok: true, reason: 'ok' };
       }
 
-      case 'CLEAR_OBSTACLE':
-        return systems.clearObstacle(state, content, bus, cmd.tx, cmd.ty);
+      case 'CLEAR_OBSTACLE': {
+        const res = systems.clearObstacle(state, content, bus, cmd.tx, cmd.ty);
+        if (res.ok) {
+          state.flowFieldDirty = true;
+        }
+        return res;
+      }
 
       case 'BUY_SEED':
         return systems.buySeed(state, content, bus, cmd.cropId, cmd.count ?? 1);
@@ -158,6 +163,7 @@ export class SimulationEngine {
         const res = systems.stokeHearth(state, content, bus);
         if (res.ok) {
           state.wardFieldDirty = true;
+          state.lightsDirty = true;
         }
         return res;
       }
@@ -178,6 +184,7 @@ export class SimulationEngine {
         const res = systems.useCraftedItem(state, content, bus, cmd.recipeId, cmd.targetVillagerId);
         if (res.ok) {
           state.wardFieldDirty = true;
+          state.lightsDirty = true;
         }
         return res;
       }
@@ -264,7 +271,8 @@ export class SimulationEngine {
         if (!res.ok) return res;
 
         if (prevPhase === 'dawn_summary') {
-          this.transitionToDayAfterDawn();
+          const alreadyMutatedToDay = state.phase === 'day';
+          this.transitionToDayAfterDawn(alreadyMutatedToDay);
         }
         return res;
       }
@@ -639,7 +647,7 @@ export class SimulationEngine {
     });
   }
 
-  private transitionToDayAfterDawn(): void {
+  private transitionToDayAfterDawn(alreadyMutated: boolean): void {
     const { state, content, bus, systems } = this;
     state.phase = 'day';
     state.phaseElapsed = 0;
@@ -653,10 +661,12 @@ export class SimulationEngine {
     state.lightsDirty = true;
     state.uiRevision++;
 
-    bus.emit('phase:changed', {
-      phase: 'day',
-      day: state.day,
-      moonModifier: state.moonModifier,
-    });
+    if (!alreadyMutated) {
+      bus.emit('phase:changed', {
+        phase: 'day',
+        day: state.day,
+        moonModifier: state.moonModifier,
+      });
+    }
   }
 }

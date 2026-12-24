@@ -980,4 +980,113 @@ describe('Coastal Combat: All 8 Enemies, Towers, Salt-Bell, Night Watch & Cozy S
     expect(state.wallet.embers).toBe(prevEmbers + 12);
     expect(state.wallet.witchstone).toBe(prevWitchstone + 2);
   });
+
+  it('regressions: flyers bypass fences/cottages to reach beacons, Salt-Bell never knocks ground enemies inside walls, and coastal Brine Herald summons stay on walkable land', () => {
+    const { engine, state } = createTestEngine('AUDITOR-REGRESSIONS');
+    state.phase = 'night';
+    state.nightStats.elapsed = 1;
+    state.waveQueue = [{ delay: 999, enemyDefId: 'fog_wisp', sectorIdx: 0, spawnTileIdx: 0 }];
+
+    // 1. Flying Bog Wraith & Dread Lantern bypass closer fence + cottage (never stall!) to attack distant Hearth Beacon
+    const fence = placeTestBuilding(state, 'briar_wall', 46, 32, 1);
+    const cottage = placeTestBuilding(state, 'cozy_cottage', 44, 31, 1);
+    const beacon = placeTestBuilding(state, 'hearth_beacon', 36, 32, 1);
+    const flyer = spawnEnemyEntity(state, DEFAULT_CONTENT, engine.bus, 'dread_lantern', 47.4, 32.5);
+    const wraith = spawnEnemyEntity(state, DEFAULT_CONTENT, engine.bus, 'bog_wraith', 47.2, 32.5);
+
+    // Step long enough for flyers to fly straight over fence (46) & cottage (44..45) and reach beacon (36)
+    engine.stepFixed(700);
+    expect(fence.hp).toBe(fence.maxHp);
+    expect(cottage.hp).toBe(cottage.maxHp);
+    expect(beacon.hp).toBeLessThan(beacon.maxHp);
+    expect(flyer.x).toBeLessThan(43);
+    expect(wraith.x).toBeLessThan(43);
+
+    state.enemies.clear();
+    state.buildings.delete(fence.id);
+    state.buildings.delete(cottage.id);
+    state.buildings.delete(beacon.id);
+
+    // 2. Salt-Bell knockback NEVER pushes a ground enemy inside a standing wall or building
+    const bell = placeTestBuilding(state, 'salt_bell_ward', 38, 32, 1);
+    const solidWall = placeTestBuilding(state, 'briar_wall', 40, 32, 1);
+    const solidWall2 = placeTestBuilding(state, 'briar_wall', 41, 32, 1);
+    const raider = spawnEnemyEntity(state, DEFAULT_CONTENT, engine.bus, 'saltbone_raider', 39.3, 32.5);
+    bell.cooldown = 0;
+
+    engine.stepFixed(3);
+    const raiderTx = Math.floor(raider.x);
+    const raiderTy = Math.floor(raider.y);
+    const raiderTileBld = state.world.grid.buildingAt[state.world.tileIndex(raiderTx, raiderTy)];
+    expect(raiderTileBld).toBe(0);
+    expect(solidWall.ruined).toBe(false);
+    expect(solidWall2.ruined).toBe(false);
+
+    state.enemies.clear();
+    state.buildings.delete(bell.id);
+    state.buildings.delete(solidWall.id);
+    state.buildings.delete(solidWall2.id);
+
+    // 3. Coastal Brine Herald summoning right next to SHALLOW_WATER (tx=4) & wall (tx=6) spawns ground fog_wisps ONLY on walkable land
+    const blockerWall = placeTestBuilding(state, 'briar_wall', 6, 32, 1);
+    const coastalBoss = spawnEnemyEntity(state, DEFAULT_CONTENT, engine.bus, 'brine_herald', 5.3, 32.5);
+    coastalBoss.summonTimer = 0.01;
+    engine.stepFixed(4);
+
+    const wisps = Array.from(state.enemies.values()).filter((e) => e.defId === 'fog_wisp');
+    expect(wisps).toHaveLength(2);
+    for (const w of wisps) {
+      const tx = Math.floor(w.x);
+      const ty = Math.floor(w.y);
+      const idx = state.world.tileIndex(tx, ty);
+      expect(state.world.grid.terrainId[idx]).toBeGreaterThan(1); // Not DEEP_OCEAN or SHALLOW_WATER
+      expect(state.world.grid.buildingAt[idx]).toBe(0); // Not inside blockerWall
+    }
+    state.buildings.delete(blockerWall.id);
+  });
+
+  it('sets flowFieldDirty on CLEAR_OBSTACLE, lightsDirty on STOKE_HEARTH/USE_ITEM, and avoids double phase:changed on DISMISS_DAWN_SUMMARY', () => {
+    const world = createFlatTestWorld(64, 64, 'DIRTY-FLAGS-TEST');
+    const state = createInitialSimState(world, DEFAULT_CONTENT, {
+      seed: 'DIRTY-FLAGS-TEST',
+      mapSize: 64,
+      difficulty: 'standard_hearth',
+      peacefulMode: false,
+      startPreset: 'lone_cabin',
+    });
+    const bundle = createMockSystemBundle();
+    // Simulate a Worker B dismissDawnSummary that itself mutates state.phase = 'day' and emits phase:changed
+    bundle.dismissDawnSummary = (s, _c, bus) => {
+      if (s.phase !== 'dawn_summary') return { ok: false, reason: 'not_day' };
+      s.phase = 'day';
+      bus.emit('phase:changed', { phase: 'day', day: s.day, moonModifier: s.moonModifier });
+      return ok();
+    };
+    const engine = new SimulationEngine(state, DEFAULT_CONTENT, bundle);
+
+    state.flowFieldDirty = false;
+    expect(engine.dispatch({ type: 'CLEAR_OBSTACLE', tx: 27, ty: 29 }).ok).toBe(true);
+    expect(state.flowFieldDirty).toBe(true);
+
+    state.wardFieldDirty = false;
+    state.lightsDirty = false;
+    expect(engine.dispatch({ type: 'STOKE_HEARTH' }).ok).toBe(true);
+    expect(state.wardFieldDirty).toBe(true);
+    expect(state.lightsDirty).toBe(true);
+
+    state.wardFieldDirty = false;
+    state.lightsDirty = false;
+    expect(engine.dispatch({ type: 'USE_ITEM', recipeId: 'warding_incense' }).ok).toBe(true);
+    expect(state.wardFieldDirty).toBe(true);
+    expect(state.lightsDirty).toBe(true);
+
+    // Verify DISMISS_DAWN_SUMMARY emits phase:changed exactly ONCE even if dismissDawnSummary already mutated phase
+    state.phase = 'dawn_summary';
+    let dayPhaseEvents = 0;
+    engine.bus.on('phase:changed', (ev) => {
+      if (ev.phase === 'day') dayPhaseEvents++;
+    });
+    expect(engine.dispatch({ type: 'DISMISS_DAWN_SUMMARY' }).ok).toBe(true);
+    expect(dayPhaseEvents).toBe(1);
+  });
 });

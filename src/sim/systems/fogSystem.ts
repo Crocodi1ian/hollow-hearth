@@ -94,10 +94,9 @@ export function collectWardEmitters(
 
     if (b.defId === 'grand_lighthouse') {
       if (isCoastalRaidNight) {
-        // During voluntary post-reclamation Coastal Raids, keep inner harbor brightly lit
-        // while allowing Sea-Fog tendrils onto outer beaches so coastal raiders can emerge
-        const interiorRadius = Math.max(12, Math.min(grid.width, grid.height) * 0.32);
-        emitters.push({ x: bx, y: by, radius: interiorRadius, power: 1.5 });
+        // During voluntary post-reclamation Coastal Raids, cap the cape lighthouse halo
+        // to 8 tiles so outer coastal beaches stay open to Sea-Fog surges across 4 Hz ticks
+        emitters.push({ x: bx, y: by, radius: 8, power: 1.35 });
       } else {
         const fullRadius = Math.max(grid.width, grid.height) * 1.5;
         emitters.push({ x: bx, y: by, radius: fullRadius, power: 2.0 });

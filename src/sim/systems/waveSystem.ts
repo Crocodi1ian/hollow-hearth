@@ -331,6 +331,26 @@ function pickSpawnTileForSector(
 }
 
 /**
+ * Fallback when every coastal land tile has been heavily warded: surges sea-fog
+ * along the outermost coastalDist === 1 beach edge so coastal waves never stall
+ * or fall back to stale interior/warded tile indices.
+ */
+function findOutermostCoastalFallbackTiles(state: SimState): number[] {
+  const grid = state.world.grid;
+  const fallback: number[] = [];
+  for (let i = 0; i < grid.seaFogCurr.length; i++) {
+    if (grid.coastalDist[i] === 1 && grid.moveCost[i] < MOVE_COST_IMPASSABLE) {
+      grid.seaFogCurr[i] = Math.max(grid.seaFogCurr[i], 0.6);
+      fallback.push(i);
+    }
+  }
+  if (fallback.length > 0) {
+    grid.fogVersion++;
+  }
+  return fallback;
+}
+
+/**
  * Starts tonight's coastal Sea-Fog wave by building WaveSpawnEntries strictly
  * on deep sea-fog tiles (seaFog >= 0.45) outside the Safe Haven Perimeter (wardStrength <= 0.25).
  */
@@ -384,15 +404,7 @@ export function startNightWave(
 
   if (validTiles.length === 0) {
     // Edge case: player warded literally every coastal beach tile; allow fog surge on outermost coastalDist=1 edge
-    const grid = state.world.grid;
-    const fallback: number[] = [];
-    for (let i = 0; i < grid.seaFogCurr.length; i++) {
-      if (grid.coastalDist[i] === 1 && grid.moveCost[i] < MOVE_COST_IMPASSABLE) {
-        grid.seaFogCurr[i] = Math.max(grid.seaFogCurr[i], 0.6);
-        fallback.push(i);
-      }
-    }
-    validTiles = fallback;
+    validTiles = findOutermostCoastalFallbackTiles(state);
   }
 
   if (validTiles.length === 0) {
@@ -537,9 +549,14 @@ export function stepWaveSpawning(
             256,
           );
         }
+        if (cachedValidTiles.length === 0) {
+          cachedValidTiles = findOutermostCoastalFallbackTiles(state);
+        }
       }
       if (cachedValidTiles.length > 0) {
         tileIdx = pickSpawnTileForSector(state, entry.sectorIdx, cachedValidTiles);
+      } else {
+        continue;
       }
     }
 

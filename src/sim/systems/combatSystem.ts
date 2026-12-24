@@ -77,7 +77,13 @@ function isWaystoneCleansed(state: SimState): boolean {
   return state.shrines.get('ancient_runed_waystone')?.cleansed === true;
 }
 
-function isEnemyInBoundsWalkable(state: SimState, wx: number, wy: number, flying: boolean): boolean {
+function isEnemyInBoundsWalkable(
+  state: SimState,
+  content: ContentRegistries,
+  wx: number,
+  wy: number,
+  flying: boolean,
+): boolean {
   const tx = Math.floor(wx);
   const ty = Math.floor(wy);
   if (!state.world.inBounds(tx, ty)) return false;
@@ -91,7 +97,17 @@ function isEnemyInBoundsWalkable(state: SimState, wx: number, wy: number, flying
   ) {
     return false;
   }
-  return state.world.grid.obstacleAt[idx] === 0 && state.world.grid.moveCost[idx] < MOVE_COST_IMPASSABLE;
+  if (state.world.grid.obstacleAt[idx] !== 0 || state.world.grid.moveCost[idx] >= MOVE_COST_IMPASSABLE) {
+    return false;
+  }
+  const bId = state.world.grid.buildingAt[idx];
+  if (bId !== 0) {
+    const b = state.buildings.get(bId);
+    if (b && !b.ruined && !content.buildings.get(b.defId).walkableTrap) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function distToBuildingEdge(wx: number, wy: number, b: BuildingEntity): number {
@@ -584,17 +600,21 @@ function stepTowersAndTraps(
           strippedShroud = true;
         }
 
-        // Sonic knockback away from bell
+        // Sonic knockback away from bell (stepped fallback avoids clipping inside solid walls/buildings)
         const dx = e.x - bx;
         const dy = e.y - by;
         const dist = Math.hypot(dx, dy);
         const nx = dist > 0.01 ? dx / dist : 1;
         const ny = dist > 0.01 ? dy / dist : 0;
-        const pushedX = e.x + nx * knockbackDist;
-        const pushedY = e.y + ny * knockbackDist;
-        if (isEnemyInBoundsWalkable(state, pushedX, pushedY, e.flying)) {
-          e.x = pushedX;
-          e.y = pushedY;
+        const knockSteps = [1.0, 0.7, 0.4];
+        for (let k = 0; k < knockSteps.length; k++) {
+          const pushedX = e.x + nx * knockbackDist * knockSteps[k];
+          const pushedY = e.y + ny * knockbackDist * knockSteps[k];
+          if (isEnemyInBoundsWalkable(state, content, pushedX, pushedY, e.flying)) {
+            e.x = pushedX;
+            e.y = pushedY;
+            break;
+          }
         }
 
         applyDamageToEnemy(state, content, bus, e, effectiveDamage, 1.25, true);
@@ -913,6 +933,7 @@ function findNearestAttackableBuilding(
   wy: number,
   maxRange: number,
   preferPriority: 'any' | 'beacon' | 'fence_or_beacon',
+  flyerPriorityOnly = false,
 ): BuildingEntity | null {
   let best: BuildingEntity | null = null;
   let bestScore = Infinity;
@@ -921,6 +942,16 @@ function findNearestAttackableBuilding(
     if (b.ruined) continue;
     const def = content.buildings.get(b.defId);
     if (def.isPathFlag || def.walkableTrap) continue;
+
+    if (
+      flyerPriorityOnly &&
+      b.defId !== 'cabin_hearth' &&
+      b.defId !== 'hearth_beacon' &&
+      b.defId !== 'lantern_spire' &&
+      def.combat === null
+    ) {
+      continue;
+    }
 
     const dist = distToBuildingEdge(wx, wy, b);
     if (dist > maxRange) continue;
@@ -1067,7 +1098,13 @@ function stepEnemies(
 
   // Snapshot IDs so summoning Fog Wisps or thorn-death does not disturb iteration
   const enemyIds = Array.from(state.enemies.keys());
-  const pendingSummons: Array<{ defId: EnemyId; wx: number; wy: number }> = [];
+  const pendingSummons: Array<{
+    defId: EnemyId;
+    wx: number;
+    wy: number;
+    fallbackX: number;
+    fallbackY: number;
+  }> = [];
 
   for (let idx = 0; idx < enemyIds.length; idx++) {
     const e = state.enemies.get(enemyIds[idx]);
@@ -1103,8 +1140,20 @@ function stepEnemies(
           e.summonTimer = def.summonCooldown;
           if (state.enemies.size + pendingSummons.length < MAX_ACTIVE_ENEMIES) {
             pendingSummons.push(
-              { defId: def.summonsDefId, wx: e.x + 0.8, wy: e.y + 0.3 },
-              { defId: def.summonsDefId, wx: e.x - 0.8, wy: e.y - 0.3 },
+              {
+                defId: def.summonsDefId,
+                wx: e.x + 0.8,
+                wy: e.y + 0.3,
+                fallbackX: e.x,
+                fallbackY: e.y,
+              },
+              {
+                defId: def.summonsDefId,
+                wx: e.x - 0.8,
+                wy: e.y - 0.3,
+                fallbackX: e.x,
+                fallbackY: e.y,
+              },
             );
           }
         }
@@ -1129,6 +1178,7 @@ function stepEnemies(
       e.y,
       attackReach,
       preferPriority,
+      e.flying,
     );
 
     if (attackTarget) {
@@ -1138,59 +1188,47 @@ function stepEnemies(
       e.facingX = targetCx >= e.x ? 1 : -1;
       e.facingY = targetCy >= e.y ? 1 : -1;
 
-      // Flying enemies only stop for melee unless it's a priority beacon/tower/cabin
-      const shouldAttack =
-        !e.flying ||
-        attackTarget.defId === 'cabin_hearth' ||
-        attackTarget.defId === 'hearth_beacon' ||
-        attackTarget.defId === 'lantern_spire' ||
-        content.buildings.get(attackTarget.defId).combat !== null;
+      if (e.attackCooldown <= 0) {
+        e.attackCooldown = def.attackCooldown;
+        if (e.stealthed) e.stealthed = false;
 
-      if (shouldAttack) {
-        if (e.attackCooldown <= 0) {
-          e.attackCooldown = def.attackCooldown;
-          if (e.stealthed) e.stealthed = false;
+        const bDef = content.buildings.get(attackTarget.defId);
+        const dmg = Math.round(e.damage * (bDef.isWall ? def.wallDamageMult : 1.0));
 
-          const bDef = content.buildings.get(attackTarget.defId);
-          const dmg = Math.round(e.damage * (bDef.isWall ? def.wallDamageMult : 1.0));
-
-          if (def.rangedAttackRange > 0 && distEdge > 1.2) {
-            spawnProjectile(
-              state,
-              'brine_boulder',
-              e.x,
-              e.y,
-              targetCx,
-              targetCy,
-              attackTarget.id,
-              6.5,
-              dmg,
-              0,
-              false,
-              1.0,
-            );
-          } else {
-            damageBuilding(state, content, bus, attackTarget, dmg);
-            // T2 Spiked Wrought-Iron Wall reflects thorn damage
-            if (bDef.isWall && attackTarget.level > 1 && !attackTarget.ruined) {
-              const thornDmg = Math.max(4, Math.round(e.damage * 0.35));
-              applyDamageToEnemy(state, content, bus, e, thornDmg, 1.0, false);
-            }
+        if (def.rangedAttackRange > 0 && distEdge > 1.2) {
+          spawnProjectile(
+            state,
+            'brine_boulder',
+            e.x,
+            e.y,
+            targetCx,
+            targetCy,
+            attackTarget.id,
+            6.5,
+            dmg,
+            0,
+            false,
+            1.0,
+          );
+        } else {
+          damageBuilding(state, content, bus, attackTarget, dmg);
+          // T2 Spiked Wrought-Iron Wall reflects thorn damage
+          if (bDef.isWall && attackTarget.level > 1 && !attackTarget.ruined) {
+            const thornDmg = Math.max(4, Math.round(e.damage * 0.35));
+            applyDamageToEnemy(state, content, bus, e, thornDmg, 1.0, false);
           }
         }
-        continue;
       }
+      continue;
     }
 
-    // Steering: Flow-Field for ground enemies, direct beacon/cabin steering for flyers
+    // Steering: Flow-Field for ground enemies, direct beacon/tower/cabin steering for flyers
     let steerX = 0;
     let steerY = 0;
 
     if (e.flying) {
       const flyTarget =
-        e.defId === 'dread_lantern'
-          ? findNearestAttackableBuilding(state, content, e.x, e.y, 48, 'beacon') ?? cabin
-          : findNearestAttackableBuilding(state, content, e.x, e.y, 24, 'beacon') ?? cabin;
+        findNearestAttackableBuilding(state, content, e.x, e.y, 128, 'beacon', true) ?? cabin;
       const tx = flyTarget ? flyTarget.tx + flyTarget.width * 0.5 : cabinX;
       const ty = flyTarget ? flyTarget.ty + flyTarget.height * 0.5 : cabinY;
       const dx = tx - e.x;
@@ -1275,12 +1313,12 @@ function stepEnemies(
       const nx = e.x + (vx / vLen) * stepDist;
       const ny = e.y + (vy / vLen) * stepDist;
 
-      if (isEnemyInBoundsWalkable(state, nx, ny, e.flying)) {
+      if (isEnemyInBoundsWalkable(state, content, nx, ny, e.flying)) {
         e.x = nx;
         e.y = ny;
-      } else if (isEnemyInBoundsWalkable(state, nx, e.y, e.flying)) {
+      } else if (isEnemyInBoundsWalkable(state, content, nx, e.y, e.flying)) {
         e.x = nx;
-      } else if (isEnemyInBoundsWalkable(state, e.x, ny, e.flying)) {
+      } else if (isEnemyInBoundsWalkable(state, content, e.x, ny, e.flying)) {
         e.y = ny;
       }
 
@@ -1293,12 +1331,30 @@ function stepEnemies(
     }
   }
 
-  // Materialize boss summons safely outside iteration
+  // Materialize boss summons safely onto walkable tiles (never ocean/cliff/buildings)
   for (let i = 0; i < pendingSummons.length; i++) {
     const s = pendingSummons[i];
-    const clampedX = Math.max(1, Math.min(grid.width - 2, s.wx));
-    const clampedY = Math.max(1, Math.min(grid.height - 2, s.wy));
-    spawnEnemyEntity(state, content, bus, s.defId, clampedX, clampedY);
+    const summonDef = content.enemies.get(s.defId);
+    const candidates: ReadonlyArray<readonly [number, number]> = [
+      [s.wx, s.wy],
+      [s.fallbackX + 0.8, s.fallbackY],
+      [s.fallbackX - 0.8, s.fallbackY],
+      [s.fallbackX, s.fallbackY + 0.8],
+      [s.fallbackX, s.fallbackY - 0.8],
+      [s.fallbackX, s.fallbackY],
+    ];
+    let spawnX = s.fallbackX;
+    let spawnY = s.fallbackY;
+    for (let c = 0; c < candidates.length; c++) {
+      const cx = candidates[c][0];
+      const cy = candidates[c][1];
+      if (isEnemyInBoundsWalkable(state, content, cx, cy, summonDef.flying)) {
+        spawnX = cx;
+        spawnY = cy;
+        break;
+      }
+    }
+    spawnEnemyEntity(state, content, bus, s.defId, spawnX, spawnY);
   }
 }
 

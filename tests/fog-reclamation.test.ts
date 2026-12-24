@@ -357,5 +357,31 @@ describe('Dual-Layer Fog Orchestration, Ward Aggregation & Reclamation', () => {
     engine.stepFixed(420);
     expect(state.reclaimedPct).toBeCloseTo(100, 0);
     expect(state.enemies.size + state.nightStats.monstersDefeated).toBeGreaterThan(0);
+
+    // Regression: placed grand_lighthouse on coastal cape keeps raid-night halo capped (<= 8 tiles)
+    // and stepWaveSpawning never spawns on a stale warded interior tile!
+    const cape = state.shrines.get('sunken_lighthouse_cape')!;
+    addBuilding(state, 'grand_lighthouse', cape.tx, cape.ty, 1, false);
+    const raidEmitters = collectWardEmitters(state, DEFAULT_CONTENT);
+    const lhEmitter = raidEmitters.find(
+      (em) => em.x === cape.tx + 1.5 && em.y === cape.ty + 1.5,
+    );
+    expect(lhEmitter).toBeDefined();
+    expect(lhEmitter!.radius).toBeLessThanOrEqual(8);
+
+    // Stale interior warded tile in waveQueue must relocate to outermost coastalDist===1 tile even when all land is heavily warded
+    state.enemies.clear();
+    state.world.grid.wardStrength.fill(1.5);
+    const cabinInteriorIdx = state.world.tileIndex(32, 32);
+    state.waveQueue = [
+      { delay: 0.01, enemyDefId: 'fog_wisp', sectorIdx: 0, spawnTileIdx: cabinInteriorIdx },
+    ];
+    stepWaveSpawning(state, DEFAULT_CONTENT, bus, 0.1);
+    expect(state.enemies.size).toBe(1);
+    const relocated = Array.from(state.enemies.values())[0];
+    const relIdx = state.world.tileIndex(Math.floor(relocated.x), Math.floor(relocated.y));
+    expect(relIdx).not.toBe(cabinInteriorIdx);
+    expect(state.world.grid.coastalDist[relIdx]).toBe(1);
+    expect(state.world.grid.seaFogCurr[relIdx]).toBeGreaterThanOrEqual(0.45);
   });
 });
