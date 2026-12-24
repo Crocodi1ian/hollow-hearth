@@ -133,7 +133,7 @@ export function getVillagerHearts(playerFriendship: number): number {
 }
 
 export function getPetStars(affection: number): number {
-  return Math.max(1, Math.min(5, Math.floor(affection / 100) + 1));
+  return Math.max(1, Math.min(5, Math.floor(affection / 100)));
 }
 
 export function getBondTierForAffinity(affinity: number): BondTier {

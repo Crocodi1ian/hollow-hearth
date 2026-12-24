@@ -24,6 +24,7 @@ import {
   type ProjectileEntity,
   type SimState,
 } from '../state.ts';
+import { getPetStars } from './economySystem.ts';
 import { hasUnlockedVillagerPerk } from './fogSystem.ts';
 import { spawnEnemyEntity, stepWaveSpawning } from './waveSystem.ts';
 
@@ -59,7 +60,7 @@ function getPipistrelleRangeMult(state: SimState, content: ContentRegistries): n
   const bat = state.pets.get('pipistrelle_bat');
   if (!bat || !bat.adopted) return 1.0;
   const def = content.pets.get('pipistrelle_bat');
-  const stars = Math.max(1, Math.min(5, Math.floor(bat.affection / 100) + 1));
+  const stars = getPetStars(bat);
   const pct = def.perkTier1Value + (def.perkTier5Value - def.perkTier1Value) * ((stars - 1) / 4);
   return 1 + pct / 100;
 }
@@ -68,7 +69,7 @@ function getWispSlowFactor(state: SimState, content: ContentRegistries): number 
   const wisp = state.pets.get('wisp_pup');
   if (!wisp || !wisp.adopted) return 0;
   const def = content.pets.get('wisp_pup');
-  const stars = Math.max(1, Math.min(5, Math.floor(wisp.affection / 100) + 1));
+  const stars = getPetStars(wisp);
   const pct = def.perkTier1Value + (def.perkTier5Value - def.perkTier1Value) * ((stars - 1) / 4);
   return pct / 100;
 }

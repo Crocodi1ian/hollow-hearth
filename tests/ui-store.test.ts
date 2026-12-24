@@ -222,7 +222,9 @@ describe('UiStore & Rev 3.0 UI Contracts', () => {
 
     expect(getVillagerHearts(320)).toBe(3);
     expect(formatHeartsBar(3)).toBe('♥♥♥♡♡');
-    expect(getPetStars(250)).toBe(3);
+    expect(getPetStars(100)).toBe(1);
+    expect(getPetStars(250)).toBe(2);
+    expect(getPetStars(500)).toBe(5);
     expect(formatStarsBar(4)).toBe('★★★★☆');
     expect(getBondTierForAffinity(90)).toBe('hearthmate');
     expect(formatBondTierBadge('good_friend').label).toBe('Good Friend');

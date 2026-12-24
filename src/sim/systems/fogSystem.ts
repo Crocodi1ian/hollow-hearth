@@ -2,6 +2,7 @@ import type { ContentRegistries } from '../../content/registry.ts';
 import type { SimulationEventBus } from '../../core/events.ts';
 import { TerrainId, type WardEmitter } from '../../world/types.ts';
 import { getWarmthTier, type SimState } from '../state.ts';
+import { getPetStars } from './economySystem.ts';
 
 const BASE_SHRINE_SCOUT_MARGIN = 2.5;
 const DREAD_SHROUD_RADIUS_PENALTY = 2;
@@ -19,7 +20,7 @@ export function getPoeScoutBonus(state: SimState, content: ContentRegistries): n
   const poe = state.pets.get('poe_raven');
   if (!poe || !poe.adopted) return 0;
   const def = content.pets.get('poe_raven');
-  const stars = Math.max(1, Math.min(5, Math.floor(poe.affection / 100) + 1));
+  const stars = getPetStars(poe);
   const t = (stars - 1) / 4;
   return def.perkTier1Value + (def.perkTier5Value - def.perkTier1Value) * t;
 }
