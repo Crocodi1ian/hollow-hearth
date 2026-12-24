@@ -329,6 +329,7 @@ export function upgradeBuilding(
     return { ok: false, reason: 'insufficient_resources' };
   }
 
+  const wasRuined = b.ruined;
   b.level += 1;
   const nextMaxHp = Math.round(b.maxHp * 1.45);
   const hpGain = Math.max(1, nextMaxHp - b.maxHp);
@@ -336,6 +337,24 @@ export function upgradeBuilding(
   b.hp = Math.min(b.maxHp, b.hp + hpGain);
   b.ruined = false;
   b.constructionProgress = 1;
+
+  if (wasRuined) {
+    const tileMoveCost = def.walkableTrap
+      ? MOVE_COST_ROUGH
+      : def.isWall
+        ? MOVE_COST_WALL_BREACH
+        : MOVE_COST_BUILDING_BREACH;
+    for (let dy = 0; dy < b.height; dy++) {
+      for (let dx = 0; dx < b.width; dx++) {
+        state.world.updateMoveCostAt(b.tx + dx, b.ty + dy, tileMoveCost);
+        state.world.markChunkDirty(b.tx + dx, b.ty + dy, DIRTY_TERRAIN | DIRTY_NAV);
+        if (def.isWall) {
+          state.world.recomputePathWallMaskAround(b.tx + dx, b.ty + dy);
+        }
+      }
+    }
+    state.flowFieldDirty = true;
+  }
 
   state.cozinessDirty = true;
   if (def.fogPushRadius > 0 || def.isFogAnchor || b.defId === 'lantern_workshop') {
@@ -384,6 +403,9 @@ export function repairBuilding(
     for (let dx = 0; dx < b.width; dx++) {
       state.world.updateMoveCostAt(b.tx + dx, b.ty + dy, tileMoveCost);
       state.world.markChunkDirty(b.tx + dx, b.ty + dy, DIRTY_TERRAIN | DIRTY_NAV);
+      if (def.isWall) {
+        state.world.recomputePathWallMaskAround(b.tx + dx, b.ty + dy);
+      }
     }
   }
 
@@ -475,10 +497,16 @@ export function salvageBuilding(
     creditResources(state.wallet, scaleRefund75(def.upgradeCost));
   }
 
-  // Detach assigned villagers safely
+  // Detach assigned villagers safely (clear jobId too so salvaged workplaces don't leak outputs)
   for (const v of state.villagers.values()) {
     if (v.homeId === b.id) v.homeId = null;
-    if (v.workplaceId === b.id) v.workplaceId = null;
+    if (v.workplaceId === b.id) {
+      v.workplaceId = null;
+      v.jobId = null;
+      v.taskKind = 'idle';
+      state.world.releaseAllReservationsFor(v.id);
+      v.reservedKey = null;
+    }
   }
 
   const grid = state.world.grid;

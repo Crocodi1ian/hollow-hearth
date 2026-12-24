@@ -55,9 +55,12 @@ import {
 } from '../src/sim/systems/timeSystem.ts';
 import { assignVillagerJob, spawnVillagerFromArchetype } from '../src/sim/systems/villagerSystem.ts';
 import {
+  DIRTY_FOG,
+  DIRTY_TERRAIN,
   MOVE_COST_NORMAL,
   MOVE_COST_PATH,
   MOVE_COST_ROUGH,
+  MOVE_COST_WALL_BREACH,
   TILE_FLAG_PATH,
   TILE_FLAG_TILLED,
 } from '../src/world/types.ts';
@@ -110,12 +113,26 @@ describe('Wave 2 Cozy Town Systems (Time, Farming, Building, Economy, Onboarding
     // Standard Dusk transitions -> 'to_night'
     expect(stepTime(state, DEFAULT_CONTENT, bus, state.duskDurationSeconds + 1)).toBe('to_night');
 
-    // Peaceful Mode skips combat straight to 'to_dawn'
+    // Peaceful Mode skips standard Dusk straight to 'to_dawn' (and second Dusk Bell leaves orchestration to SimulationEngine)
     state.peacefulMode = true;
     state.phase = 'dusk';
     state.clockHour = 17.5;
     state.phaseElapsed = 0;
-    expect(stepTime(state, DEFAULT_CONTENT, bus, state.duskDurationSeconds + 1)).toBe('to_dawn');
+    expect(ringDuskBell(state, DEFAULT_CONTENT, bus).ok).toBe(true);
+    expect(state.phase).toBe('dusk'); // Does not bypass SimulationEngine with direct resolveDawn
+    expect(stepTime(state, DEFAULT_CONTENT, bus, 0.05)).toBe('to_dawn');
+
+    // Voluntary Coastal Raid in Peaceful Mode MUST NOT abort while waveQueue or enemies are active,
+    // and stepTime MUST NOT mutate nightStats.elapsed (owned by combatSystem)
+    state.phase = 'night';
+    state.clockHour = 19.5;
+    state.phaseElapsed = 0;
+    state.nightStats.elapsed = 0;
+    state.waveQueue.push({ delay: 2, enemyDefId: 'fog_wisp', sectorIdx: 0, spawnTileIdx: 10 });
+    expect(stepTime(state, DEFAULT_CONTENT, bus, 0.5)).toBe('none');
+    expect(state.nightStats.elapsed).toBe(0);
+    state.waveQueue.length = 0;
+    expect(stepTime(state, DEFAULT_CONTENT, bus, 0.6)).toBe('to_dawn');
 
     // Moon Modifier calendar across standard, Harvest Moon, Sea-Squall, Blood Moon, Festival, Peaceful
     expect(computeMoonModifierForDay(1, false, false, 0)).toBe('none');
@@ -126,6 +143,7 @@ describe('Wave 2 Cozy Town Systems (Time, Farming, Building, Economy, Onboarding
     expect(computeMoonModifierForDay(10, true, false, 3)).toBe('peaceful_autumn');
 
     // Zero-punishment Snuffed Hearth recovery ("A Chilly Morning") + Sea-Fog clearance + drop rescue
+    // Also verify resolveDawn emits 'dawn:resolved' WITHOUT duplicate 'phase:changed' (owned by SimulationEngine)
     state.peacefulMode = false;
     const cabin = state.buildings.get(state.cabinBuildingId)!;
     cabin.hp = 0;
@@ -143,7 +161,13 @@ describe('Wave 2 Cozy Town Systems (Time, Farming, Building, Economy, Onboarding
       age: 1,
     });
     const embersBefore = state.wallet.embers;
+    let phaseChangedCount = 0;
+    const unsubPhase = bus.on('phase:changed', () => {
+      phaseChangedCount++;
+    });
     const summary = resolveDawn(state, DEFAULT_CONTENT, bus, false);
+    unsubPhase();
+    expect(phaseChangedCount).toBe(0);
     expect(summary.survived).toBe(false);
     expect(state.phase).toBe('dawn_summary');
     expect(cabin.ruined).toBe(false);
@@ -374,6 +398,26 @@ describe('Wave 2 Cozy Town Systems (Time, Farming, Building, Economy, Onboarding
     expect(state.buildings.has(turret.id)).toBe(false);
     // 75% of base 6 (4) + 75% of upgrade 10 (7) = +11 timber
     expect(state.wallet.timber - timberBeforeSalvage).toBe(11);
+
+    // Salvaging a workplace clears BOTH workplaceId AND jobId (no phantom worker outputs)
+    expect(gideon.workplaceId).toBe(shed.id);
+    expect(gideon.jobId).toBe('tinker_carpenter');
+    expect(salvageBuilding(state, DEFAULT_CONTENT, bus, shed.id).ok).toBe(true);
+    expect(gideon.workplaceId).toBeNull();
+    expect(gideon.jobId).toBeNull();
+
+    // Upgrading a ruined wall restores intact wall moveCost & marks flowFieldDirty
+    const wallRes = placeBuilding(state, DEFAULT_CONTENT, bus, 'briar_wall', cx + 3, cy - 2);
+    expect(wallRes.ok).toBe(true);
+    const wall = state.buildings.get(wallRes.entityId!)!;
+    wall.ruined = true;
+    wall.hp = 0;
+    state.world.updateMoveCostAt(wall.tx, wall.ty, MOVE_COST_NORMAL);
+    state.flowFieldDirty = false;
+    expect(upgradeBuilding(state, DEFAULT_CONTENT, bus, wall.id).ok).toBe(true);
+    expect(wall.ruined).toBe(false);
+    expect(state.world.grid.moveCost[state.world.tileIndex(wall.tx, wall.ty)]).toBe(MOVE_COST_WALL_BREACH);
+    expect(state.flowFieldDirty).toBe(true);
   });
 
   it('handles wallet operations, Cabin T1->T4 upgrades, Hearth stoking, all 6 crafted recipes, and 0-5★ Town Coziness', () => {
@@ -507,13 +551,16 @@ describe('Wave 2 Cozy Town Systems (Time, Farming, Building, Economy, Onboarding
     // Cannot light Grand Lighthouse before shrines & cape are reclaimed
     expect(lightGrandLighthouse(state, DEFAULT_CONTENT, bus).reason).toBe('lighthouse_requirements_unmet');
 
-    // Make all shrines reachable from Safe Haven and cleanse each one
+    // Make all shrines reachable from Safe Haven and cleanse each one (verifying DIRTY_TERRAIN | DIRTY_FOG)
+    state.world.grid.chunkDirty.fill(0);
     for (const shId of sixShrines) {
       const sh = state.shrines.get(shId)!;
       state.world.grid.islandMiasma[state.world.tileIndex(sh.tx, sh.ty)] = 0;
       const res = cleanseShrine(state, DEFAULT_CONTENT, bus, shId);
       expect(res.ok).toBe(true);
       expect(sh.cleansed).toBe(true);
+      const chIdx = Math.floor(sh.ty / 16) * state.world.grid.chunksX + Math.floor(sh.tx / 16);
+      expect((state.world.grid.chunkDirty[chIdx] & (DIRTY_TERRAIN | DIRTY_FOG))).toBe(DIRTY_TERRAIN | DIRTY_FOG);
     }
     expect(state.villagers.size).toBe(6); // Rescued all 6 signature shrine islanders!
 
@@ -544,10 +591,14 @@ describe('Wave 2 Cozy Town Systems (Time, Farming, Building, Economy, Onboarding
     state.wallet.witchstone = 12;
 
     // Cleansing sunken_lighthouse_cape delegates cleanly to lightGrandLighthouse and charges ONCE
+    state.world.grid.chunkDirty.fill(0);
     const lhRes = cleanseShrine(state, DEFAULT_CONTENT, bus, 'sunken_lighthouse_cape');
     expect(lhRes.ok).toBe(true);
     expect(state.lighthouseLit).toBe(true);
     expect(cape.cleansed).toBe(true);
+    for (let i = 0; i < state.world.grid.chunkDirty.length; i++) {
+      expect(state.world.grid.chunkDirty[i] & (DIRTY_TERRAIN | DIRTY_FOG)).toBe(DIRTY_TERRAIN | DIRTY_FOG);
+    }
     expect(state.wallet.timber).toBe(0);
     expect(state.wallet.stone).toBe(0);
     expect(state.wallet.embers).toBe(0);

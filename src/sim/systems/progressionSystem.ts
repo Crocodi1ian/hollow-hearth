@@ -123,7 +123,7 @@ function clearMiasmaBurst(
       }
       grid.islandMiasma[idx] = 0;
       grid.tileFlags[idx] |= TILE_FLAG_RECLAIMED_EVER;
-      state.world.markChunkDirty(x, y, DIRTY_FOG);
+      state.world.markChunkDirty(x, y, DIRTY_TERRAIN | DIRTY_FOG);
     }
   }
 
@@ -416,7 +416,9 @@ export function lightGrandLighthouse(
       grid.tileFlags[i] |= TILE_FLAG_RECLAIMED_EVER;
     }
   }
-  grid.chunkDirty.fill(DIRTY_FOG);
+  for (let i = 0; i < grid.chunkDirty.length; i++) {
+    grid.chunkDirty[i] |= DIRTY_TERRAIN | DIRTY_FOG;
+  }
   grid.fogVersion++;
 
   state.world.reclaimedLandTiles = state.world.totalLandTiles;

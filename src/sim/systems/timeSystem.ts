@@ -123,12 +123,15 @@ export function stepTime(
   }
 
   // phase === 'night'
-  if (state.peacefulMode || state.buffs.festivalActiveTonight) {
+  if (
+    (state.peacefulMode || state.buffs.festivalActiveTonight) &&
+    state.waveQueue.length === 0 &&
+    state.enemies.size === 0
+  ) {
     state.clockHour = DAWN_HOUR;
     return 'to_dawn';
   }
 
-  state.nightStats.elapsed += dt;
   const nightHours = 24 - NIGHT_HOUR + DAWN_HOUR; // 10.5 hours (19:30 -> 06:00)
   const nightRate = nightHours / NIGHT_CLOCK_DURATION_SECONDS;
 
@@ -143,7 +146,7 @@ export function stepTime(
   }
 
   if (
-    state.nightStats.elapsed >= 1 &&
+    state.phaseElapsed >= 1 &&
     state.enemies.size === 0 &&
     state.waveQueue.length === 0
   ) {
@@ -156,7 +159,7 @@ export function stepTime(
 
 export function ringDuskBell(
   state: SimState,
-  content: ContentRegistries,
+  _content: ContentRegistries,
   bus: SimulationEventBus,
 ): CommandResult {
   if (state.phase === 'dawn_summary') {
@@ -197,13 +200,11 @@ export function ringDuskBell(
   }
 
   // Second bell press during Dusk accelerates immediately to Night/Dawn transition
+  // (SimulationEngine orchestrates the transition on the next stepTime tick)
   state.clockHour = NIGHT_HOUR;
   state.phaseElapsed = state.duskDurationSeconds;
   state.paused = false;
   state.uiRevision++;
-  if (state.peacefulMode || state.buffs.festivalActiveTonight) {
-    resolveDawn(state, content, bus, true);
-  }
   return { ok: true, reason: 'ok' };
 }
 
@@ -345,11 +346,6 @@ export function resolveDawn(
     repairedCount: buildingsRepaired,
     cropsMatured,
     bossDefeated: summary.bossDefeated,
-  });
-  bus.emit('phase:changed', {
-    phase: 'dawn_summary',
-    day: state.day,
-    moonModifier: state.moonModifier,
   });
   return summary;
 }

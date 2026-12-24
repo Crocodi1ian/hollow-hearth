@@ -189,7 +189,7 @@ describe('Wave 2 Villagers, Jobs, Schedules, Relationships & Pets', () => {
     expect(maren.warmth).toBeGreaterThan(70);
     expect(maren.social).toBeGreaterThan(70);
 
-    // Pending A* path dedup guard (#10): does not re-enqueue while pendingPath.status === 'pending'
+    // Pending A* path dedup guard (#10) & pause-while-pending / water-walk guard:
     let requestCalls = 0;
     const origRequestPath = state.world.requestPath.bind(state.world);
     state.world.requestPath = (sx, sy, gx, gy) => {
@@ -197,11 +197,43 @@ describe('Wave 2 Villagers, Jobs, Schedules, Relationships & Pets', () => {
       return origRequestPath(sx, sy, gx, gy);
     };
     gideon.pendingPath = { id: 9999, status: 'pending', waypoints: [] };
+    gideon.activePath = [];
+    gideon.pathIndex = 0;
     gideon.x = cx - 8;
     gideon.y = cy - 8;
+    gideon.taskTargetX = 1.5; // Ocean tile on outer border!
+    gideon.taskTargetY = 1.5;
     gideon.scheduleBlock = 'morning_shift';
     stepVillagers(state, DEFAULT_CONTENT, bus, 0.2, gideon.id % 10);
     expect(requestCalls).toBe(0);
+    expect(gideon.x).toBe(cx - 8); // Paused while awaiting pending A* path
+
+    // Even with no pendingPath, direct movement NEVER steps onto unwalkable ocean tiles
+    gideon.pendingPath = null;
+    gideon.x = 5.1; // Right next to borderDist === 4 SHALLOW_WATER at x=4
+    gideon.y = cy + 0.5;
+    gideon.taskTargetX = 1.0;
+    gideon.taskTargetY = cy + 0.5;
+    stepVillagers(state, DEFAULT_CONTENT, bus, 0.5, -1);
+    expect(state.world.isWalkableTerrain(Math.floor(gideon.x), Math.floor(gideon.y))).toBe(true);
+
+    // Tinker manual build completion marks cozinessDirty, wardFieldDirty, and lightsDirty
+    const bellRes = placeBuilding(state, DEFAULT_CONTENT, bus, 'salt_bell_ward', cx - 1, cy + 5);
+    expect(bellRes.ok).toBe(true);
+    const bell = state.buildings.get(bellRes.entityId!)!;
+    bell.constructionProgress = 0.85;
+    gideon.x = bell.tx + 0.5;
+    gideon.y = bell.ty + 0.5;
+    gideon.taskTimer = 0;
+    gideon.reservedKey = null;
+    state.cozinessDirty = false;
+    state.wardFieldDirty = false;
+    state.lightsDirty = false;
+    stepVillagers(state, DEFAULT_CONTENT, bus, 0.1, -1);
+    expect(bell.constructionProgress).toBe(1);
+    expect(state.cozinessDirty).toBe(true);
+    expect(state.wardFieldDirty).toBe(true);
+    expect(state.lightsDirty).toBe(true);
   });
 
   it('queues Ferry newcomers at Dawn and welcomes them in 1 click when beds & Coziness allow', () => {

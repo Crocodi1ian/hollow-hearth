@@ -859,14 +859,26 @@ function runTinkerAI(
     }
   }
 
-  // Priority 1: Incomplete construction or damaged/ruined structures in range
+  // Priority 1: Nearest incomplete construction or damaged/ruined structure in range
+  const candidates: Array<{ building: BuildingEntity; needsBuild: boolean; distSq: number }> = [];
   for (const b of state.buildings.values()) {
     if (b.defId === 'cabin_hearth') continue;
     const needsBuild = !b.ruined && b.constructionProgress < 1;
     const needsRepair = b.ruined || b.hp < b.maxHp;
     if (!needsBuild && !needsRepair) continue;
     if (!isBuildingInTinkerRange(b, islandWide, sheds)) continue;
+    const bx = b.tx + b.width * 0.5;
+    const by = b.ty + b.height * 0.5;
+    candidates.push({
+      building: b,
+      needsBuild,
+      distSq: (bx - v.x) ** 2 + (by - v.y) ** 2,
+    });
+  }
+  candidates.sort((a, b) => a.distSq - b.distSq);
 
+  for (let i = 0; i < candidates.length; i++) {
+    const { building: b, needsBuild } = candidates[i];
     const key = BUILDING_RES_OFFSET + b.id;
     if (!reserveSingleTarget(state, v, key)) continue;
 
@@ -877,6 +889,15 @@ function runTinkerAI(
       if (v.taskTimer <= 0) {
         if (needsBuild) {
           b.constructionProgress = Math.min(1, b.constructionProgress + 0.35);
+          if (b.constructionProgress >= 1) {
+            const def = content.buildings.get(b.defId);
+            state.cozinessDirty = true;
+            if (def.fogPushRadius > 0 || def.isFogAnchor) {
+              state.wardFieldDirty = true;
+              state.lightsDirty = true;
+            }
+            state.uiRevision++;
+          }
         } else {
           tryTinkerRepairBuilding(state, content, bus, b);
         }
@@ -1097,6 +1118,11 @@ function stepVillagerMovement(
 
   if (v.indoors) return;
 
+  // Pause movement while waiting for a fresh TimeSlicedAStar path with no active waypoints
+  if (v.pendingPath !== null && v.pendingPath.status === 'pending' && v.pathIndex >= v.activePath.length) {
+    return;
+  }
+
   let speed = 2.4 * getMoodEfficiencyMultiplier(v.mood);
   if (v.jobId !== null && v.jobId === v.preferredJob) speed *= 1.2;
   if (v.taskKind === 'retreat' || v.scheduleBlock === 'dusk_ritual') speed *= 1.35;
@@ -1139,8 +1165,15 @@ function stepVillagerMovement(
   }
 
   const step = Math.min(dist, speed * dt);
-  v.x += (dx / dist) * step;
-  v.y += (dy / dist) * step;
+  const nx = v.x + (dx / dist) * step;
+  const ny = v.y + (dy / dist) * step;
+  if (!state.world.isWalkableTerrain(Math.floor(nx), Math.floor(ny))) {
+    v.activePath = [];
+    v.pathIndex = 0;
+    return;
+  }
+  v.x = nx;
+  v.y = ny;
   if (Math.abs(dx) > 0.02) {
     v.facingX = dx > 0 ? 1 : -1;
   }
