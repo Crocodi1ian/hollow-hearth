@@ -284,12 +284,16 @@
     justify-content: space-between;
   }
 
+  .hh-top-left-sub {
+    padding-top: 48px;
+  }
+
   .hh-vital-btn {
     display: none;
   }
 
   .hh-top-center {
-    top: max(calc(92px + var(--safe-top)), 96px);
+    top: max(calc(56px + var(--safe-top)), 58px);
     left: 50%;
     width: calc(100vw - 16px);
   }
@@ -311,7 +315,7 @@
 
   .hh-top-right {
     top: auto;
-    bottom: max(calc(134px + var(--safe-bottom)), 138px);
+    bottom: max(calc(178px + var(--safe-bottom)), 182px);
     right: max(8px, var(--safe-right));
     flex-direction: column-reverse;
   }
@@ -422,7 +426,7 @@
 
   .hh-toast-layer,
   .hh-shell.is-touch-input .hh-toast-layer {
-    bottom: calc(206px + var(--safe-bottom));
+    bottom: calc(236px + var(--safe-bottom));
   }
 
   /* Portrait Mobile Title Screen */

@@ -14,6 +14,7 @@ import {
   sanitizeSeedInput,
   UiStore,
 } from '../src/ui/store.ts';
+import { getDuskBellUiState } from '../src/ui/topBar.ts';
 
 const UI_TS_SOURCES = import.meta.glob<string>('../src/ui/*.ts', {
   query: '?raw',
@@ -286,5 +287,87 @@ describe('UiStore & Rev 3.0 UI Contracts', () => {
     for (const [path, src] of uiEntries) {
       expect(src, `${path} must not import from src/app/`).not.toMatch(/from\s+['"][^'"]*\/app\//);
     }
+
+    // Regression assertions for #39 review fixes:
+    // 1. Seed typing preserves input focus (mKey excludes draft.seed)
+    const titleSrc = UI_TS_SOURCES['../src/ui/titleOverlay.ts'];
+    expect(titleSrc).toContain('this.seedInputEl = seedInput');
+    expect(titleSrc).not.toContain('`${draft.seed}|');
+
+    // 2. Settings audio sliders & save textarea update in-place without mid-drag DOM teardown
+    const settingsSrc = UI_TS_SOURCES['../src/ui/settingsPanel.ts'];
+    expect(settingsSrc).toContain('syncAudioWidgets()');
+    expect(settingsSrc).toContain('hasActiveProtectedInput()');
+
+    // 3. Mobile portrait non-overlapping top/bottom HUD stacking
+    expect(cssByFile['responsive.css']).toContain('padding-top: 48px');
+    expect(cssByFile['responsive.css']).toContain('max(calc(56px + var(--safe-top)), 58px)');
+    expect(cssByFile['responsive.css']).toContain('max(calc(178px + var(--safe-bottom)), 182px)');
+
+    // 4. Photo Mode Gamepad focus directs to Exit Photo Mode cleanly
+    expect(hudShellSrc).toContain('this.isPhotoModeActive()');
+    expect(hudShellSrc).toContain('this.photoExitBtn.focus()');
+  });
+
+  it('enables Dusk Bell in Day and Dusk across both Standard and Peaceful modes (#39 regression)', () => {
+    const baseOnboarding = {
+      active: false,
+      dismissed: true,
+      step: 'complete' as const,
+      flags: {
+        harvested: true,
+        pettedBramble: true,
+        placedBeacon: true,
+        builtDefense: true,
+        survivedNight: true,
+        rescuedVillager: true,
+      },
+    };
+
+    const dayStd = getDuskBellUiState({
+      phase: 'day',
+      peacefulMode: false,
+      clockHour: 10,
+      onboarding: baseOnboarding,
+    });
+    expect(dayStd.enabled).toBe(true);
+    expect(dayStd.label).toContain('Dusk');
+    expect(dayStd.pulsing).toBe(false);
+
+    const dayPeaceful = getDuskBellUiState({
+      phase: 'day',
+      peacefulMode: true,
+      clockHour: 10,
+      onboarding: baseOnboarding,
+    });
+    expect(dayPeaceful.enabled).toBe(true);
+    expect(dayPeaceful.label).toContain('End Day');
+
+    const duskStd = getDuskBellUiState({
+      phase: 'dusk',
+      peacefulMode: false,
+      clockHour: 18,
+      onboarding: baseOnboarding,
+    });
+    expect(duskStd.enabled).toBe(true);
+    expect(duskStd.label).toContain('Night Now');
+    expect(duskStd.pulsing).toBe(true);
+
+    const duskPeaceful = getDuskBellUiState({
+      phase: 'dusk',
+      peacefulMode: true,
+      clockHour: 18,
+      onboarding: baseOnboarding,
+    });
+    expect(duskPeaceful.enabled).toBe(true);
+    expect(duskPeaceful.label).toContain('Dawn');
+
+    const night = getDuskBellUiState({
+      phase: 'night',
+      peacefulMode: false,
+      clockHour: 22,
+      onboarding: baseOnboarding,
+    });
+    expect(night.enabled).toBe(false);
   });
 });

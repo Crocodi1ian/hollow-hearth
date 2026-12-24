@@ -41,6 +41,7 @@ export class TitleOverlayView {
   private readonly ctaStackEl: HTMLDivElement;
   private readonly musicBtn: HTMLButtonElement;
   private readonly sfxBtn: HTMLButtonElement;
+  private seedInputEl: HTMLInputElement | null = null;
 
   private readonly content: ContentRegistries;
   private readonly store: UiStore;
@@ -186,10 +187,16 @@ export class TitleOverlayView {
 
     if (ui.newIslandModalOpen) {
       const draft = this.store.getNewIslandDraft();
-      const mKey = `${draft.seed}|${draft.mapSize}|${draft.difficulty}|${draft.peacefulMode}|${draft.startPreset}`;
+      const mKey = `${draft.mapSize}|${draft.difficulty}|${draft.peacefulMode}|${draft.startPreset}`;
       if (mKey !== this.lastModalKey) {
         this.lastModalKey = mKey;
         this.renderNewIslandModal();
+      } else if (
+        this.seedInputEl &&
+        document.activeElement !== this.seedInputEl &&
+        this.seedInputEl.value !== draft.seed
+      ) {
+        this.seedInputEl.value = draft.seed;
       }
     }
   }
@@ -291,6 +298,7 @@ export class TitleOverlayView {
     seedInput.addEventListener('input', () => {
       this.store.updateNewIslandDraft({ seed: seedInput.value });
     });
+    this.seedInputEl = seedInput;
 
     const diceBtn = document.createElement('button');
     diceBtn.type = 'button';

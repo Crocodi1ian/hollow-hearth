@@ -24,11 +24,24 @@ const OPACITY_OPTIONS: readonly { id: HudOpacityMode; label: string }[] = [
   { id: 'photo', label: 'Photo' },
 ];
 
+interface PersistentAudioSlider {
+  readonly row: HTMLDivElement;
+  readonly slider: HTMLInputElement;
+  readonly valEl: HTMLSpanElement;
+  readonly muteBtn: HTMLButtonElement;
+}
+
 export class SettingsPanelView {
   readonly element: HTMLDivElement;
   private readonly content: ContentRegistries;
   private readonly store: UiStore;
   private readonly callbacks: HudActionCallbacks;
+
+  private readonly musicSlider: PersistentAudioSlider;
+  private readonly sfxSlider: PersistentAudioSlider;
+  private readonly ambienceSlider: PersistentAudioSlider;
+  private readonly saveTextareaEl: HTMLTextAreaElement;
+  private readonly saveStatusEl: HTMLDivElement;
 
   private prefs: UserPrefs = {
     qualityTier: 'desktop-rich',
@@ -59,15 +72,79 @@ export class SettingsPanelView {
 
     this.element = document.createElement('div');
     this.element.className = 'hh-settings-panel';
+
+    // Persistent interactive controls so slider drags & textarea edits NEVER lose focus/DOM nodes!
+    this.musicSlider = this.createPersistentAudioSlider(
+      'Music (Kalimba & Waltz)',
+      (vol) => {
+        this.callbacks.onUpdatePrefs({
+          audio: { ...this.prefs.audio, musicVolume: vol, musicMuted: vol === 0 },
+        });
+      },
+      () => {
+        this.callbacks.onUpdatePrefs({
+          audio: { ...this.prefs.audio, musicMuted: !this.prefs.audio.musicMuted },
+        });
+      },
+    );
+
+    this.sfxSlider = this.createPersistentAudioSlider(
+      'Sound Effects (Chimes & Pets)',
+      (vol) => {
+        this.callbacks.onUpdatePrefs({
+          audio: { ...this.prefs.audio, sfxVolume: vol, sfxMuted: vol === 0 },
+        });
+      },
+      () => {
+        this.callbacks.onUpdatePrefs({
+          audio: { ...this.prefs.audio, sfxMuted: !this.prefs.audio.sfxMuted },
+        });
+      },
+    );
+
+    this.ambienceSlider = this.createPersistentAudioSlider(
+      'Nature Ambience (Surf & Hearth)',
+      (vol) => {
+        this.callbacks.onUpdatePrefs({
+          audio: { ...this.prefs.audio, ambienceVolume: vol, ambienceMuted: vol === 0 },
+        });
+      },
+      () => {
+        this.callbacks.onUpdatePrefs({
+          audio: { ...this.prefs.audio, ambienceMuted: !this.prefs.audio.ambienceMuted },
+        });
+      },
+    );
+
+    this.saveTextareaEl = document.createElement('textarea');
+    this.saveTextareaEl.className = 'hh-savecode-input';
+    this.saveTextareaEl.placeholder = 'HH3.<checksum>.<compressed-island-data>…';
+    this.saveTextareaEl.addEventListener('input', () => {
+      this.saveCodeText = this.saveTextareaEl.value;
+    });
+
+    this.saveStatusEl = document.createElement('div');
+    this.saveStatusEl.className = 'hh-muted-note is-hidden';
   }
 
   setPrefs(prefs: UserPrefs): void {
+    const structuralChanged =
+      prefs.qualityTier !== this.prefs.qualityTier ||
+      prefs.uiScalePref !== this.prefs.uiScalePref ||
+      prefs.trackpadMode !== this.prefs.trackpadMode ||
+      prefs.reducedMotion !== this.prefs.reducedMotion ||
+      prefs.hudOpacity !== this.prefs.hudOpacity;
+
     this.prefs = {
       ...prefs,
       audio: { ...prefs.audio },
     };
-    this.lastKey = '';
-    if (this.lastVm) {
+
+    // Always update audio sliders in-place so dragging never tears down DOM!
+    this.syncAudioWidgets();
+
+    if (structuralChanged && this.lastVm) {
+      this.lastKey = '';
       this.sync(this.lastVm);
     }
   }
@@ -75,6 +152,12 @@ export class SettingsPanelView {
   sync(vm: UiViewModel): void {
     this.lastVm = vm;
     const p = this.prefs;
+
+    // Update persistent widgets in-place on every sync
+    this.syncAudioWidgets();
+    this.syncSaveStatusWidget();
+
+    // Structural key intentionally excludes audio volumes/mutes (updated in-place!)
     const key = [
       vm.difficulty,
       vm.peacefulMode,
@@ -85,19 +168,17 @@ export class SettingsPanelView {
       p.trackpadMode,
       p.reducedMotion,
       p.hudOpacity,
-      p.audio.musicMuted,
-      p.audio.sfxMuted,
-      p.audio.ambienceMuted,
-      Math.round(p.audio.musicVolume * 100),
-      Math.round(p.audio.sfxVolume * 100),
-      Math.round(p.audio.ambienceVolume * 100),
-      this.saveStatusMsg,
       this.resetArmed,
     ].join('|');
 
     if (key === this.lastKey) return;
-    this.lastKey = key;
 
+    // Never tear down DOM while user is actively dragging a slider or editing save code
+    if (this.hasActiveProtectedInput()) {
+      return;
+    }
+
+    this.lastKey = key;
     this.element.replaceChildren();
 
     // Island info tag
@@ -243,34 +324,15 @@ export class SettingsPanelView {
       ),
     );
 
-    // ─── AUDIO MIXER ─────────────────────────────────────────────────────
+    // ─── AUDIO MIXER (Persistent DOM nodes!) ─────────────────────────────
     this.appendHeading('🎵 Cozy Audio Mixer');
-
-    this.element.appendChild(
-      this.makeAudioSliderRow('Music (Kalimba & Waltz)', p.audio.musicVolume, p.audio.musicMuted, (vol) => {
-        this.callbacks.onUpdatePrefs({ audio: { ...this.prefs.audio, musicVolume: vol, musicMuted: vol === 0 } });
-      }, () => {
-        this.callbacks.onUpdatePrefs({ audio: { ...this.prefs.audio, musicMuted: !this.prefs.audio.musicMuted } });
-      }),
+    this.element.append(
+      this.musicSlider.row,
+      this.sfxSlider.row,
+      this.ambienceSlider.row,
     );
 
-    this.element.appendChild(
-      this.makeAudioSliderRow('Sound Effects (Chimes & Pets)', p.audio.sfxVolume, p.audio.sfxMuted, (vol) => {
-        this.callbacks.onUpdatePrefs({ audio: { ...this.prefs.audio, sfxVolume: vol, sfxMuted: vol === 0 } });
-      }, () => {
-        this.callbacks.onUpdatePrefs({ audio: { ...this.prefs.audio, sfxMuted: !this.prefs.audio.sfxMuted } });
-      }),
-    );
-
-    this.element.appendChild(
-      this.makeAudioSliderRow('Nature Ambience (Surf & Hearth)', p.audio.ambienceVolume, p.audio.ambienceMuted, (vol) => {
-        this.callbacks.onUpdatePrefs({ audio: { ...this.prefs.audio, ambienceVolume: vol, ambienceMuted: vol === 0 } });
-      }, () => {
-        this.callbacks.onUpdatePrefs({ audio: { ...this.prefs.audio, ambienceMuted: !this.prefs.audio.ambienceMuted } });
-      }),
-    );
-
-    // ─── PORTABLE HH3. SAVE CODE ─────────────────────────────────────────
+    // ─── PORTABLE HH3. SAVE CODE (Persistent textarea & status!) ─────────
     this.appendHeading('💾 HH3. Portable Save Code');
 
     const saveCard = document.createElement('div');
@@ -281,13 +343,9 @@ export class SettingsPanelView {
     saveDesc.textContent =
       'Copy a compressed HH3. code to move your island across devices, or paste any HH3./HH2:/HH1: code to restore.';
 
-    const textarea = document.createElement('textarea');
-    textarea.className = 'hh-savecode-input';
-    textarea.placeholder = 'HH3.<checksum>.<compressed-island-data>…';
-    textarea.value = this.saveCodeText;
-    textarea.addEventListener('input', () => {
-      this.saveCodeText = textarea.value;
-    });
+    if (document.activeElement !== this.saveTextareaEl) {
+      this.saveTextareaEl.value = this.saveCodeText;
+    }
 
     const saveBtnRow = document.createElement('div');
     saveBtnRow.className = 'hh-btn-row';
@@ -300,12 +358,11 @@ export class SettingsPanelView {
       this.callbacks.onUiClick();
       void this.callbacks.onExportSaveCode().then((code) => {
         this.saveCodeText = code;
-        textarea.value = code;
+        this.saveTextareaEl.value = code;
         this.saveStatusMsg = code
           ? `Exported ${code.length} chars! Ready to paste anywhere.`
           : 'Could not export save code.';
-        this.lastKey = '';
-        this.sync(vm);
+        this.syncSaveStatusWidget();
       });
     });
 
@@ -315,11 +372,10 @@ export class SettingsPanelView {
     loadBtn.textContent = '📥 Load Save Code';
     loadBtn.addEventListener('click', () => {
       this.callbacks.onUiClick();
-      const raw = textarea.value.trim();
+      const raw = this.saveTextareaEl.value.trim();
       if (!raw) {
         this.saveStatusMsg = 'Paste a save code above first.';
-        this.lastKey = '';
-        this.sync(vm);
+        this.syncSaveStatusWidget();
         return;
       }
       void this.callbacks.onImportSaveCode(raw).then((ok) => {
@@ -328,22 +384,15 @@ export class SettingsPanelView {
           : 'Invalid or corrupted save code.';
         if (ok) {
           this.saveCodeText = '';
+          this.saveTextareaEl.value = '';
           this.store.closeDrawers();
         }
-        this.lastKey = '';
-        if (this.lastVm) this.sync(this.lastVm);
+        this.syncSaveStatusWidget();
       });
     });
 
     saveBtnRow.append(copyBtn, loadBtn);
-    saveCard.append(saveDesc, textarea, saveBtnRow);
-
-    if (this.saveStatusMsg) {
-      const status = document.createElement('div');
-      status.className = 'hh-muted-note';
-      status.textContent = this.saveStatusMsg;
-      saveCard.appendChild(status);
-    }
+    saveCard.append(saveDesc, this.saveTextareaEl, saveBtnRow, this.saveStatusEl);
     this.element.appendChild(saveCard);
 
     // ─── HOMESTEAD UTILITIES ─────────────────────────────────────────────
@@ -397,6 +446,43 @@ export class SettingsPanelView {
     this.element.appendChild(actions);
   }
 
+  private hasActiveProtectedInput(): boolean {
+    const active = document.activeElement;
+    if (!active || !this.element.contains(active)) return false;
+    return (
+      active === this.musicSlider.slider ||
+      active === this.sfxSlider.slider ||
+      active === this.ambienceSlider.slider ||
+      active === this.saveTextareaEl
+    );
+  }
+
+  private syncAudioWidgets(): void {
+    const a = this.prefs.audio;
+    this.applyAudioWidgetState(this.musicSlider, a.musicVolume, a.musicMuted);
+    this.applyAudioWidgetState(this.sfxSlider, a.sfxVolume, a.sfxMuted);
+    this.applyAudioWidgetState(this.ambienceSlider, a.ambienceVolume, a.ambienceMuted);
+  }
+
+  private applyAudioWidgetState(
+    widget: PersistentAudioSlider,
+    volume: number,
+    muted: boolean,
+  ): void {
+    const pct = Math.round((muted ? 0 : volume) * 100);
+    if (document.activeElement !== widget.slider) {
+      widget.slider.value = String(pct);
+    }
+    widget.valEl.textContent = muted || pct === 0 ? 'Muted' : `${pct}%`;
+    widget.muteBtn.textContent = muted ? '🔇' : '🔊';
+    widget.muteBtn.title = muted ? 'Unmute' : 'Mute';
+  }
+
+  private syncSaveStatusWidget(): void {
+    this.saveStatusEl.textContent = this.saveStatusMsg;
+    this.saveStatusEl.classList.toggle('is-hidden', this.saveStatusMsg.length === 0);
+  }
+
   private appendHeading(text: string): void {
     const h = document.createElement('div');
     h.className = 'hh-section-label';
@@ -436,13 +522,11 @@ export class SettingsPanelView {
     return row;
   }
 
-  private makeAudioSliderRow(
+  private createPersistentAudioSlider(
     label: string,
-    volume: number,
-    muted: boolean,
     onVolume: (v: number) => void,
     onToggleMute: () => void,
-  ): HTMLDivElement {
+  ): PersistentAudioSlider {
     const row = document.createElement('div');
     row.className = 'hh-slider-row';
 
@@ -453,20 +537,17 @@ export class SettingsPanelView {
 
     const right = document.createElement('div');
     right.className = 'hh-slider-controls';
-    const val = document.createElement('span');
-    val.className = 'hh-slider-val';
-    val.textContent = muted ? 'Muted' : `${Math.round(volume * 100)}%`;
+    const valEl = document.createElement('span');
+    valEl.className = 'hh-slider-val';
 
     const muteBtn = document.createElement('button');
     muteBtn.type = 'button';
     muteBtn.className = 'hh-mini-btn';
-    muteBtn.textContent = muted ? '🔇' : '🔊';
-    muteBtn.title = muted ? 'Unmute' : 'Mute';
     muteBtn.addEventListener('click', () => {
       this.callbacks.onUiClick();
       onToggleMute();
     });
-    right.append(val, muteBtn);
+    right.append(valEl, muteBtn);
     head.append(lbl, right);
 
     const slider = document.createElement('input');
@@ -474,15 +555,14 @@ export class SettingsPanelView {
     slider.className = 'hh-slider';
     slider.min = '0';
     slider.max = '100';
-    slider.value = String(Math.round((muted ? 0 : volume) * 100));
     slider.setAttribute('aria-label', label);
     slider.addEventListener('input', () => {
       const next = Number(slider.value) / 100;
-      val.textContent = next === 0 ? 'Muted' : `${Math.round(next * 100)}%`;
+      valEl.textContent = next === 0 ? 'Muted' : `${Math.round(next * 100)}%`;
       onVolume(next);
     });
 
     row.append(head, slider);
-    return row;
+    return { row, slider, valEl, muteBtn };
   }
 }

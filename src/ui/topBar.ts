@@ -13,6 +13,34 @@ const MINIMAP_MODES: readonly { id: MinimapMode; label: string; icon: string }[]
   { id: 'waves', label: 'Waves', icon: '🌊' },
 ];
 
+export interface DuskBellUiState {
+  readonly enabled: boolean;
+  readonly label: string;
+  readonly pulsing: boolean;
+}
+
+export function getDuskBellUiState(
+  vm: Pick<UiViewModel, 'phase' | 'peacefulMode' | 'clockHour' | 'onboarding'>,
+): DuskBellUiState {
+  const enabled = vm.phase === 'day' || vm.phase === 'dusk';
+  let label: string;
+  if (vm.phase === 'day') {
+    label = vm.peacefulMode ? '🌅 End Day' : '🔔 Dusk';
+  } else if (vm.phase === 'dusk') {
+    label = vm.peacefulMode ? '🌅 Dawn' : '🌙 Night Now';
+  } else if (vm.phase === 'night') {
+    label = '🌙 Night';
+  } else {
+    label = '🌅 Dawn';
+  }
+  const pulsing =
+    enabled &&
+    (vm.phase === 'dusk' ||
+      (!vm.peacefulMode &&
+        (vm.clockHour >= 15.5 || vm.onboarding.step === 'survive_night')));
+  return { enabled, label, pulsing };
+}
+
 export class TopBarView {
   private readonly topLeftEl: HTMLDivElement;
   private readonly topCenterEl: HTMLDivElement;
@@ -408,18 +436,10 @@ export class TopBarView {
     this.speedBtn.textContent = `${vm.speed}×`;
     this.speedBtn.classList.toggle('is-fast', vm.speed > 1);
 
-    const canRingBell = vm.phase === 'day' && !vm.peacefulMode;
-    this.duskBtn.disabled = !canRingBell;
-    this.duskBtn.textContent = vm.peacefulMode
-      ? '🍂 Calm'
-      : vm.phase === 'day'
-        ? '🔔 Dusk'
-        : vm.phase === 'dusk'
-          ? '🌇 Dusk'
-          : '🌙 Night';
-    const shouldPulseBell =
-      canRingBell && (vm.clockHour >= 15.5 || vm.onboarding.step === 'survive_night');
-    this.duskBtn.classList.toggle('is-pulsing', shouldPulseBell);
+    const bell = getDuskBellUiState(vm);
+    this.duskBtn.disabled = !bell.enabled;
+    this.duskBtn.textContent = bell.label;
+    this.duskBtn.classList.toggle('is-pulsing', bell.pulsing);
 
     // Cabin HP & Warmth
     const hpPct = vm.cabinMaxHp > 0 ? Math.max(0, Math.min(100, (vm.cabinHp / vm.cabinMaxHp) * 100)) : 0;

@@ -253,6 +253,17 @@ export class HudShell implements IHudShell {
   navigateFocus(dir: 'up' | 'down' | 'left' | 'right' | 'confirm'): void {
     this.shellEl.classList.add('is-gamepad-nav');
 
+    const ui = this.store.getState();
+    // In Photo Mode (when title/modal aren't covering the screen), focus/confirm Exit Photo Mode directly
+    if (!ui.newIslandModalOpen && !ui.showTitle && this.isPhotoModeActive()) {
+      if (dir === 'confirm' && document.activeElement === this.photoExitBtn) {
+        this.photoExitBtn.click();
+      } else {
+        this.photoExitBtn.focus();
+      }
+      return;
+    }
+
     const scope = this.getActiveFocusScope();
     const candidates = Array.from(
       scope.querySelectorAll<HTMLElement>(
@@ -321,10 +332,15 @@ export class HudShell implements IHudShell {
     }
   }
 
+  private isPhotoModeActive(): boolean {
+    return this.store.getState().photoMode || this.lastPrefsHudOpacity === 'photo';
+  }
+
   private getActiveFocusScope(): HTMLElement {
     const ui = this.store.getState();
     if (ui.newIslandModalOpen) return this.titleOverlay.getModalElement();
     if (ui.showTitle) return this.titleOverlay.element;
+    if (this.isPhotoModeActive()) return this.shellEl;
     const dawnEl = this.hudLayerEl.querySelector<HTMLElement>('.hh-dawn-overlay:not(.is-hidden)');
     if (dawnEl) return dawnEl;
     if (ui.activeDrawer !== 'none') return this.sideDrawer.getSheetElement();
@@ -332,7 +348,7 @@ export class HudShell implements IHudShell {
   }
 
   private applyLocalUiFlags(): void {
-    const photo = this.store.getState().photoMode || this.lastPrefsHudOpacity === 'photo';
+    const photo = this.isPhotoModeActive();
     this.shellEl.classList.toggle('is-photo-mode', photo);
     this.photoExitBtn.classList.toggle('is-hidden', !photo);
   }
