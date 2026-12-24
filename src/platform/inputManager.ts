@@ -178,6 +178,7 @@ export class InputManager {
     this.stageEl.addEventListener('pointermove', this.onStagePointerMove);
     this.stageEl.addEventListener('pointerup', this.onStagePointerUp);
     this.stageEl.addEventListener('pointercancel', this.onStagePointerCancel);
+    this.stageEl.addEventListener('pointerleave', this.onStagePointerLeave);
     this.stageEl.addEventListener('wheel', this.onStageWheel, { passive: false });
     this.stageEl.addEventListener('contextmenu', this.onContextMenu);
 
@@ -298,6 +299,7 @@ export class InputManager {
     this.stageEl.removeEventListener('pointermove', this.onStagePointerMove);
     this.stageEl.removeEventListener('pointerup', this.onStagePointerUp);
     this.stageEl.removeEventListener('pointercancel', this.onStagePointerCancel);
+    this.stageEl.removeEventListener('pointerleave', this.onStagePointerLeave);
     this.stageEl.removeEventListener('wheel', this.onStageWheel);
     this.stageEl.removeEventListener('contextmenu', this.onContextMenu);
 
@@ -353,6 +355,10 @@ export class InputManager {
     ev.preventDefault();
   };
 
+  private readonly onStagePointerLeave = (): void => {
+    this.callbacks.onLeaveWorld?.();
+  };
+
   private readonly onGlobalPointer = (rawEv: Event): void => {
     const ev = rawEv as PointerEvent;
     if (ev.type === 'pointerdown') {
@@ -360,6 +366,14 @@ export class InputManager {
     }
     if (typeof ev.pointerType === 'string') {
       this.updateTouchHysteresis(ev.pointerType);
+    }
+    if (
+      ev.type === 'pointermove' &&
+      typeof Node !== 'undefined' &&
+      ev.target instanceof Node &&
+      !this.stageEl.contains(ev.target)
+    ) {
+      this.callbacks.onLeaveWorld?.();
     }
   };
 

@@ -9,7 +9,7 @@ export interface DrawerTabDef {
 
 const DRAWER_TABS: readonly DrawerTabDef[] = [
   { id: 'town', label: 'Town', icon: '🏘️' },
-  { id: 'pets', label: 'Pets', icon: '🐾' },
+  { id: 'pets', label: 'Pets', icon: '🐈' },
   { id: 'cabin', label: 'Cabin', icon: '🏡' },
   { id: 'inspector', label: 'Inspect', icon: '🔍' },
   { id: 'guide', label: 'Guide', icon: '📖' },

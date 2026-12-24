@@ -301,8 +301,9 @@ describe('UiStore & Rev 3.0 UI Contracts', () => {
     expect(settingsSrc).toContain('syncAudioWidgets()');
     expect(settingsSrc).toContain('hasActiveProtectedInput()');
 
-    // 3. Mobile portrait non-overlapping top/bottom HUD stacking
-    expect(cssByFile['responsive.css']).toContain('padding-top: 48px');
+    // 3. Mobile portrait non-overlapping top/bottom HUD stacking & desktop open-drawer clearance
+    expect(cssByFile['responsive.css']).toContain('padding-top: 58px');
+    expect(cssByFile['responsive.css']).toContain('.hh-shell.has-open-drawer .hh-bottom-area');
     expect(cssByFile['responsive.css']).toContain('max(calc(56px + var(--safe-top)), 58px)');
     expect(cssByFile['responsive.css']).toContain('max(calc(178px + var(--safe-bottom)), 182px)');
 

@@ -184,6 +184,7 @@ export class GameController {
   private saveEpoch = 0;
   private lastDraggedTileKey = '';
   private lastDragAtMs = 0;
+  private lastWasCompact = false;
   private lastViewportUnsub: (() => void) | null = null;
   private lastStoreUnsub: (() => void) | null = null;
 
@@ -229,6 +230,7 @@ export class GameController {
 
     this.prefs = this.platform.loadPrefs();
     this.viewportProfile = this.platform.getViewportProfile();
+    this.lastWasCompact = this.viewportProfile.isCompact;
 
     this.store = new UiStore({
       showTitle: true,
@@ -248,6 +250,7 @@ export class GameController {
         onTapWorld: (cx, cy, isTouch) => this.handleTapWorld(cx, cy, isTouch),
         onDragTendWorld: (cx, cy) => this.handleDragTendWorld(cx, cy),
         onHoverWorld: (cx, cy) => this.handleHoverWorld(cx, cy),
+        onLeaveWorld: () => this.clearHoverChip(),
         onPanScreen: (dx, dy) => {
           this.lastDraggedTileKey = '';
           this.renderer.getCamera().panByScreenDelta(dx, dy);
@@ -280,14 +283,39 @@ export class GameController {
     this.applyCurrentViewport();
 
     this.lastViewportUnsub = this.platform.onViewportChange((profile) => {
+      const enteredCompact = profile.isCompact && !this.lastWasCompact;
+      this.lastWasCompact = profile.isCompact;
       this.viewportProfile = profile;
+      if (enteredCompact && this.store.getState().minimapOpen) {
+        this.store.toggleMinimap(false);
+      }
       this.applyCurrentViewport();
     });
+
+    let prevMode = this.store.getState().mode;
+    let prevDrawer = this.store.getState().activeDrawer;
+    let prevTitle = this.store.getState().showTitle;
+    let prevModal = this.store.getState().newIslandModalOpen;
+    let prevBuildId = this.store.getState().selectedBuildId;
 
     this.lastStoreUnsub = this.store.subscribe((state) => {
       this.minimapRenderer.setMode(state.minimapMode);
       if (state.mode !== 'build') {
         this.lastDraggedTileKey = '';
+      }
+      if (
+        state.mode !== prevMode ||
+        state.activeDrawer !== prevDrawer ||
+        state.showTitle !== prevTitle ||
+        state.newIslandModalOpen !== prevModal ||
+        state.selectedBuildId !== prevBuildId
+      ) {
+        prevMode = state.mode;
+        prevDrawer = state.activeDrawer;
+        prevTitle = state.showTitle;
+        prevModal = state.newIslandModalOpen;
+        prevBuildId = state.selectedBuildId;
+        this.hudShell.updateCursorChip(null, 0, 0);
       }
     });
 
@@ -704,6 +732,7 @@ export class GameController {
     this.store.setMode('tend');
     this.store.selectEntity(null, null);
     this.store.selectTile(null);
+    this.clearHoverChip();
     this.syncRendererWorldBounds(true);
 
     this.hasSavedGame = true;
@@ -730,6 +759,7 @@ export class GameController {
     this.store.setNewIslandModalOpen(false);
     this.store.closeDrawers();
     this.store.selectEntity(null, null);
+    this.clearHoverChip();
     this.syncRendererWorldBounds(true);
 
     this.hasSavedGame = true;
@@ -768,6 +798,7 @@ export class GameController {
     this.timestep.reset();
     this.store.closeDrawers();
     this.store.setTitleVisible(true);
+    this.clearHoverChip();
     this.syncRendererWorldBounds(true);
     this.hudShell.showToast('🗑️ Saved homestead cleared. Ready for a fresh island!', 'info');
     this.hudShell.syncViewModel(this.engine.getUiViewModel(), this.hasSavedGame);
@@ -1034,6 +1065,11 @@ export class GameController {
     }
     this.drainAndRouteEvents();
     this.hudShell.syncViewModel(this.engine.getUiViewModel(), this.hasSavedGame);
+  }
+
+  private clearHoverChip(): void {
+    this.store.setHoveredTile(null);
+    this.hudShell.updateCursorChip(null, 0, 0);
   }
 
   private handleHoverWorld(clientX: number, clientY: number): void {

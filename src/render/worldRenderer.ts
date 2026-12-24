@@ -9,7 +9,7 @@ import {
   type WorldGrid,
 } from '../world/types.ts';
 import { ChunkTerrainCache } from './chunkCache.ts';
-import { clamp, PALETTE, rgba, type TimeMood } from './palette.ts';
+import { clamp, lerpHex, PALETTE, rgba, type TimeMood } from './palette.ts';
 import { drawBuildingSprite, roundRectPath } from './spriteAtlas.ts';
 
 export interface BuildGhostEvaluation {
@@ -153,8 +153,10 @@ export class WorldRenderer {
     overlay: RenderOverlayState,
     timeSec: number,
   ): void {
-    // Pass 1A: Deep OLED abyssal backdrop (alpha: false base fill)
-    ctx.fillStyle = mood.oceanDeep;
+    // Pass 1A: Seamless deep abyssal ocean backdrop matching the outer misted ocean moat
+    ctx.fillStyle = snapshot.lighthouseLit
+      ? mood.oceanDeep
+      : lerpHex(mood.oceanDeep, mood.miasmaColor, 0.78);
     ctx.fillRect(0, 0, viewport.cssWidth, viewport.cssHeight);
 
     // Pass 1B: Blit frustum-visible 16x16 cached terrain chunks

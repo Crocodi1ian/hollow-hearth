@@ -348,8 +348,15 @@ export class HudShell implements IHudShell {
   }
 
   private applyLocalUiFlags(): void {
+    const ui = this.store.getState();
     const photo = this.isPhotoModeActive();
+    const nonBlockingDrawerOpen =
+      ui.activeDrawer === 'town' ||
+      ui.activeDrawer === 'pets' ||
+      ui.activeDrawer === 'cabin' ||
+      ui.activeDrawer === 'inspector';
     this.shellEl.classList.toggle('is-photo-mode', photo);
+    this.shellEl.classList.toggle('has-open-drawer', nonBlockingDrawerOpen && !photo);
     this.photoExitBtn.classList.toggle('is-hidden', !photo);
   }
 

@@ -122,6 +122,7 @@ export interface InputCallbacks {
   onTapWorld(clientX: number, clientY: number, isTouch: boolean): void;
   onDragTendWorld(clientX: number, clientY: number): void;
   onHoverWorld(clientX: number, clientY: number): void;
+  onLeaveWorld?(): void;
   onPanScreen(dxPx: number, dyPx: number): void;
   onFlingScreen(vxPx: number, vyPx: number): void;
   onZoomAtScreen(factor: number, clientX: number, clientY: number): void;

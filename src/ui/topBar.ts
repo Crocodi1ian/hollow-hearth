@@ -6,6 +6,17 @@ import type { UiViewModel } from '../sim/state.ts';
 import type { OnboardingGuideView } from './onboardingGuide.ts';
 import { formatStarsBar, type UiStore } from './store.ts';
 
+const COMPASS_SHORT: Readonly<Record<string, string>> = {
+  north: 'N',
+  northeast: 'NE',
+  east: 'E',
+  southeast: 'SE',
+  south: 'S',
+  southwest: 'SW',
+  west: 'W',
+  northwest: 'NW',
+};
+
 const MINIMAP_MODES: readonly { id: MinimapMode; label: string; icon: string }[] = [
   { id: 'fog', label: 'Fog', icon: '🌫️' },
   { id: 'biomes', label: 'Biomes', icon: '🗺️' },
@@ -327,7 +338,7 @@ export class TopBarView {
     this.utilTownDotEl.className = 'hh-icon-dot is-hidden';
     townBtn.appendChild(this.utilTownDotEl);
 
-    const petsBtn = makeIconBtn('pets', '🐾', 'Island Companions [P]', '', () =>
+    const petsBtn = makeIconBtn('pets', '🐈', 'Island Companions [P]', '', () =>
       this.store.toggleDrawer('pets'),
     );
     const cabinBtn = makeIconBtn('cabin', '🏡', 'Cabin, Brews & Shrines [C]', '', () =>
@@ -469,7 +480,7 @@ export class TopBarView {
     this.waveChipBtn.classList.toggle('is-hidden', !showForecast);
     if (showForecast && forecast) {
       const dirs = forecast.sectors
-        .map((s) => s.direction.slice(0, 2).toUpperCase())
+        .map((s) => COMPASS_SHORT[s.direction] ?? s.direction.slice(0, 2).toUpperCase())
         .slice(0, 3)
         .join('/');
       this.waveChipBtn.textContent = `${forecast.hasBoss ? '🦑' : '🌊'} Night ${forecast.nightNumber}: ${forecast.totalEnemies} (${dirs || 'Coast'})`;

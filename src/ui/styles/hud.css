@@ -598,6 +598,7 @@
   align-items: center;
   gap: calc(5px * var(--ui-scale));
   z-index: 15;
+  transition: right 0.18s ease;
 }
 
 .hh-mobile-info-ribbon {

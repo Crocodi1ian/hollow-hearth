@@ -89,10 +89,9 @@ export class PetPanelView {
       if (adopted && entity) {
         subRow.textContent = `${formatStarsBar(stars)} (${Math.round(entity.affection)}/500) · ${entity.behaviorState}`;
       } else {
-        const unlockSource = pDef.unlockShrineId
-          ? this.content.shrines.get(pDef.unlockShrineId).label
-          : biomeDef.label;
-        subRow.textContent = `Wild in ${biomeDef.label} · ${unlockSource}`;
+        subRow.textContent = pDef.unlockShrineId
+          ? `Wild in ${biomeDef.label} · ${this.content.shrines.get(pDef.unlockShrineId).label}`
+          : `Wild in ${biomeDef.label}`;
       }
       meta.append(nameRow, subRow);
 

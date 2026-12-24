@@ -46,6 +46,30 @@
 }
 
 /* ================================================================
+   DESKTOP OPEN-DRAWER PLAYFIELD CLEARANCE (ZERO DOCK OVERLAP!)
+   ================================================================ */
+
+@media (min-width: 900px) and (min-height: 560px) {
+  .hh-shell.has-open-drawer .hh-bottom-area {
+    right: calc(
+      min(calc(390px * var(--ui-scale)), calc(100vw - 24px)) +
+      max(var(--hud-inset-x), var(--safe-right)) +
+      14px
+    );
+  }
+
+  .hh-shell.has-open-drawer .hh-toast-layer {
+    left: calc(
+      (
+        100vw -
+        min(calc(390px * var(--ui-scale)), calc(100vw - 24px)) -
+        max(var(--hud-inset-x), var(--safe-right))
+      ) / 2
+    );
+  }
+}
+
+/* ================================================================
    COMPACT MOBILE LANDSCAPE (max-height: 559px AND min-width: 560px)
    Keeps >= 72% unobstructed vertical playfield & zero pod overlap!
    ================================================================ */
@@ -55,7 +79,7 @@
     top: max(6px, var(--safe-top));
     left: max(8px, var(--safe-left));
     gap: 4px;
-    max-width: 38vw;
+    max-width: 34vw;
   }
 
   .hh-top-left-row {
@@ -63,10 +87,13 @@
     gap: 4px;
   }
 
-  .hh-phase-btn,
-  .hh-time-cluster,
   .hh-vital-btn {
-    min-height: 36px;
+    display: none;
+  }
+
+  .hh-phase-btn,
+  .hh-time-cluster {
+    min-height: 34px;
     padding: 3px 6px;
     border-radius: 10px;
     gap: 4px;
@@ -84,8 +111,8 @@
 
   .hh-time-mini-btn,
   .hh-dusk-bell-btn {
-    min-width: 28px;
-    min-height: 28px;
+    min-width: 26px;
+    min-height: 26px;
     padding: 0 5px;
     font-size: 10px;
   }
@@ -107,7 +134,7 @@
 
   .hh-quest-pill {
     padding: 4px 6px 4px 8px;
-    max-width: 260px;
+    max-width: 240px;
   }
 
   .hh-quest-detail {
@@ -116,7 +143,7 @@
 
   .hh-top-center {
     top: max(6px, var(--safe-top));
-    left: 55%;
+    left: 50%;
   }
 
   .hh-res-bar {
@@ -125,7 +152,8 @@
     border-radius: 10px;
   }
 
-  .hh-res-pill {
+  .hh-res-pill,
+  .hh-shell.is-touch-input .hh-res-pill--pantry {
     min-height: 30px;
     padding: 0 6px;
     font-size: 11px;
@@ -143,18 +171,19 @@
     display: none;
   }
 
-  .hh-icon-btn {
-    width: 36px;
-    height: 36px;
-    min-width: 36px;
-    min-height: 36px;
+  .hh-icon-btn,
+  .hh-shell.is-touch-input .hh-icon-btn {
+    width: 34px;
+    height: 34px;
+    min-width: 34px;
+    min-height: 34px;
     font-size: 14px;
     border-radius: 10px;
   }
 
   .hh-minimap-canvas {
-    width: 120px;
-    height: 92px;
+    width: 116px;
+    height: 88px;
   }
 
   .hh-minimap-modes {
@@ -188,7 +217,8 @@
     border-radius: 13px;
   }
 
-  .hh-dock-tab-btn {
+  .hh-dock-tab-btn,
+  .hh-shell.is-touch-input .hh-dock-tab-btn {
     min-height: 36px;
     padding: 3px 7px;
     font-size: 10px;
@@ -285,7 +315,7 @@
   }
 
   .hh-top-left-sub {
-    padding-top: 48px;
+    padding-top: 58px;
   }
 
   .hh-vital-btn {
@@ -305,9 +335,10 @@
     gap: 3px;
   }
 
-  .hh-res-pill {
+  .hh-res-pill,
+  .hh-shell.is-touch-input .hh-res-pill--pantry {
     flex: 1 1 auto;
-    min-height: 36px;
+    min-height: 38px;
     padding: 0 5px;
     font-size: 11.5px;
     gap: 3px;
@@ -329,8 +360,10 @@
   }
 
   .hh-minimap-canvas {
-    width: 140px;
-    height: 112px;
+    width: 100%;
+    min-width: 184px;
+    height: 120px;
+    margin: 0 auto;
   }
 
   .hh-mobile-info-ribbon {
