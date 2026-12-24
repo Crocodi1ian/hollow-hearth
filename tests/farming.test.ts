@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { createInitialState } from '../src/game/config.ts';
+import {
+  createInitialState,
+  FERTILE_GLADE_BONUS_EMBERS,
+  STARTER_RIPE_PUMPKIN_COORD,
+} from '../src/game/config.ts';
 import {
   buildStructure,
   buySeed,
@@ -9,7 +13,10 @@ import {
 } from '../src/game/simulation.ts';
 import { COLS, ROWS } from '../src/game/types.ts';
 
-function findObstacleTile(state: ReturnType<typeof createInitialState>, type: 'wood' | 'stone' | 'bramble') {
+function findObstacleTile(
+  state: ReturnType<typeof createInitialState>,
+  type: 'wood' | 'stone' | 'bramble',
+) {
   for (let r = 0; r < ROWS; r++) {
     for (let c = 0; c < COLS; c++) {
       if (state.tiles[r][c].obstacle?.type === type) {
@@ -20,7 +27,7 @@ function findObstacleTile(state: ReturnType<typeof createInitialState>, type: 'w
   throw new Error(`No obstacle of type ${type} found`);
 }
 
-describe('farming, clearing & economy', () => {
+describe('farming, clearing, fertile glade & economy', () => {
   it('chops wood logs (2 taps, 1 energy each) for +4 wood, mines stone (+3S +1E), clears bramble (+2W +1 seed)', () => {
     const state = createInitialState(101);
     const woodPos = findObstacleTile(state, 'wood');
@@ -58,33 +65,44 @@ describe('farming, clearing & economy', () => {
     expect(state.energy).toBe(startEnergy - 5);
   });
 
+  it('allows immediate Day 1 harvest of the ripe starter Cinder Pumpkin for instant embers and pumpkin', () => {
+    const state = createInitialState(100);
+    state.cabin.warmth = 50; // Cozy -> deterministic 1x harvest
+    const embers0 = state.resources.embers;
+    const res = performTileTap(state, STARTER_RIPE_PUMPKIN_COORD.col, STARTER_RIPE_PUMPKIN_COORD.row);
+    expect(res).toEqual({ ok: true, reason: 'harvested' });
+    expect(state.resources.embers).toBe(embers0 + 10);
+    expect(state.inventory.pumpkins).toBe(1);
+    expect(state.tiles[STARTER_RIPE_PUMPKIN_COORD.row][STARTER_RIPE_PUMPKIN_COORD.col].crop).toBeNull();
+  });
+
   it('tills for 1 energy, while planting, watering, and harvesting cost 0 energy even at 0 energy', () => {
     const state = createInitialState(102);
-    // Clear (4,1) is open clearing
-    expect(state.tiles[1][4].tilled).toBe(false);
+    // Clear (9, 1) is open North trail clearing
+    expect(state.tiles[1][9].tilled).toBe(false);
     const e0 = state.energy;
 
-    // Till (4,1): costs 1 energy
-    expect(performTileTap(state, 4, 1)).toEqual({ ok: true, reason: 'tilled' });
+    // Till (9, 1): costs 1 energy
+    expect(performTileTap(state, 9, 1)).toEqual({ ok: true, reason: 'tilled' });
     expect(state.energy).toBe(e0 - 1);
-    expect(state.tiles[1][4].tilled).toBe(true);
+    expect(state.tiles[1][9].tilled).toBe(true);
 
     // Drain energy to 0
     state.energy = 0;
 
     // Cannot till another tile at 0 energy
-    expect(performTileTap(state, 4, 2).ok).toBe(false);
+    expect(performTileTap(state, 9, 2)).toEqual({ ok: false, reason: 'no_energy' });
 
     // CAN plant at 0 energy
     state.selectedSeed = 'pumpkin';
     const seedsBefore = state.seeds.pumpkin;
-    expect(performTileTap(state, 4, 1)).toEqual({ ok: true, reason: 'planted' });
+    expect(performTileTap(state, 9, 1)).toEqual({ ok: true, reason: 'planted' });
     expect(state.seeds.pumpkin).toBe(seedsBefore - 1);
     expect(state.energy).toBe(0);
 
     // CAN water at 0 energy
-    expect(performTileTap(state, 4, 1)).toEqual({ ok: true, reason: 'watered' });
-    expect(state.tiles[1][4].crop?.watered).toBe(true);
+    expect(performTileTap(state, 9, 1)).toEqual({ ok: true, reason: 'watered' });
+    expect(state.tiles[1][9].crop?.watered).toBe(true);
     expect(state.energy).toBe(0);
 
     // Mature overnight -> CAN harvest at 0 energy
@@ -92,11 +110,22 @@ describe('farming, clearing & economy', () => {
     dismissDawnSummary(state);
     state.energy = 0;
     const embersBefore = state.resources.embers;
-    expect(performTileTap(state, 4, 1)).toEqual({ ok: true, reason: 'harvested' });
+    expect(performTileTap(state, 9, 1)).toEqual({ ok: true, reason: 'harvested' });
     expect(state.resources.embers).toBeGreaterThanOrEqual(embersBefore + 10);
     expect(state.inventory.pumpkins).toBeGreaterThanOrEqual(1);
-    expect(state.tiles[1][4].crop).toBeNull();
+    expect(state.tiles[1][9].crop).toBeNull();
     expect(state.energy).toBe(0);
+  });
+
+  it('auto-switches selectedSeed to another owned seed when planting the last seed of a crop', () => {
+    const state = createInitialState(108);
+    state.seeds = { pumpkin: 1, wispberry: 2, boneturnip: 0, moonbloom: 0 };
+    state.selectedSeed = 'pumpkin';
+
+    // Plant last pumpkin on empty starter tilled tile (7, 8)
+    expect(performTileTap(state, 7, 8)).toEqual({ ok: true, reason: 'planted' });
+    expect(state.seeds.pumpkin).toBe(0);
+    expect(state.selectedSeed).toBe('wispberry');
   });
 
   it('grows watered crops by +2 and dry crops by +1 at Dawn, and regrows Wisp Berry & Moonbloom to stage 1', () => {
@@ -105,101 +134,124 @@ describe('farming, clearing & economy', () => {
     state.seeds.wispberry = 2;
     state.seeds.moonbloom = 1;
 
-    // Plant watered wispberry at (2,6)
+    // Plant watered wispberry at (7, 8)
     state.selectedSeed = 'wispberry';
-    performTileTap(state, 2, 6); // plant
-    performTileTap(state, 2, 6); // water
+    performTileTap(state, 7, 8); // plant
+    performTileTap(state, 7, 8); // water
 
-    // Plant dry wispberry at (6,6)
-    performTileTap(state, 6, 6); // plant (leave dry)
+    // Plant dry wispberry at (11, 8)
+    performTileTap(state, 11, 8); // plant (leave dry)
 
-    // Plant watered moonbloom at (3,7)
+    // Plant watered moonbloom at (8, 9)
     state.selectedSeed = 'moonbloom';
-    performTileTap(state, 3, 7); // plant
-    performTileTap(state, 3, 7); // water
+    performTileTap(state, 8, 9); // plant
+    performTileTap(state, 8, 9); // water
 
     resolveDawn(state, true);
     dismissDawnSummary(state);
 
     // Watered crops matured to 2; dry crop grew to 1
-    expect(state.tiles[6][2].crop?.growth).toBe(2);
-    expect(state.tiles[6][6].crop?.growth).toBe(1);
-    expect(state.tiles[7][3].crop?.growth).toBe(2);
+    expect(state.tiles[8][7].crop?.growth).toBe(2);
+    expect(state.tiles[8][11].crop?.growth).toBe(1);
+    expect(state.tiles[9][8].crop?.growth).toBe(2);
 
     // Harvesting regrowing crops leaves them at growth 1
-    expect(performTileTap(state, 2, 6).reason).toBe('harvested');
-    expect(state.tiles[6][2].crop).toMatchObject({ type: 'wispberry', growth: 1, watered: false });
+    expect(performTileTap(state, 7, 8).reason).toBe('harvested');
+    expect(state.tiles[8][7].crop).toMatchObject({ type: 'wispberry', growth: 1, watered: false });
     expect(state.inventory.ghostberries).toBeGreaterThanOrEqual(1);
 
-    expect(performTileTap(state, 3, 7).reason).toBe('harvested');
-    expect(state.tiles[7][3].crop).toMatchObject({ type: 'moonbloom', growth: 1, watered: false });
+    expect(performTileTap(state, 8, 9).reason).toBe('harvested');
+    expect(state.tiles[9][8].crop).toMatchObject({ type: 'moonbloom', growth: 1, watered: false });
     expect(state.inventory.moonblooms).toBeGreaterThanOrEqual(1);
   });
 
-  it('grants Bone Turnip its +2 Stone and +4 watered harvest bonus embers', () => {
+  it('grants Bone Turnip its +2 Stone and +4 watered harvest bonus embers, plus Fertile Glade bonus embers & 2x chance', () => {
     const state = createInitialState(104);
-    state.cabin.warmth = 50; // Cozy -> 0% double harvest chance for exact check
+    state.cabin.warmth = 50; // Cozy -> 0% base double harvest chance
     state.seeds.boneturnip = 2;
     state.selectedSeed = 'boneturnip';
 
-    // Watered bone turnip at (2,6)
-    performTileTap(state, 2, 6);
-    performTileTap(state, 2, 6);
+    // Watered bone turnip on regular homestead tile (7, 8)
+    performTileTap(state, 7, 8);
+    performTileTap(state, 7, 8);
 
-    // Dry bone turnip at (6,6)
-    performTileTap(state, 6, 6);
+    // Dry bone turnip on regular homestead tile (11, 8)
+    performTileTap(state, 11, 8);
 
-    // Night 1 -> watered turnip ready, dry turnip at stage 1
     resolveDawn(state, true);
     dismissDawnSummary(state);
     state.cabin.warmth = 50;
 
     const embers1 = state.resources.embers;
     const stone1 = state.resources.stone;
-    expect(performTileTap(state, 2, 6).reason).toBe('harvested');
+    expect(performTileTap(state, 7, 8).reason).toBe('harvested');
     expect(state.resources.embers - embers1).toBe(26); // 22 + 4 watered bonus
     expect(state.resources.stone - stone1).toBe(2);
 
-    // Night 2 -> dry turnip matures without ever being watered
     resolveDawn(state, true);
     dismissDawnSummary(state);
     state.cabin.warmth = 50;
 
     const embers2 = state.resources.embers;
     const stone2 = state.resources.stone;
-    expect(performTileTap(state, 6, 6).reason).toBe('harvested');
-    expect(state.resources.embers - embers2).toBe(22); // base 22, no watered bonus
+    expect(performTileTap(state, 11, 8).reason).toBe('harvested');
+    expect(state.resources.embers - embers2).toBe(22); // base 22
     expect(state.resources.stone - stone2).toBe(2);
+
+    // Fertile Glade harvest test at (6, 10)
+    const fertileTile = state.tiles[10][6];
+    expect(fertileTile.biome).toBe('fertile_glade');
+    fertileTile.obstacle = null;
+    fertileTile.tilled = true;
+    let sawDouble = false;
+    for (let i = 0; i < 30; i++) {
+      fertileTile.crop = {
+        type: 'pumpkin',
+        growth: 2,
+        maxGrowth: 2,
+        watered: true,
+        wateredBonus: true,
+      };
+      const before = state.resources.embers;
+      expect(performTileTap(state, 6, 10).reason).toBe('harvested');
+      const delta = state.resources.embers - before;
+      // Base 10 + 2 fertile bonus = 12 (or 24 on 2x)
+      expect([10 + FERTILE_GLADE_BONUS_EMBERS, (10 + FERTILE_GLADE_BONUS_EMBERS) * 2]).toContain(
+        delta,
+      );
+      if (delta === (10 + FERTILE_GLADE_BONUS_EMBERS) * 2) sawDouble = true;
+    }
+    expect(sawDouble).toBe(true);
   });
 
-  it('auto-waters nearby crops at Dawn when a Scarecrow is placed within 2.1 tiles', () => {
+  it('auto-waters nearby crops at Dawn when a Scarecrow is placed within 2.3 tiles', () => {
     const state = createInitialState(105);
     state.inventory.pumpkins = 1;
     state.resources.wood = 20;
     state.resources.embers = 20;
 
-    // Clear (4,8) is open trail — place scarecrow at (2,7) after clearing any obstacle
-    state.tiles[7][2].obstacle = null;
-    expect(buildStructure(state, 2, 7, 'scarecrow').ok).toBe(true);
+    // Place scarecrow at (7, 9) beside starter plot (7, 8)
+    state.tiles[9][7].obstacle = null;
+    expect(buildStructure(state, 7, 9, 'scarecrow').ok).toBe(true);
 
-    // Plant dry pumpkin at (2,6) (dist 1.0) and dry pumpkin at (6,6) (dist > 4.0)
+    // Plant dry pumpkin at (7, 8) (dist 1.0) and dry pumpkin at (11, 8) (dist > 4.0)
     state.selectedSeed = 'pumpkin';
-    performTileTap(state, 2, 6);
-    performTileTap(state, 6, 6);
+    performTileTap(state, 7, 8);
+    performTileTap(state, 11, 8);
 
     resolveDawn(state, true);
     dismissDawnSummary(state);
 
     // Nearby crop was auto-watered for next morning; far crop stayed dry
-    expect(state.tiles[6][2].crop?.watered).toBe(true);
-    expect(state.tiles[6][6].crop?.watered).toBe(false);
+    expect(state.tiles[8][7].crop?.watered).toBe(true);
+    expect(state.tiles[8][11].crop?.watered).toBe(false);
   });
 
   it('enforces seed purchase cost and Cabin Tier 2 gate for Moonbloom', () => {
     const state = createInitialState(106);
     state.resources.embers = 30;
 
-    expect(buySeed(state, 'moonbloom').ok).toBe(false);
+    expect(buySeed(state, 'moonbloom')).toEqual({ ok: false, reason: 'cabin_level_required' });
     expect(buySeed(state, 'pumpkin').ok).toBe(true);
     expect(state.resources.embers).toBe(25);
     expect(state.seeds.pumpkin).toBe(6);
@@ -210,13 +262,12 @@ describe('farming, clearing & economy', () => {
     expect(state.seeds.moonbloom).toBe(1);
 
     // Cannot buy with insufficient embers
-    expect(buySeed(state, 'boneturnip').ok).toBe(false);
+    expect(buySeed(state, 'boneturnip')).toEqual({ ok: false, reason: 'insufficient_resources' });
     expect(state.resources.embers).toBe(7);
   });
 
-  it('provides safety-net starter wood/seed on broke defeat and regrows obstacles when scarce', () => {
+  it('provides safety-net starter wood/seed on broke defeat and regrows up to 12 outer obstacles', () => {
     const state = createInitialState(107);
-    // Wipe all obstacles, seeds, crops, and resources
     for (let r = 0; r < ROWS; r++) {
       for (let c = 0; c < COLS; c++) {
         state.tiles[r][c].obstacle = null;
@@ -240,5 +291,6 @@ describe('farming, clearing & economy', () => {
       }
     }
     expect(obstacleCount).toBeGreaterThanOrEqual(1);
+    expect(obstacleCount).toBeLessThanOrEqual(3);
   });
 });

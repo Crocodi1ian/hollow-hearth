@@ -1,26 +1,56 @@
-export const COLS = 9;
-export const ROWS = 11;
-export const SAVE_VERSION = 1;
+export const COLS = 19;
+export const ROWS = 15;
+export const SAVE_VERSION = 2;
+
+export const V1_COLS = 9;
+export const V1_ROWS = 11;
+export const V1_OFFSET_COL = 5;
+export const V1_OFFSET_ROW = 2;
 
 export interface GridCoord {
   readonly col: number;
   readonly row: number;
 }
 
+export type GateDirection = 'north' | 'west' | 'east' | 'south';
+
+export interface ForestGate extends GridCoord {
+  readonly index: number;
+  readonly direction: GateDirection;
+  readonly label: string;
+}
+
+export const CABIN_BOUNDS = {
+  minCol: 8,
+  maxCol: 11,
+  minRow: 6,
+  maxRow: 8,
+  centerX: 9.5,
+  centerY: 7.0,
+} as const;
+
 export const CABIN_TILES: readonly GridCoord[] = [
-  { col: 3, row: 4 },
-  { col: 4, row: 4 },
-  { col: 5, row: 4 },
-  { col: 3, row: 5 },
-  { col: 4, row: 5 },
-  { col: 5, row: 5 },
+  { col: 8, row: 6 },
+  { col: 9, row: 6 },
+  { col: 10, row: 6 },
+  { col: 8, row: 7 },
+  { col: 9, row: 7 },
+  { col: 10, row: 7 },
 ];
 
-export const FOREST_GATES: readonly GridCoord[] = [
-  { col: 4, row: 0 },
-  { col: 0, row: 5 },
-  { col: 8, row: 5 },
-  { col: 4, row: 10 },
+export const PORCH_PATH_TILES: readonly GridCoord[] = [
+  { col: 9, row: 8 },
+  { col: 9, row: 9 },
+];
+
+export const CAT_HOME = { x: 8.55, y: 7.95 } as const;
+export const STARTER_TORCH_COORD: GridCoord = { col: 7, row: 7 };
+
+export const FOREST_GATES: readonly ForestGate[] = [
+  { index: 0, col: 9, row: 0, direction: 'north', label: 'North Trail' },
+  { index: 1, col: 0, row: 7, direction: 'west', label: 'West Trail' },
+  { index: 2, col: 18, row: 7, direction: 'east', label: 'East Trail' },
+  { index: 3, col: 9, row: 14, direction: 'south', label: 'South Trail' },
 ];
 
 export type Phase = 'day' | 'night' | 'dawn_summary';
@@ -45,9 +75,47 @@ export type BrewType = 'cider' | 'jam' | 'incense';
 
 export type TileKind = 'forest' | 'gate' | 'cabin' | 'clearing' | 'porch_path';
 
+export type TileBiome = 'homestead' | 'meadow' | 'fertile_glade' | 'deep_woods' | 'forest_edge';
+
+export type LandmarkType = 'wishing_well' | 'waystone' | 'berry_thicket' | 'hollow_stump';
+
+export type TowerTargeting = 'closest' | 'strongest' | 'fastest';
+
+export type NightModifier = 'none' | 'harvest_moon' | 'blood_moon';
+
+export type LightSourceKind = 'cabin' | 'structure' | 'crop' | 'landmark' | 'projectile';
+
 export type WarmthTier = 'toasty' | 'cozy' | 'chilly';
 
 export type ProjectileKind = 'candle' | 'cannon' | 'lantern' | 'spark' | 'cabin_ward';
+
+export type OnboardingStep =
+  | 'harvest_crop'
+  | 'plant_and_water'
+  | 'clear_obstacle'
+  | 'pet_cat'
+  | 'build_tower'
+  | 'start_night'
+  | 'cast_spark'
+  | 'day2_expand'
+  | 'complete';
+
+export interface OnboardingState {
+  active: boolean;
+  step: OnboardingStep;
+  dismissed: boolean;
+  completedFlags: {
+    harvested: boolean;
+    planted: boolean;
+    watered: boolean;
+    clearedObstacle: boolean;
+    pettedCat: boolean;
+    builtTower: boolean;
+    startedNight: boolean;
+    castSpark: boolean;
+    day2Explored: boolean;
+  };
+}
 
 export type GameEventKind =
   | 'chop'
@@ -77,7 +145,57 @@ export type GameEventKind =
   | 'night_start'
   | 'dawn'
   | 'boss_spawn'
+  | 'landmark_restore'
+  | 'landmark_use'
+  | 'onboarding_step'
   | 'toast';
+
+export type ActionReason =
+  | 'out_of_bounds'
+  | 'dawn_summary_active'
+  | 'not_day'
+  | 'not_night'
+  | 'not_dawn_summary'
+  | 'not_interactive'
+  | 'cabin_level_required'
+  | 'invalid_tile'
+  | 'obstacle_present'
+  | 'crop_present'
+  | 'occupied'
+  | 'landmark_present'
+  | 'monster_present'
+  | 'blocks_path'
+  | 'no_energy'
+  | 'no_seeds'
+  | 'insufficient_resources'
+  | 'no_structure'
+  | 'no_landmark'
+  | 'landmark_already_restored'
+  | 'landmark_not_restored'
+  | 'landmark_already_used'
+  | 'landmark_passive'
+  | 'max_level'
+  | 'already_active'
+  | 'already_full_hp'
+  | 'already_full_warmth'
+  | 'already_watered'
+  | 'cooldown'
+  | 'no_target'
+  | 'open_cabin'
+  | 'inspect_structure'
+  | 'inspect_landmark'
+  | 'landmark_restored'
+  | 'landmark_used'
+  | 'obstacle_cleared'
+  | 'obstacle_damaged'
+  | 'harvested'
+  | 'watered'
+  | 'tilled'
+  | 'planted'
+  | 'collected_drops'
+  | 'spark_fired'
+  | 'first_pet_bonus'
+  | 'purr';
 
 export interface ResourceCost {
   wood?: number;
@@ -126,16 +244,26 @@ export interface StructureInstance {
   cooldown: number;
   lastAngle: number;
   pulseTimer: number;
+  targeting: TowerTargeting;
+}
+
+export interface LandmarkInstance {
+  type: LandmarkType;
+  restored: boolean;
+  usedToday: boolean;
+  pulseTimer: number;
 }
 
 export interface Tile {
   col: number;
   row: number;
   kind: TileKind;
+  biome: TileBiome;
   tilled: boolean;
   obstacle: ObstacleInstance | null;
   crop: CropInstance | null;
   structure: StructureInstance | null;
+  landmark: LandmarkInstance | null;
   decorVariant: number;
 }
 
@@ -214,12 +342,13 @@ export interface GameEvent {
   color?: string;
   structureType?: StructureType;
   monsterType?: MonsterType;
+  landmarkType?: LandmarkType;
   value?: number;
 }
 
 export interface ActionResult {
   ok: boolean;
-  reason?: string;
+  reason?: ActionReason;
 }
 
 export interface LightSource {
@@ -228,6 +357,7 @@ export interface LightSource {
   radius: number;
   color: string;
   flicker: number;
+  sourceKind: LightSourceKind;
 }
 
 export interface CabinState {
@@ -268,12 +398,15 @@ export interface GameState {
   version: number;
   rngState: number;
   nextEntityId: number;
+  gridVersion: number;
   day: number;
   phase: Phase;
   dayTimeLeft: number;
   dayDuration: number;
   dayPaused: boolean;
+  nightPaused: boolean;
   nightSpeed: 1 | 2;
+  nightModifier: NightModifier;
   selectedSeed: CropType;
   resources: Resources;
   inventory: Inventory;
@@ -283,6 +416,7 @@ export interface GameState {
   cabin: CabinState;
   cat: CatState;
   buffs: ActiveBuffs;
+  onboarding: OnboardingState;
   tiles: Tile[][];
   monsters: Monster[];
   projectiles: Projectile[];

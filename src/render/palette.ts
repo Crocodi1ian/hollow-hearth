@@ -1,5 +1,5 @@
 import { getWarmthTier } from '../game/simulation.ts';
-import { GameState } from '../game/types.ts';
+import { GameState, NightModifier, TileBiome } from '../game/types.ts';
 
 export interface RGB {
   readonly r: number;
@@ -8,19 +8,25 @@ export interface RGB {
 }
 
 export const PALETTE = {
-  // Backdrop & Deep Woods
+  // Backdrop & Deep Woods (deep OLED true-black night contrast)
   skyDayTop: '#242042',
   skyDayBottom: '#1c2a33',
-  skyDuskTop: '#2b1838',
-  skyDuskBottom: '#1c1830',
-  skyNightTop: '#0a0a1c',
-  skyNightBottom: '#111428',
+  skyDuskTop: '#271535',
+  skyDuskBottom: '#171329',
+  skyNightTop: '#070510',
+  skyNightBottom: '#0b0c1c',
+  skyHarvestNightTop: '#110b16',
+  skyHarvestNightBottom: '#1a1118',
+  skyBloodNightTop: '#13060f',
+  skyBloodNightBottom: '#1b0915',
 
   forestFloorDay: '#1b2b29',
-  forestFloorDusk: '#171d2a',
-  forestFloorNight: '#101522',
+  forestFloorDusk: '#151b28',
+  forestFloorNight: '#0b0f1b',
+  forestFloorHarvestNight: '#14111a',
+  forestFloorBloodNight: '#170c16',
 
-  pineShadow: '#0d1421',
+  pineShadow: '#080a13',
   pineDark: '#162733',
   pineMid: '#213c47',
   pineLight: '#31575d',
@@ -29,7 +35,7 @@ export const PALETTE = {
   autumnGold: '#eab03c',
   autumnRed: '#b43e3a',
 
-  // Clearing Grass & Moss
+  // Clearing Grass & Moss (Homestead Core)
   grassDay: '#325140',
   grassDayAlt: '#2c493a',
   grassDayLight: '#42664d',
@@ -38,6 +44,24 @@ export const PALETTE = {
   grassNight: '#1b2933',
   grassNightAlt: '#17232d',
   cloverLight: '#5a8258',
+
+  // Micro-Biome Grass Tints
+  meadowDay: '#2d4b40',
+  meadowDayAlt: '#274339',
+  meadowDusk: '#23363a',
+  meadowNight: '#182632',
+
+  fertileDay: '#3f623d',
+  fertileDayAlt: '#385836',
+  fertileDusk: '#324838',
+  fertileNight: '#233431',
+  fertileLoamGold: '#8da85a',
+  fertileSparkle: '#f4dc84',
+
+  deepWoodsDay: '#223b37',
+  deepWoodsDayAlt: '#1d3431',
+  deepWoodsDusk: '#1c2b33',
+  deepWoodsNight: '#131f2b',
 
   // Porch Path & Stone
   pathDirt: '#5b4639',
@@ -66,7 +90,7 @@ export const PALETTE = {
   pumpkinDeep: '#a63a14',
   emberRed: '#ff5e5b',
 
-  // Cozy-Spooky Magic
+  // Cozy-Spooky Magic & Landmarks
   spectralMint: '#76f7df',
   wispTeal: '#46c7ba',
   moonLavender: '#c9a7ff',
@@ -76,6 +100,8 @@ export const PALETTE = {
   brambleVine: '#4e7a4f',
   catHeartPink: '#ff9ebb',
   zoomiesGold: '#ffe57f',
+  harvestMoonAmber: '#ffbf5e',
+  bloodMoonCrimson: '#ff4f6d',
 
   // Cabin & Architecture
   timberBase: '#70472c',
@@ -95,9 +121,18 @@ export const PALETTE = {
 
   // Darkness / Lightmap Veils
   veilDay: '#1e1938',
-  veilDusk: '#2a1638',
-  veilNight: '#09091c',
-  veilDawn: '#301d3b',
+  veilDusk: '#251334',
+  veilNight: '#070614',
+  veilHarvestNight: '#120b16',
+  veilBloodNight: '#140610',
+  veilDawn: '#2c1937',
+
+  // Mist Ribbons
+  mistDay: '#b8d0cb',
+  mistDusk: '#8f7eb5',
+  mistNight: '#5d739e',
+  mistHarvest: '#c99762',
+  mistBlood: '#a84b68',
 
   // UI / Overlay Accents
   validGold: '#ffd166',
@@ -105,7 +140,7 @@ export const PALETTE = {
   waterBlue: '#6ec6ff',
   frostViolet: '#a78bfa',
   white: '#ffffff',
-  shadow: '#080714',
+  shadow: '#05040b',
 } as const;
 
 export function clamp(value: number, min: number, max: number): number {
@@ -198,16 +233,143 @@ export interface TimeMood {
   readonly backdropBottom: string;
   readonly gateWarning: number;
   readonly bloomStrength: number;
+  readonly nightModifier: NightModifier;
+  readonly moonTintColor: string;
+  readonly mistColor: string;
+}
+
+export interface BiomeGroundColors {
+  readonly base: string;
+  readonly alt: string;
+  readonly accent: string;
+  readonly patchAlpha: number;
+}
+
+export function getBiomeGroundColors(
+  biome: TileBiome | undefined,
+  mood: TimeMood,
+): BiomeGroundColors {
+  const effectiveBiome: TileBiome = biome ?? 'homestead';
+  const dusk = mood.duskFactor;
+  const night = mood.nightFactor;
+
+  const tintNightModifier = (hex: string): string => {
+    if (night <= 0.01 || mood.nightModifier === 'none') return hex;
+    if (mood.nightModifier === 'harvest_moon') {
+      return lerpHex(hex, '#3b2b20', 0.22 * night);
+    }
+    return lerpHex(hex, '#351828', 0.24 * night);
+  };
+
+  if (effectiveBiome === 'fertile_glade') {
+    const dayToDusk = lerpHex(PALETTE.fertileDay, PALETTE.fertileDusk, dusk);
+    const altDayToDusk = lerpHex(PALETTE.fertileDayAlt, PALETTE.fertileDusk, dusk);
+    const base = tintNightModifier(lerpHex(dayToDusk, PALETTE.fertileNight, night));
+    const alt = tintNightModifier(lerpHex(altDayToDusk, '#1d2d2a', night));
+    return {
+      base,
+      alt,
+      accent: PALETTE.fertileLoamGold,
+      patchAlpha: 0.2 * (1 - night * 0.45),
+    };
+  }
+
+  if (effectiveBiome === 'meadow') {
+    const dayToDusk = lerpHex(PALETTE.meadowDay, PALETTE.meadowDusk, dusk);
+    const altDayToDusk = lerpHex(PALETTE.meadowDayAlt, PALETTE.grassDuskAlt, dusk);
+    const base = tintNightModifier(lerpHex(dayToDusk, PALETTE.meadowNight, night));
+    const alt = tintNightModifier(lerpHex(altDayToDusk, '#14202b', night));
+    return {
+      base,
+      alt,
+      accent: PALETTE.cloverLight,
+      patchAlpha: 0.14 * (1 - night * 0.45),
+    };
+  }
+
+  if (effectiveBiome === 'deep_woods' || effectiveBiome === 'forest_edge') {
+    const dayToDusk = lerpHex(PALETTE.deepWoodsDay, PALETTE.deepWoodsDusk, dusk);
+    const altDayToDusk = lerpHex(PALETTE.deepWoodsDayAlt, PALETTE.forestFloorDusk, dusk);
+    const base = tintNightModifier(lerpHex(dayToDusk, PALETTE.deepWoodsNight, night));
+    const alt = tintNightModifier(lerpHex(altDayToDusk, '#101a25', night));
+    return {
+      base,
+      alt,
+      accent: PALETTE.pineLight,
+      patchAlpha: 0.16 * (1 - night * 0.4),
+    };
+  }
+
+  // Default: cozy homestead core
+  return {
+    base: tintNightModifier(mood.grassColor),
+    alt: tintNightModifier(mood.grassAltColor),
+    accent: PALETTE.grassDayLight,
+    patchAlpha: 0.14 * (1 - night * 0.45),
+  };
+}
+
+/**
+ * Quantizes continuous time-of-day mood into 12 discrete buckets so static
+ * offscreen terrain caches repaint smoothly without thrashing every frame.
+ */
+export function getMoodBucketKey(mood: TimeMood): string {
+  if (mood.nightFactor >= 0.99) {
+    return `night:${mood.nightModifier}`;
+  }
+  const bucket = Math.round(clamp(mood.duskFactor, 0, 1) * 10);
+  return `day:${bucket}`;
 }
 
 export function computeTimeMood(state: GameState): TimeMood {
+  const modifier: NightModifier = state.nightModifier ?? 'none';
+
   if (state.phase === 'night') {
     const warmthTier = getWarmthTier(state.cabin.warmth);
-    const darknessAlpha = warmthTier === 'toasty' ? 0.66 : 0.74;
+    const baseDark = warmthTier === 'toasty' ? 0.65 : 0.73;
+
+    if (modifier === 'harvest_moon') {
+      return {
+        duskFactor: 1,
+        nightFactor: 1,
+        darknessAlpha: clamp(baseDark - 0.03, 0.62, 0.74),
+        veilColor: PALETTE.veilHarvestNight,
+        grassColor: lerpHex(PALETTE.grassNight, '#332722', 0.26),
+        grassAltColor: lerpHex(PALETTE.grassNightAlt, '#2a201d', 0.26),
+        forestFloorColor: PALETTE.forestFloorHarvestNight,
+        backdropTop: PALETTE.skyHarvestNightTop,
+        backdropBottom: PALETTE.skyHarvestNightBottom,
+        gateWarning: 1,
+        bloomStrength: 1.12,
+        nightModifier: modifier,
+        moonTintColor: PALETTE.harvestMoonAmber,
+        mistColor: PALETTE.mistHarvest,
+      };
+    }
+
+    if (modifier === 'blood_moon') {
+      return {
+        duskFactor: 1,
+        nightFactor: 1,
+        darknessAlpha: clamp(baseDark + 0.04, 0.66, 0.78),
+        veilColor: PALETTE.veilBloodNight,
+        grassColor: lerpHex(PALETTE.grassNight, '#301626', 0.3),
+        grassAltColor: lerpHex(PALETTE.grassNightAlt, '#26121f', 0.3),
+        forestFloorColor: PALETTE.forestFloorBloodNight,
+        backdropTop: PALETTE.skyBloodNightTop,
+        backdropBottom: PALETTE.skyBloodNightBottom,
+        gateWarning: 1,
+        bloomStrength: 1.06,
+        nightModifier: modifier,
+        moonTintColor: PALETTE.bloodMoonCrimson,
+        mistColor: PALETTE.mistBlood,
+      };
+    }
+
     return {
       duskFactor: 1,
       nightFactor: 1,
-      darknessAlpha,
+      darknessAlpha: baseDark,
       veilColor: PALETTE.veilNight,
       grassColor: PALETTE.grassNight,
       grassAltColor: PALETTE.grassNightAlt,
@@ -216,6 +378,9 @@ export function computeTimeMood(state: GameState): TimeMood {
       backdropBottom: PALETTE.skyNightBottom,
       gateWarning: 1,
       bloomStrength: 1.0,
+      nightModifier: 'none',
+      moonTintColor: PALETTE.moonBlue,
+      mistColor: PALETTE.mistNight,
     };
   }
 
@@ -232,11 +397,14 @@ export function computeTimeMood(state: GameState): TimeMood {
       backdropBottom: lerpHex(PALETTE.skyDayBottom, PALETTE.skyDuskBottom, 0.15),
       gateWarning: 0,
       bloomStrength: 0.35,
+      nightModifier: 'none',
+      moonTintColor: PALETTE.hearthGold,
+      mistColor: PALETTE.mistDay,
     };
   }
 
-  // Day & Dusk ramp (last 18 seconds smoothly transition from Day -> Dusk)
-  const rawDusk = state.dayTimeLeft > 18 ? 0 : clamp((18 - state.dayTimeLeft) / 18, 0, 1);
+  // Day & Dusk ramp (last 20 seconds smoothly transition from Day -> Dusk)
+  const rawDusk = state.dayTimeLeft > 20 ? 0 : clamp((20 - state.dayTimeLeft) / 20, 0, 1);
   const dusk = smoothstep(rawDusk);
 
   return {
@@ -249,7 +417,10 @@ export function computeTimeMood(state: GameState): TimeMood {
     forestFloorColor: lerpHex(PALETTE.forestFloorDay, PALETTE.forestFloorDusk, dusk),
     backdropTop: lerpHex(PALETTE.skyDayTop, PALETTE.skyDuskTop, dusk),
     backdropBottom: lerpHex(PALETTE.skyDayBottom, PALETTE.skyDuskBottom, dusk),
-    gateWarning: clamp((dusk - 0.32) / 0.68, 0, 1),
+    gateWarning: clamp((dusk - 0.25) / 0.75, 0, 1),
     bloomStrength: lerp(0.22, 0.78, dusk),
+    nightModifier: 'none',
+    moonTintColor: lerpHex(PALETTE.hearthGold, PALETTE.moonLavender, dusk),
+    mistColor: lerpHex(PALETTE.mistDay, PALETTE.mistDusk, dusk),
   };
 }

@@ -1,17 +1,29 @@
+import { LanePathPreview } from '../game/simulation.ts';
 import {
+  CABIN_BOUNDS,
   CatState,
   COLS,
   CropInstance,
   EmberDrop,
   GameState,
+  LandmarkInstance,
   Monster,
   ObstacleInstance,
+  Phase,
   Projectile,
   ROWS,
   StructureInstance,
   Tile,
 } from '../game/types.ts';
-import { clamp, lerp, lerpHex, PALETTE, rgba, TimeMood } from './palette.ts';
+import {
+  clamp,
+  getBiomeGroundColors,
+  lerp,
+  lerpHex,
+  PALETTE,
+  rgba,
+  TimeMood,
+} from './palette.ts';
 
 function hash2d(a: number, b: number): number {
   const n = Math.sin(a * 127.1 + b * 311.7) * 43758.5453123;
@@ -241,14 +253,15 @@ export function drawGroundTile(
   }
 
   // Clearing / Porch / Gate / Cabin base grass
+  const biomeColors = getBiomeGroundColors(tile.biome, mood);
   const isAlt = (col + row + decorVariant) % 2 === 0;
-  ctx.fillStyle = isAlt ? mood.grassColor : mood.grassAltColor;
+  ctx.fillStyle = isAlt ? biomeColors.base : biomeColors.alt;
   ctx.fillRect(x - 0.5, y - 0.5, s + 1, s + 1);
 
   // Subtle organic moss patch variation
   if (kind === 'clearing') {
-    const patchAlpha = 0.14 * (1 - mood.nightFactor * 0.45);
-    ctx.fillStyle = decorVariant % 2 === 0 ? rgba(PALETTE.grassDayLight, patchAlpha) : rgba(PALETTE.pineDark, patchAlpha);
+    const patchAlpha = biomeColors.patchAlpha;
+    ctx.fillStyle = decorVariant % 2 === 0 ? rgba(biomeColors.accent, patchAlpha) : rgba(PALETTE.pineDark, patchAlpha);
     ctx.beginPath();
     ctx.ellipse(
       x + s * (0.28 + h1 * 0.44),
@@ -414,6 +427,62 @@ export function drawGroundTile(
   }
 }
 
+export function drawTileAnimatedOverlay(
+  ctx: CanvasRenderingContext2D,
+  tile: Tile,
+  x: number,
+  y: number,
+  s: number,
+  timeSec: number,
+  mood: TimeMood,
+  richWind: boolean,
+): void {
+  const { col, row } = tile;
+  const h1 = hash2d(col * 3 + 1, row * 5 + 2);
+  const h2 = hash2d(col * 7 + 4, row * 2 + 9);
+
+  // Live dew sparkle on watered farm soil
+  if (tile.tilled && tile.crop?.watered) {
+    const shimmer = 0.5 + 0.5 * Math.sin(timeSec * 3.8 + col * 1.9 + row * 2.7);
+    const sx = x + s * (0.24 + h1 * 0.52);
+    const sy = y + s * (0.24 + h2 * 0.52);
+    ctx.fillStyle = rgba(PALETTE.waterBlue, 0.35 + shimmer * 0.5);
+    drawFourPointStar(ctx, sx, sy, s * (0.055 + shimmer * 0.03), s * 0.018, timeSec * 0.6);
+    ctx.fill();
+  }
+
+  // Sunlit Fertile Glade gentle golden clover sparkle (visual signifier of +25% 2x / +2✨ perk!)
+  if (tile.kind === 'clearing' && tile.biome === 'fertile_glade' && !tile.structure && !tile.obstacle) {
+    const glint = 0.5 + 0.5 * Math.sin(timeSec * 2.3 + col * 2.1 + row * 1.7);
+    if (glint > 0.35) {
+      const a = ((glint - 0.35) / 0.65) * 0.52 * (1 - mood.nightFactor * 0.45);
+      const gx = x + s * (0.2 + h2 * 0.6);
+      const gy = y + s * (0.2 + h1 * 0.6);
+      ctx.fillStyle = rgba(PALETTE.fertileSparkle, a);
+      drawFourPointStar(ctx, gx, gy, s * 0.055, s * 0.018, timeSec * 0.4 + h1 * 3);
+      ctx.fill();
+    }
+  }
+
+  // Desktop-rich traveling autumn wind blades across untiled grass
+  if (richWind && tile.kind === 'clearing' && !tile.tilled && !tile.structure && !tile.obstacle && !tile.landmark && (col + row) % 2 === 0) {
+    const gust = Math.sin(timeSec * 1.65 - col * 0.48 - row * 0.28);
+    const bend = gust * s * 0.065;
+    const gx = x + s * (0.35 + h1 * 0.35);
+    const gy = y + s * (0.45 + h2 * 0.32);
+    const color = tile.biome === 'fertile_glade' ? PALETTE.fertileLoamGold : PALETTE.cloverLight;
+    ctx.strokeStyle = rgba(color, 0.34 * (1 - mood.nightFactor * 0.4));
+    ctx.lineWidth = Math.max(1, s * 0.026);
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(gx, gy);
+    ctx.quadraticCurveTo(gx + bend * 0.5, gy - s * 0.07, gx + bend, gy - s * 0.12);
+    ctx.moveTo(gx + s * 0.05, gy + s * 0.01);
+    ctx.quadraticCurveTo(gx + s * 0.05 + bend * 0.45, gy - s * 0.055, gx + s * 0.06 + bend * 0.85, gy - s * 0.1);
+    ctx.stroke();
+  }
+}
+
 // =============================================================================
 // 2. WHISPERING PINE TREES & FOREST ENTRY GATES
 // =============================================================================
@@ -433,7 +502,10 @@ export function drawForestTree(
 
   const cx = x + s * (0.5 + (h1 - 0.5) * 0.14);
   const baseY = y + s * (0.8 + (h2 - 0.5) * 0.08);
-  const sway = Math.sin(timeSec * 1.45 + col * 1.7 + row * 2.3) * s * 0.045;
+  const travelingWind =
+    Math.sin(timeSec * 1.35 - col * 0.42 - row * 0.25) * 0.7 +
+    Math.sin(timeSec * 2.4 + col * 1.1 + row * 1.5) * 0.3;
+  const sway = travelingWind * s * 0.052;
 
   // Grounding shadow
   drawGroundShadow(ctx, cx, baseY + s * 0.03, s * 0.42, s * 0.17, 0.46);
@@ -923,6 +995,7 @@ export function drawCrop(
   const cy = y + s * 0.56;
   const phase = col * 1.3 + row * 2.1;
   const mature = crop.growth >= crop.maxGrowth;
+  const windSway = Math.sin(timeSec * 1.65 - col * 0.48 - row * 0.28) * s * 0.022;
   const bob = mature ? Math.sin(timeSec * 3.4 + phase) * s * 0.032 : Math.sin(timeSec * 2.0 + phase) * s * 0.012;
 
   // Mature Moonbloom gentle lavender slow-aura shimmer at Dusk/Night
@@ -961,7 +1034,7 @@ export function drawCrop(
   drawGroundShadow(ctx, cx, cy + s * 0.12, s * (mature ? 0.28 : 0.18), s * 0.1, 0.3);
 
   ctx.save();
-  ctx.translate(cx, cy + bob);
+  ctx.translate(cx + windSway, cy + bob);
 
   if (crop.type === 'pumpkin') {
     if (crop.growth === 0) {
@@ -1234,14 +1307,14 @@ export function drawCrop(
 }
 
 // =============================================================================
-// 5. THE COZY STORYBOOK CABIN (cols 3..5, rows 4..5)
+// 5. THE COZY STORYBOOK CABIN (driven dynamically by CABIN_BOUNDS)
 // =============================================================================
 
 export function getCabinChimneyWorldPos(level: number): { x: number; y: number } {
-  if (level >= 3) {
-    return { x: 5.44, y: 3.74 };
-  }
-  return { x: 5.42, y: 3.84 };
+  return {
+    x: CABIN_BOUNDS.minCol + (level >= 3 ? 2.44 : 2.42),
+    y: CABIN_BOUNDS.minRow - (level >= 3 ? 0.26 : 0.16),
+  };
 }
 
 export function drawCabin(
@@ -1257,11 +1330,11 @@ export function drawCabin(
   const flicker = 0.92 + 0.08 * Math.sin(timeSec * 7.2) + 0.04 * Math.sin(timeSec * 15.8);
   const glowPower = clamp(0.28 + warmthRatio * 0.72, 0.2, 1.0) * flicker;
 
-  // Cabin spans x: [3..6] (width 3s), y: [4..6] (height 2s)
-  const left = originX + 3 * s;
-  const top = originY + 4 * s;
-  const w = 3 * s;
-  const h = 2 * s;
+  // Cabin spans CABIN_BOUNDS (3x2 tiles)
+  const left = originX + CABIN_BOUNDS.minCol * s;
+  const top = originY + CABIN_BOUNDS.minRow * s;
+  const w = (CABIN_BOUNDS.maxCol - CABIN_BOUNDS.minCol) * s;
+  const h = (CABIN_BOUNDS.maxRow - CABIN_BOUNDS.minRow) * s;
   const cx = left + w * 0.5;
   const bottom = top + h;
 
@@ -1781,8 +1854,8 @@ export function drawCabinHpBar(
   s: number,
 ): void {
   if (state.phase !== 'night' || state.cabin.hp >= state.cabin.maxHp) return;
-  const cx = originX + 4.5 * s;
-  const topY = originY + 4.18 * s;
+  const cx = originX + CABIN_BOUNDS.centerX * s;
+  const topY = originY + (CABIN_BOUNDS.minRow + 0.18) * s;
   drawMiniHpBar(ctx, cx, topY, s * 1.65, Math.max(5, s * 0.13), state.cabin.hp, state.cabin.maxHp);
 }
 
@@ -3476,6 +3549,609 @@ export function drawEmberDrop(
     ctx.fillStyle = PALETTE.timberLight;
     ctx.fillRect(-s * 0.21, s * 0.04, s * 0.1, s * 0.065);
   }
+
+  ctx.restore();
+}
+
+// =============================================================================
+// 11. DISCOVERABLE FOREST LANDMARKS (Dormant & Restored Bespoke Sprites)
+// =============================================================================
+
+export function drawLandmark(
+  ctx: CanvasRenderingContext2D,
+  landmark: LandmarkInstance,
+  x: number,
+  y: number,
+  s: number,
+  col: number,
+  row: number,
+  timeSec: number,
+  mood: TimeMood,
+  phase: Phase,
+): void {
+  const cx = x + s * 0.5;
+  const baseY = y + s * 0.78;
+  const seed = col * 2.9 + row * 4.3;
+  const pulse = 0.5 + 0.5 * Math.sin(timeSec * 3.1 + seed);
+  const restored = landmark.restored;
+
+  ctx.save();
+  drawGroundShadow(ctx, cx, baseY + s * 0.04, s * 0.42, s * 0.19, 0.42);
+
+  // Subtle inviting shimmer ring beneath dormant landmarks so explorers spot them!
+  if (!restored) {
+    ctx.strokeStyle = rgba(PALETTE.hearthGold, (0.2 + pulse * 0.22) * (1 - mood.nightFactor * 0.3));
+    ctx.lineWidth = Math.max(1.2, s * 0.032);
+    ctx.setLineDash([s * 0.1, s * 0.09]);
+    ctx.beginPath();
+    ctx.ellipse(cx, baseY - s * 0.02, s * 0.42, s * 0.21, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  if (landmark.type === 'wishing_well') {
+    // Soft glowing moonwater aura when restored
+    if (restored) {
+      const aura = ctx.createRadialGradient(cx, baseY - s * 0.24, 0, cx, baseY - s * 0.24, s * 0.62);
+      aura.addColorStop(0, rgba(PALETTE.moonBlue, 0.34 + pulse * 0.16));
+      aura.addColorStop(1, rgba(PALETTE.moonBlue, 0));
+      ctx.fillStyle = aura;
+      ctx.beginPath();
+      ctx.arc(cx, baseY - s * 0.24, s * 0.62, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Well masonry cylinder
+    const rimW = s * 0.66;
+    const rimH = s * 0.34;
+    roundedRectPath(ctx, cx - rimW * 0.5, baseY - rimH, rimW, rimH, s * 0.12);
+    ctx.fillStyle = restored ? PALETTE.stoneBase : PALETTE.stoneDark;
+    ctx.fill();
+    ctx.strokeStyle = PALETTE.stoneDark;
+    ctx.lineWidth = Math.max(1, s * 0.025);
+    ctx.stroke();
+
+    // Stone masonry blocks
+    ctx.fillStyle = restored ? PALETTE.stoneLight : '#605c69';
+    ctx.fillRect(cx - rimW * 0.38, baseY - rimH * 0.72, rimW * 0.24, rimH * 0.22);
+    ctx.fillRect(cx + rimW * 0.08, baseY - rimH * 0.52, rimW * 0.26, rimH * 0.22);
+
+    // Inner water opening
+    ctx.fillStyle = restored ? '#2a5f8c' : '#14111d';
+    ctx.beginPath();
+    ctx.ellipse(cx, baseY - rimH + s * 0.05, rimW * 0.38, s * 0.1, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (restored) {
+      // Glowing rippling moonwater surface
+      ctx.fillStyle = rgba(PALETTE.moonBlue, 0.78 + pulse * 0.2);
+      ctx.beginPath();
+      ctx.ellipse(cx, baseY - rimH + s * 0.05, rimW * 0.31, s * 0.078, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = rgba(PALETTE.white, 0.55);
+      ctx.lineWidth = Math.max(1, s * 0.02);
+      ctx.beginPath();
+      ctx.ellipse(cx, baseY - rimH + s * 0.05, rimW * (0.12 + pulse * 0.13), s * (0.03 + pulse * 0.03), 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // Wooden posts & shingled canopy
+    const postH = s * 0.46;
+    const tilt = restored ? 0 : 0.12;
+    ctx.save();
+    ctx.translate(cx, baseY - rimH + s * 0.02);
+    ctx.rotate(tilt);
+
+    ctx.fillStyle = restored ? PALETTE.timberBase : PALETTE.timberDark;
+    ctx.fillRect(-rimW * 0.4, -postH, s * 0.075, postH);
+    ctx.fillRect(rimW * 0.4 - s * 0.075, -postH, s * 0.075, postH);
+
+    // Crossbeam & bucket rope
+    ctx.fillStyle = PALETTE.timberLight;
+    ctx.fillRect(-rimW * 0.42, -postH + s * 0.14, rimW * 0.84, s * 0.05);
+    if (restored) {
+      ctx.strokeStyle = '#d4b483';
+      ctx.lineWidth = Math.max(1, s * 0.024);
+      ctx.beginPath();
+      ctx.moveTo(0, -postH + s * 0.16);
+      ctx.lineTo(0, -s * 0.06);
+      ctx.stroke();
+      // Little wooden bucket
+      roundedRectPath(ctx, -s * 0.07, -s * 0.09, s * 0.14, s * 0.11, s * 0.025);
+      ctx.fillStyle = PALETTE.timberLight;
+      ctx.fill();
+    }
+
+    // Canopy roof
+    ctx.beginPath();
+    ctx.moveTo(-rimW * 0.56, -postH + s * 0.04);
+    ctx.lineTo(0, -postH - s * 0.24);
+    ctx.lineTo(rimW * 0.56, -postH + s * 0.04);
+    ctx.closePath();
+    ctx.fillStyle = restored ? PALETTE.roofMid : PALETTE.roofDark;
+    ctx.fill();
+    ctx.strokeStyle = restored ? PALETTE.timberLight : PALETTE.stoneDark;
+    ctx.lineWidth = Math.max(1.2, s * 0.032);
+    ctx.stroke();
+
+    // Moss tufts on roof
+    ctx.fillStyle = PALETTE.stoneMoss;
+    ctx.beginPath();
+    ctx.ellipse(-s * 0.14, -postH - s * 0.06, s * 0.1, s * 0.045, -0.35, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Tiny hanging lantern beneath roof peak when restored
+    if (restored) {
+      ctx.fillStyle = PALETTE.moonBlue;
+      ctx.beginPath();
+      ctx.arc(0, -postH + s * 0.09, s * 0.05, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = PALETTE.white;
+      ctx.beginPath();
+      ctx.arc(0, -postH + s * 0.09, s * 0.024, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  } else if (landmark.type === 'waystone') {
+    // Ancient Runed Waystone (NE)
+    if (restored) {
+      const aura = ctx.createRadialGradient(cx, baseY - s * 0.36, 0, cx, baseY - s * 0.36, s * 0.72);
+      aura.addColorStop(0, rgba(PALETTE.spectralMint, 0.36 + pulse * 0.18));
+      aura.addColorStop(1, rgba(PALETTE.spectralMint, 0));
+      ctx.fillStyle = aura;
+      ctx.beginPath();
+      ctx.arc(cx, baseY - s * 0.36, s * 0.72, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Stone plinth
+    roundedRectPath(ctx, cx - s * 0.34, baseY - s * 0.14, s * 0.68, s * 0.16, s * 0.05);
+    ctx.fillStyle = PALETTE.stoneDark;
+    ctx.fill();
+    roundedRectPath(ctx, cx - s * 0.28, baseY - s * 0.2, s * 0.56, s * 0.1, s * 0.04);
+    ctx.fillStyle = restored ? PALETTE.stoneLight : PALETTE.stoneBase;
+    ctx.fill();
+
+    // Monolith obelisk (leaning & cracked when dormant, upright & levitating crest when restored!)
+    ctx.save();
+    ctx.translate(cx, baseY - s * 0.18);
+    if (!restored) ctx.rotate(-0.14);
+
+    ctx.beginPath();
+    ctx.moveTo(-s * 0.2, 0);
+    ctx.lineTo(-s * 0.16, -s * 0.56);
+    ctx.lineTo(0, -s * 0.72);
+    ctx.lineTo(s * 0.16, -s * 0.56);
+    ctx.lineTo(s * 0.2, 0);
+    ctx.closePath();
+    ctx.fillStyle = restored ? '#525b6e' : '#4a4554';
+    ctx.fill();
+    ctx.strokeStyle = restored ? PALETTE.stoneLight : PALETTE.stoneDark;
+    ctx.lineWidth = Math.max(1.2, s * 0.03);
+    ctx.stroke();
+
+    // Carved central rune diamond + vertical channel
+    const runeColor = restored ? PALETTE.spectralMint : '#6d6978';
+    ctx.strokeStyle = restored ? rgba(runeColor, 0.7 + pulse * 0.3) : rgba(runeColor, 0.45);
+    ctx.lineWidth = Math.max(1.4, s * 0.04);
+    ctx.beginPath();
+    ctx.moveTo(0, -s * 0.54);
+    ctx.lineTo(s * 0.08, -s * 0.38);
+    ctx.lineTo(0, -s * 0.22);
+    ctx.lineTo(-s * 0.08, -s * 0.38);
+    ctx.closePath();
+    ctx.moveTo(0, -s * 0.22);
+    ctx.lineTo(0, -s * 0.08);
+    ctx.stroke();
+
+    if (restored) {
+      // Levitating teal capstone crystal & orbiting rune ring
+      const floatY = -s * 0.8 + Math.sin(timeSec * 3.4 + seed) * s * 0.045;
+      ctx.fillStyle = PALETTE.spectralMint;
+      ctx.beginPath();
+      ctx.moveTo(0, floatY - s * 0.1);
+      ctx.lineTo(s * 0.075, floatY);
+      ctx.lineTo(0, floatY + s * 0.09);
+      ctx.lineTo(-s * 0.075, floatY);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.strokeStyle = rgba(PALETTE.spectralMint, 0.45 + pulse * 0.3);
+      ctx.lineWidth = Math.max(1.2, s * 0.028);
+      ctx.beginPath();
+      ctx.ellipse(0, -s * 0.38, s * 0.34, s * 0.12, Math.sin(timeSec * 0.8) * 0.12, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  } else if (landmark.type === 'berry_thicket') {
+    // Wild Berry Thicket (SW)
+    const readyHarvest = restored && !landmark.usedToday;
+    if (restored) {
+      const aura = ctx.createRadialGradient(cx, baseY - s * 0.28, 0, cx, baseY - s * 0.28, s * 0.64);
+      aura.addColorStop(0, rgba(PALETTE.moonLavender, (readyHarvest ? 0.38 : 0.2) + pulse * 0.14));
+      aura.addColorStop(1, rgba(PALETTE.moonLavender, 0));
+      ctx.fillStyle = aura;
+      ctx.beginPath();
+      ctx.arc(cx, baseY - s * 0.28, s * 0.64, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Lush layered foliage dome
+    const foliageDark = restored ? '#2a4d47' : '#2d2438';
+    const foliageMid = restored ? '#3c6e60' : '#40314d';
+    const foliageHi = restored ? '#578f76' : '#584466';
+
+    const lobes = [
+      { dx: -0.22, dy: -0.2, r: 0.24, c: foliageDark },
+      { dx: 0.22, dy: -0.2, r: 0.24, c: foliageDark },
+      { dx: 0, dy: -0.34, r: 0.28, c: foliageMid },
+      { dx: -0.14, dy: -0.3, r: 0.22, c: foliageMid },
+      { dx: 0.15, dy: -0.28, r: 0.21, c: foliageHi },
+    ];
+    for (const lb of lobes) {
+      ctx.fillStyle = lb.c;
+      ctx.beginPath();
+      ctx.arc(cx + lb.dx * s, baseY + lb.dy * s, lb.r * s, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Briar thorns when dormant
+    if (!restored) {
+      ctx.strokeStyle = PALETTE.brambleViolet;
+      ctx.lineWidth = Math.max(1.2, s * 0.032);
+      ctx.beginPath();
+      ctx.moveTo(cx - s * 0.3, baseY - s * 0.14);
+      ctx.quadraticCurveTo(cx, baseY - s * 0.44, cx + s * 0.3, baseY - s * 0.16);
+      ctx.stroke();
+    }
+
+    // Glowing ghostberry clusters
+    const berrySpots = [
+      { dx: -0.18, dy: -0.26 },
+      { dx: 0.02, dy: -0.42 },
+      { dx: 0.19, dy: -0.26 },
+      { dx: -0.06, dy: -0.18 },
+      { dx: 0.11, dy: -0.36 },
+    ];
+    for (let i = 0; i < berrySpots.length; i++) {
+      const b = berrySpots[i];
+      const bx = cx + b.dx * s;
+      const by = baseY + b.dy * s;
+      if (!restored) {
+        ctx.fillStyle = '#5c4170';
+        ctx.beginPath();
+        ctx.arc(bx, by, s * 0.045, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (readyHarvest) {
+        const bGlow = i % 2 === 0 ? PALETTE.moonLavender : PALETTE.spectralMint;
+        ctx.fillStyle = rgba(bGlow, 0.35 + pulse * 0.25);
+        ctx.beginPath();
+        ctx.arc(bx, by, s * 0.11, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = bGlow;
+        ctx.beginPath();
+        ctx.arc(bx, by, s * 0.062, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = PALETTE.white;
+        ctx.beginPath();
+        ctx.arc(bx - s * 0.018, by - s * 0.018, s * 0.02, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        // Freshly picked regenerating buds
+        ctx.fillStyle = rgba(PALETTE.moonLavender, 0.55);
+        ctx.beginPath();
+        ctx.arc(bx, by, s * 0.036, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  } else {
+    // Hollow Hearth Stump (SE)
+    if (restored) {
+      const aura = ctx.createRadialGradient(cx, baseY - s * 0.24, 0, cx, baseY - s * 0.24, s * 0.68);
+      aura.addColorStop(0, rgba(PALETTE.candleAmber, 0.38 + pulse * 0.18));
+      aura.addColorStop(1, rgba(PALETTE.hearthWarm, 0));
+      ctx.fillStyle = aura;
+      ctx.beginPath();
+      ctx.arc(cx, baseY - s * 0.24, s * 0.68, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Wide ancient gnarled stump & buttress roots
+    ctx.fillStyle = PALETTE.timberDark;
+    ctx.beginPath();
+    ctx.moveTo(cx - s * 0.38, baseY + s * 0.02);
+    ctx.quadraticCurveTo(cx - s * 0.28, baseY - s * 0.22, cx - s * 0.25, baseY - s * 0.52);
+    ctx.lineTo(cx + s * 0.25, baseY - s * 0.52);
+    ctx.quadraticCurveTo(cx + s * 0.28, baseY - s * 0.22, cx + s * 0.38, baseY + s * 0.02);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = restored ? PALETTE.timberBase : '#523424';
+    ctx.beginPath();
+    ctx.moveTo(cx - s * 0.32, baseY);
+    ctx.quadraticCurveTo(cx - s * 0.24, baseY - s * 0.22, cx - s * 0.22, baseY - s * 0.5);
+    ctx.lineTo(cx + s * 0.22, baseY - s * 0.5);
+    ctx.quadraticCurveTo(cx + s * 0.24, baseY - s * 0.22, cx + s * 0.32, baseY);
+    ctx.closePath();
+    ctx.fill();
+
+    // Cut tree rings top crown
+    ctx.fillStyle = restored ? PALETTE.timberLight : '#6e4c36';
+    ctx.beginPath();
+    ctx.ellipse(cx, baseY - s * 0.5, s * 0.23, s * 0.095, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = rgba(PALETTE.timberDark, 0.55);
+    ctx.lineWidth = Math.max(1, s * 0.02);
+    ctx.beginPath();
+    ctx.ellipse(cx, baseY - s * 0.5, s * 0.14, s * 0.055, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Arched fairy hearth hollow in trunk
+    const archW = s * 0.24;
+    const archH = s * 0.3;
+    ctx.beginPath();
+    ctx.moveTo(cx - archW * 0.5, baseY - s * 0.04);
+    ctx.lineTo(cx - archW * 0.5, baseY - archH * 0.65);
+    ctx.arc(cx, baseY - archH * 0.65, archW * 0.5, Math.PI, 0);
+    ctx.lineTo(cx + archW * 0.5, baseY - s * 0.04);
+    ctx.closePath();
+    ctx.fillStyle = restored ? PALETTE.pumpkinMid : '#160f1a';
+    ctx.fill();
+
+    if (restored) {
+      drawFlame(
+        ctx,
+        cx,
+        baseY - s * 0.06,
+        s * 0.16,
+        s * 0.22,
+        timeSec,
+        seed,
+        PALETTE.pumpkinBright,
+        PALETTE.hearthCore,
+      );
+    }
+
+    // Cute autumn toadstools ringing roots
+    const shrooms = [
+      { dx: -0.28, dy: -0.02, r: 0.065 },
+      { dx: 0.27, dy: 0.01, r: 0.055 },
+    ];
+    for (const sh of shrooms) {
+      ctx.fillStyle = '#e7dcc8';
+      ctx.fillRect(cx + sh.dx * s - s * 0.02, baseY + sh.dy * s - s * 0.05, s * 0.04, s * 0.06);
+      ctx.fillStyle = restored ? PALETTE.autumnOrange : PALETTE.autumnRed;
+      ctx.beginPath();
+      ctx.arc(cx + sh.dx * s, baseY + sh.dy * s - s * 0.05, sh.r * s, Math.PI, 0);
+      ctx.fill();
+    }
+  }
+
+  // Daily-ready pulsing blessing star above interactive restored landmarks during Day
+  const isInteractiveDaily =
+    landmark.type === 'wishing_well' || landmark.type === 'berry_thicket';
+  if (restored && isInteractiveDaily && !landmark.usedToday && phase === 'day') {
+    const starY = y + s * 0.08 + Math.sin(timeSec * 4.2 + seed) * s * 0.055;
+    const starColor = landmark.type === 'wishing_well' ? PALETTE.moonBlue : PALETTE.hearthGold;
+    const starGlow = ctx.createRadialGradient(cx, starY, 0, cx, starY, s * 0.22);
+    starGlow.addColorStop(0, rgba(starColor, 0.72));
+    starGlow.addColorStop(1, rgba(starColor, 0));
+    ctx.fillStyle = starGlow;
+    ctx.beginPath();
+    ctx.arc(cx, starY, s * 0.22, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = PALETTE.hearthCore;
+    drawFourPointStar(ctx, cx, starY, s * (0.1 + pulse * 0.025), s * 0.036, timeSec * 1.4);
+    ctx.fill();
+  }
+
+  ctx.restore();
+}
+
+// =============================================================================
+// 12. WAVE-LANE TELEGRAPH MOTES & DIEGETIC ONBOARDING WORLD POINTERS
+// =============================================================================
+
+export function drawWaveLanePreviews(
+  ctx: CanvasRenderingContext2D,
+  lanes: readonly LanePathPreview[],
+  originX: number,
+  originY: number,
+  s: number,
+  timeSec: number,
+  alpha = 1,
+): void {
+  if (lanes.length === 0 || alpha <= 0.01) return;
+
+  ctx.save();
+  for (const lane of lanes) {
+    if (lane.points.length < 2) continue;
+
+    // 1. Soft luminous dashed woodland path line
+    ctx.beginPath();
+    for (let i = 0; i < lane.points.length; i++) {
+      const px = originX + lane.points[i].x * s;
+      const py = originY + lane.points[i].y * s;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.strokeStyle = rgba(PALETTE.pumpkinBright, 0.26 * alpha);
+    ctx.lineWidth = Math.max(2.5, s * 0.09);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.setLineDash([s * 0.2, s * 0.22]);
+    ctx.lineDashOffset = -timeSec * s * 1.55;
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // 2. Flowing directional lantern motes marching along the exact polyline toward Cabin
+    let totalLen = 0;
+    const segLens: number[] = [];
+    for (let i = 0; i < lane.points.length - 1; i++) {
+      const len = Math.hypot(
+        lane.points[i + 1].x - lane.points[i].x,
+        lane.points[i + 1].y - lane.points[i].y,
+      );
+      segLens.push(len);
+      totalLen += len;
+    }
+    if (totalLen <= 0.05) continue;
+
+    const spacing = 1.45;
+    const speed = 1.75;
+    const offset = (timeSec * speed + lane.gateIndex * 0.45) % spacing;
+
+    for (let d = offset; d < totalLen; d += spacing) {
+      let acc = 0;
+      let mx = lane.points[0].x;
+      let my = lane.points[0].y;
+      let ang = 0;
+
+      for (let i = 0; i < segLens.length; i++) {
+        const segLen = segLens[i];
+        if (acc + segLen >= d && segLen > 1e-4) {
+          const t = (d - acc) / segLen;
+          const p0 = lane.points[i];
+          const p1 = lane.points[i + 1];
+          mx = lerp(p0.x, p1.x, t);
+          my = lerp(p0.y, p1.y, t);
+          ang = Math.atan2(p1.y - p0.y, p1.x - p0.x);
+          break;
+        }
+        acc += segLen;
+      }
+
+      const sx = originX + mx * s;
+      const sy = originY + my * s;
+      const edgeFade = Math.min(1, d * 1.2, (totalLen - d) * 1.2);
+      const moteAlpha = edgeFade * alpha;
+
+      // Warm glowing chevron mote
+      const g = ctx.createRadialGradient(sx, sy, 0, sx, sy, s * 0.2);
+      g.addColorStop(0, rgba(PALETTE.hearthGold, 0.55 * moteAlpha));
+      g.addColorStop(1, rgba(PALETTE.pumpkinBright, 0));
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(sx, sy, s * 0.2, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.save();
+      ctx.translate(sx, sy);
+      ctx.rotate(ang);
+      ctx.strokeStyle = rgba(PALETTE.hearthCore, 0.88 * moteAlpha);
+      ctx.lineWidth = Math.max(1.6, s * 0.044);
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-s * 0.08, -s * 0.09);
+      ctx.lineTo(s * 0.07, 0);
+      ctx.lineTo(-s * 0.08, s * 0.09);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+  ctx.restore();
+}
+
+export function drawRecommendedBuildTile(
+  ctx: CanvasRenderingContext2D,
+  col: number,
+  row: number,
+  originX: number,
+  originY: number,
+  s: number,
+  timeSec: number,
+): void {
+  const pulse = 0.5 + 0.5 * Math.sin(timeSec * 4.8 + col + row);
+  const tx = originX + col * s;
+  const ty = originY + row * s;
+  const pad = s * 0.07;
+
+  ctx.save();
+  roundedRectPath(ctx, tx + pad, ty + pad, s - pad * 2, s - pad * 2, s * 0.14);
+  ctx.fillStyle = rgba(PALETTE.spectralMint, 0.12 + pulse * 0.1);
+  ctx.fill();
+  ctx.strokeStyle = rgba(PALETTE.hearthGold, 0.65 + pulse * 0.35);
+  ctx.lineWidth = Math.max(2, s * 0.055);
+  ctx.stroke();
+
+  ctx.fillStyle = rgba(PALETTE.hearthCore, 0.75 + pulse * 0.25);
+  drawFourPointStar(ctx, tx + s * 0.5, ty + s * 0.5, s * (0.14 + pulse * 0.04), s * 0.05, timeSec * 1.4);
+  ctx.fill();
+  ctx.restore();
+}
+
+export function drawOnboardingPointer(
+  ctx: CanvasRenderingContext2D,
+  wx: number,
+  wy: number,
+  originX: number,
+  originY: number,
+  s: number,
+  timeSec: number,
+  color: string = PALETTE.hearthGold,
+): void {
+  const px = originX + wx * s;
+  const py = originY + wy * s;
+  const pulse = 0.5 + 0.5 * Math.sin(timeSec * 4.6);
+  const bob = Math.sin(timeSec * 5.2) * s * 0.1;
+
+  ctx.save();
+
+  // Concentric pulsing ground target halo
+  const haloR = s * (0.48 + pulse * 0.16);
+  const grad = ctx.createRadialGradient(px, py, s * 0.1, px, py, haloR);
+  grad.addColorStop(0, rgba(color, 0.05));
+  grad.addColorStop(0.7, rgba(color, 0.28 + pulse * 0.16));
+  grad.addColorStop(1, rgba(color, 0));
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.arc(px, py, haloR, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = rgba(color, 0.7 + pulse * 0.3);
+  ctx.lineWidth = Math.max(2, s * 0.055);
+  ctx.beginPath();
+  ctx.ellipse(px, py + s * 0.04, s * (0.42 + pulse * 0.08), s * (0.24 + pulse * 0.04), 0, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Bobbing golden lantern arrow pointer hovering cleanly above target
+  const arrowTipY = py - s * 0.44 + bob;
+  const arrowTopY = arrowTipY - s * 0.38;
+
+  // Glow behind arrow
+  const ag = ctx.createRadialGradient(px, arrowTipY - s * 0.16, 0, px, arrowTipY - s * 0.16, s * 0.36);
+  ag.addColorStop(0, rgba(color, 0.55));
+  ag.addColorStop(1, rgba(color, 0));
+  ctx.fillStyle = ag;
+  ctx.beginPath();
+  ctx.arc(px, arrowTipY - s * 0.16, s * 0.36, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Storybook arrow silhouette
+  ctx.beginPath();
+  ctx.moveTo(px, arrowTipY);
+  ctx.lineTo(px + s * 0.22, arrowTipY - s * 0.22);
+  ctx.lineTo(px + s * 0.09, arrowTipY - s * 0.22);
+  ctx.lineTo(px + s * 0.09, arrowTopY);
+  ctx.lineTo(px - s * 0.09, arrowTopY);
+  ctx.lineTo(px - s * 0.09, arrowTipY - s * 0.22);
+  ctx.lineTo(px - s * 0.22, arrowTipY - s * 0.22);
+  ctx.closePath();
+
+  ctx.fillStyle = color;
+  ctx.fill();
+  ctx.strokeStyle = PALETTE.shadow;
+  ctx.lineWidth = Math.max(1.8, s * 0.048);
+  ctx.lineJoin = 'round';
+  ctx.stroke();
+
+  // Warm white glint star inside arrow head
+  ctx.fillStyle = PALETTE.hearthCore;
+  drawFourPointStar(ctx, px, arrowTipY - s * 0.2, s * 0.075, s * 0.028, timeSec * 2.2);
+  ctx.fill();
 
   ctx.restore();
 }
