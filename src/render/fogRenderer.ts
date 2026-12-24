@@ -5,6 +5,7 @@ import type { OffscreenCtx2D, OffscreenSurface } from './chunkCache.ts';
 import { clamp, hexToRgb, lerp, packRgba32, PALETTE, rgba, type TimeMood } from './palette.ts';
 
 const WISP_PATTERN_SIZE = 256;
+const SHRINE_GLOW_SPRITE_SIZE = 96;
 
 function createOffscreen(
   w: number,
@@ -52,6 +53,9 @@ export class FogRenderer {
 
   private wispCanvas: OffscreenSurface | null = null;
   private wispPattern: CanvasPattern | null = null;
+
+  private shrineAmethystGlow: OffscreenSurface | null = null;
+  private shrineGoldGlow: OffscreenSurface | null = null;
 
   public resize(cssWidth: number, cssHeight: number): void {
     const targetW = Math.max(16, Math.round(cssWidth * 0.25));
@@ -306,6 +310,43 @@ export class FogRenderer {
     this.drawHorizonShrineGlows(ctx, snapshot, viewport, originX, originY, timeSec);
   }
 
+  private ensureShrineGlowSprites(): void {
+    if (this.shrineAmethystGlow && this.shrineGoldGlow) return;
+    const size = SHRINE_GLOW_SPRITE_SIZE;
+    const half = size * 0.5;
+
+    const bakeGlow = (stops: readonly [number, string][]): OffscreenSurface | null => {
+      const surface = createOffscreen(size, size);
+      if (!surface) return null;
+      const { canvas, ctx } = surface;
+      const grad = ctx.createRadialGradient(half, half, 2, half, half, half);
+      for (let i = 0; i < stops.length; i++) {
+        grad.addColorStop(stops[i][0], stops[i][1]);
+      }
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, size, size);
+      return canvas;
+    };
+
+    // Warm amethyst + hearth-amber feathered halo for veiled Biome Shrines (baked once!)
+    this.shrineAmethystGlow = bakeGlow([
+      [0.0, 'rgba(255, 232, 174, 0.95)'],
+      [0.18, 'rgba(245, 174, 112, 0.65)'],
+      [0.42, 'rgba(178, 124, 248, 0.38)'],
+      [0.72, 'rgba(130, 84, 214, 0.13)'],
+      [1.0, 'rgba(130, 84, 214, 0.0)'],
+    ]);
+
+    // Radiant golden beacon halo for Sunken Lighthouse Cape (baked once!)
+    this.shrineGoldGlow = bakeGlow([
+      [0.0, 'rgba(255, 246, 206, 0.96)'],
+      [0.22, 'rgba(255, 202, 98, 0.72)'],
+      [0.52, 'rgba(244, 148, 62, 0.34)'],
+      [0.78, 'rgba(224, 118, 52, 0.11)'],
+      [1.0, 'rgba(224, 118, 52, 0.0)'],
+    ]);
+  }
+
   private drawHorizonShrineGlows(
     ctx: CanvasRenderingContext2D,
     snapshot: WorldSnapshot,
@@ -314,6 +355,7 @@ export class FogRenderer {
     originY: number,
     timeSec: number,
   ): void {
+    this.ensureShrineGlowSprites();
     const grid = snapshot.grid;
     const z = viewport.zoom;
 
@@ -329,28 +371,82 @@ export class FogRenderer {
 
       const sx = originX + (sh.tx + 0.5) * z;
       const sy = originY + (sh.ty + 0.5) * z;
-      if (sx < -z * 3 || sx > viewport.cssWidth + z * 3 || sy < -z * 3 || sy > viewport.cssHeight + z * 3) {
+      if (sx < -z * 3.5 || sx > viewport.cssWidth + z * 3.5 || sy < -z * 3.5 || sy > viewport.cssHeight + z * 3.5) {
         continue;
       }
 
-      const pulse = 0.45 + Math.sin(timeSec * 2.6 + sh.tx) * 0.25;
-      const color = sh.shrineId === 'sunken_lighthouse_cape' ? PALETTE.hearthGold : PALETTE.moonLavender;
+      const isLighthouse = sh.shrineId === 'sunken_lighthouse_cape';
+      const phase = timeSec * 2.2 + sh.tx * 0.7 + sh.ty * 0.4;
+      const breathe = 0.5 + Math.sin(phase) * 0.5; // [0..1]
+      const glowSprite = isLighthouse ? this.shrineGoldGlow : this.shrineAmethystGlow;
+      const primaryColor = isLighthouse ? PALETTE.hearthGold : '#c89bff';
+      const accentColor = isLighthouse ? PALETTE.hearthCore : PALETTE.hearthGold;
 
-      ctx.fillStyle = rgba(color, pulse * 0.22);
-      ctx.beginPath();
-      ctx.arc(sx, sy, z * 1.35, 0, Math.PI * 2);
-      ctx.fill();
+      // 1. Soft feathered mystical radial bloom (pre-baked sprite, zero hard circle edges!)
+      if (glowSprite) {
+        const haloR = z * (1.75 + breathe * 0.38);
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.globalAlpha = 0.58 + breathe * 0.26;
+        ctx.drawImage(glowSprite, sx - haloR, sy - haloR, haloR * 2, haloR * 2);
+        ctx.restore();
+      }
 
-      ctx.strokeStyle = rgba(color, pulse * 0.65);
-      ctx.lineWidth = Math.max(1.5, z * 0.045);
+      // 2. Delicate rotating twin runic arcs framing the crest
+      const arcR = z * (0.52 + breathe * 0.08);
+      const rot = timeSec * 0.55 + sh.tx;
+      ctx.strokeStyle = rgba(primaryColor, 0.32 + breathe * 0.22);
+      ctx.lineWidth = Math.max(1.25, z * 0.036);
       ctx.beginPath();
-      ctx.arc(sx, sy, z * (0.48 + pulse * 0.2), 0, Math.PI * 2);
+      ctx.arc(sx, sy, arcR, rot, rot + Math.PI * 0.58);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(sx, sy, arcR, rot + Math.PI, rot + Math.PI * 1.58);
       ctx.stroke();
 
-      ctx.fillStyle = rgba(PALETTE.hearthCore, pulse * 0.78);
+      // 3. Glowing 4-point runic star / diamond crest
+      const crestH = z * (0.38 + breathe * 0.07);
+      const crestW = z * (0.24 + breathe * 0.04);
+      const pinch = z * 0.085;
+      ctx.fillStyle = rgba(primaryColor, 0.34 + breathe * 0.24);
+      ctx.strokeStyle = rgba(accentColor, 0.72 + breathe * 0.22);
+      ctx.lineWidth = Math.max(1.2, z * 0.032);
       ctx.beginPath();
-      ctx.arc(sx, sy, z * 0.14, 0, Math.PI * 2);
+      ctx.moveTo(sx, sy - crestH);
+      ctx.lineTo(sx + pinch, sy - pinch);
+      ctx.lineTo(sx + crestW, sy);
+      ctx.lineTo(sx + pinch, sy + pinch);
+      ctx.lineTo(sx, sy + crestH);
+      ctx.lineTo(sx - pinch, sy + pinch);
+      ctx.lineTo(sx - crestW, sy);
+      ctx.lineTo(sx - pinch, sy - pinch);
+      ctx.closePath();
       ctx.fill();
+      ctx.stroke();
+
+      // Inner warm glowing hearth-amber diamond core
+      const coreR = z * (0.11 + breathe * 0.03);
+      ctx.fillStyle = rgba(PALETTE.hearthCore, 0.85 + breathe * 0.15);
+      ctx.beginPath();
+      ctx.moveTo(sx, sy - coreR * 1.3);
+      ctx.lineTo(sx + coreR, sy);
+      ctx.lineTo(sx, sy + coreR * 1.3);
+      ctx.lineTo(sx - coreR, sy);
+      ctx.closePath();
+      ctx.fill();
+
+      // 4. Three gently orbiting luminous runic motes
+      for (let m = 0; m < 3; m++) {
+        const angle = timeSec * (0.85 + m * 0.28) + m * ((Math.PI * 2) / 3) + sh.ty;
+        const orbitR = z * (0.64 + m * 0.16 + Math.sin(phase + m) * 0.08);
+        const mx = sx + Math.cos(angle) * orbitR;
+        const my = sy + Math.sin(angle) * orbitR * 0.72 - Math.sin(phase * 0.8 + m) * z * 0.1;
+        const moteR = Math.max(1.6, z * (0.045 + (m === 0 ? 0.015 : 0)));
+        ctx.fillStyle = rgba(m === 1 ? primaryColor : accentColor, 0.62 + breathe * 0.3);
+        ctx.beginPath();
+        ctx.arc(mx, my, moteR, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
     ctx.restore();
   }
@@ -364,5 +460,7 @@ export class FogRenderer {
     this.compCtx = null;
     this.wispCanvas = null;
     this.wispPattern = null;
+    this.shrineAmethystGlow = null;
+    this.shrineGoldGlow = null;
   }
 }

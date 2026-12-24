@@ -17,6 +17,7 @@ import {
   lerpHex,
   PALETTE,
   rgba,
+  smoothstep,
   type TimeMood,
 } from './palette.ts';
 
@@ -79,20 +80,38 @@ function isLandTerrain(terrainId: number): boolean {
 }
 
 /**
- * Computes a fast coarse signature of a chunk's Miasma reclamation state so
- * reclaimed chunks smoothly re-bake from desaturated slate to vibrant autumn hues.
+ * Smooth multi-tile organic tint mix (~3-5% luminance shift across 5-8 tile meadow patches)
+ * replacing harsh 1-tile checkerboard contrast.
+ */
+function computeOrganicGroundMix(tx: number, ty: number): number {
+  const w1 = Math.sin(tx * 0.37 + ty * 0.29) * Math.cos(tx * 0.21 - ty * 0.43);
+  const w2 = Math.sin(tx * 0.17 - ty * 0.23 + 1.4) * 0.5;
+  const patch = (w1 * 0.55 + w2 * 0.45) * 0.5 + 0.5;
+  const micro = (hashTile(tx, ty, 5) - 0.5) * 0.07;
+  return Math.max(0, Math.min(1, 0.08 + patch * 0.38 + micro));
+}
+
+function sampleGridMiasma(grid: WorldGrid, tx: number, ty: number): number {
+  const cx = tx < 0 ? 0 : tx >= grid.width ? grid.width - 1 : tx;
+  const cy = ty < 0 ? 0 : ty >= grid.height ? grid.height - 1 : ty;
+  return grid.islandMiasma[cy * grid.width + cx];
+}
+
+/**
+ * Computes a fast coarse signature of a chunk's Miasma reclamation state (including
+ * a 1-tile clamped border halo so corner-blended ground seams stay stitched across chunks).
  */
 function computeChunkMiasmaSignature(grid: WorldGrid, cx: number, cy: number): number {
-  const startX = cx * CHUNK_SIZE;
-  const startY = cy * CHUNK_SIZE;
-  const endX = Math.min(grid.width, startX + CHUNK_SIZE);
-  const endY = Math.min(grid.height, startY + CHUNK_SIZE);
+  const startX = Math.max(0, cx * CHUNK_SIZE - 1);
+  const startY = Math.max(0, cy * CHUNK_SIZE - 1);
+  const endX = Math.min(grid.width, (cx + 1) * CHUNK_SIZE + 1);
+  const endY = Math.min(grid.height, (cy + 1) * CHUNK_SIZE + 1);
   let sig = 2166136261;
   for (let ty = startY; ty < endY; ty++) {
     const rowOff = ty * grid.width;
     for (let tx = startX; tx < endX; tx++) {
-      // Quantize miasma to 4 steps (0, 1, 2, 3) to avoid noisy per-tick rebuilds
-      const q = Math.min(3, Math.floor(grid.islandMiasma[rowOff + tx] * 3.99));
+      // Quantize miasma to 6 steps so smooth reclaimed boundaries update cleanly without thrashing
+      const q = Math.min(5, Math.floor(grid.islandMiasma[rowOff + tx] * 5.99));
       sig = Math.imul(sig ^ q, 16777619);
     }
   }
@@ -413,7 +432,8 @@ export class ChunkTerrainCache {
 
     ctx.clearRect(0, 0, chunkPx, chunkPx);
 
-    // Pass A: Base ocean/ground fill per tile
+    // Pass A: Organic multi-tile ocean/ground fill with continuous corner-blended Miasma transitions
+    const subPx = px * 0.25;
     for (let ly = 0; ly < CHUNK_SIZE; ly++) {
       const ty = baseTy + ly;
       if (ty >= grid.height) break;
@@ -425,23 +445,66 @@ export class ChunkTerrainCache {
         const idx = rowOff + tx;
         const terrain = grid.terrainId[idx];
         const biome = grid.biomeIndex[idx];
-        const miasma = grid.islandMiasma[idx];
         const variant = grid.decorVariant[idx];
-
-        const colors = getTerrainColors(terrain, biome, mood, miasma);
-        const checker = ((tx + ty) & 1) === 0;
         const x = lx * px;
         const y = ly * px;
+        const organicMix = computeOrganicGroundMix(tx, ty);
 
-        ctx.fillStyle = checker ? colors.base : colors.alt;
-        ctx.fillRect(x, y, px + 0.5, px + 0.5);
-
-        // Soft organic dapple patch & micro-texture per biome
-        if (isLandTerrain(terrain)) {
-          this.drawBiomeGroundDetails(ctx, x, y, px, tx, ty, terrain, biome, variant, colors, miasma);
-        } else {
+        if (!isLandTerrain(terrain)) {
+          const colors = getTerrainColors(terrain, biome, mood, 0);
+          ctx.fillStyle = lerpHex(colors.base, colors.alt, organicMix);
+          ctx.fillRect(x, y, px + 0.5, px + 0.5);
           this.drawWaterBaseDetails(ctx, x, y, px, tx, ty, terrain, mood);
+          continue;
         }
+
+        // Compute 4 shared corner miasma densities via 2x2 tile-corner averaging + smoothstep
+        const mC = grid.islandMiasma[idx];
+        const mN = sampleGridMiasma(grid, tx, ty - 1);
+        const mS = sampleGridMiasma(grid, tx, ty + 1);
+        const mW = sampleGridMiasma(grid, tx - 1, ty);
+        const mE = sampleGridMiasma(grid, tx + 1, ty);
+        const mNW = sampleGridMiasma(grid, tx - 1, ty - 1);
+        const mNE = sampleGridMiasma(grid, tx + 1, ty - 1);
+        const mSW = sampleGridMiasma(grid, tx - 1, ty + 1);
+        const mSE = sampleGridMiasma(grid, tx + 1, ty + 1);
+
+        const cTL = smoothstep((mC + mN + mW + mNW) * 0.25);
+        const cTR = smoothstep((mC + mN + mE + mNE) * 0.25);
+        const cBL = smoothstep((mC + mS + mW + mSW) * 0.25);
+        const cBR = smoothstep((mC + mS + mE + mSE) * 0.25);
+
+        const minC = Math.min(cTL, cTR, cBL, cBR);
+        const maxC = Math.max(cTL, cTR, cBL, cBR);
+        const avgC = (cTL + cTR + cBL + cBR) * 0.25;
+        const colors = getTerrainColors(terrain, biome, mood, avgC);
+
+        if (maxC - minC < 0.04) {
+          // Uniform interior (fully reclaimed or fully shrouded): single fast organic fill
+          ctx.fillStyle = lerpHex(colors.base, colors.alt, organicMix);
+          ctx.fillRect(x, y, px + 0.5, px + 0.5);
+        } else {
+          // Smooth 4x4 bilinear corner interpolation across Miasma perimeter tiles (zero stair-stepping!)
+          const warmColors = getTerrainColors(terrain, biome, mood, 0);
+          const fogColors = getTerrainColors(terrain, biome, mood, 1);
+          const warmFill = lerpHex(warmColors.base, warmColors.alt, organicMix);
+          const fogFill = lerpHex(fogColors.base, fogColors.alt, organicMix);
+          for (let sy = 0; sy < 4; sy++) {
+            const v = (sy + 0.5) * 0.25;
+            const fy = y + sy * subPx;
+            for (let sx = 0; sx < 4; sx++) {
+              const u = (sx + 0.5) * 0.25;
+              const topM = cTL + (cTR - cTL) * u;
+              const botM = cBL + (cBR - cBL) * u;
+              const cellM = topM + (botM - topM) * v;
+              ctx.fillStyle = lerpHex(warmFill, fogFill, cellM);
+              ctx.fillRect(x + sx * subPx, fy, subPx + 0.65, subPx + 0.65);
+            }
+          }
+        }
+
+        // Sparse (~28-35%) storybook biome micro-details so buildings & characters pop cleanly
+        this.drawBiomeGroundDetails(ctx, x, y, px, tx, ty, terrain, biome, variant, colors, avgC);
       }
     }
 
@@ -527,86 +590,216 @@ export class ChunkTerrainCache {
     colors: { base: string; alt: string; accent: string; foliage: string; patchAlpha: number },
     miasma: number,
   ): void {
-    const r1 = hashTile(tx, ty, 3);
-    const r2 = hashTile(tx, ty, 11);
+    const rSelect = hashTile(tx, ty, 3);
+    const r1 = hashTile(tx, ty, 11);
+    const r2 = hashTile(tx, ty, 23);
+    const r3 = hashTile(tx, ty, 41);
+    const clarity = 1 - miasma * 0.45;
 
-    // Subtle organic ground patch
-    ctx.fillStyle = rgba(colors.accent, colors.patchAlpha * 0.55);
-    ctx.beginPath();
-    ctx.ellipse(
-      x + px * (0.25 + r1 * 0.5),
-      y + px * (0.28 + r2 * 0.44),
-      px * (0.2 + r1 * 0.16),
-      px * (0.14 + r2 * 0.12),
-      r1 * Math.PI,
-      0,
-      Math.PI * 2,
-    );
-    ctx.fill();
-
-    // Biome-specific storytelling micro-decals
-    if (biome === 1 && variant % 3 === 0) {
-      // Whispering Pine Woods: soft clover tufts & fallen pine needles
-      ctx.fillStyle = rgba(colors.foliage, 0.42);
-      ctx.beginPath();
-      ctx.arc(x + px * (0.25 + r1 * 0.5), y + px * (0.3 + r2 * 0.4), px * 0.08, 0, Math.PI * 2);
-      ctx.fill();
-    } else if (biome === 2 && variant % 2 === 0) {
-      // Pumpkin Patch Hollow: warm amber fallen leaves
-      ctx.fillStyle = rgba(miasma > 0.5 ? colors.accent : PALETTE.autumnOrange, 0.34);
+    // Very sparse (~13%) whisper-soft organic watercolor moss/loam mottling (no per-tile ovals!)
+    if (rSelect < 0.13) {
+      ctx.fillStyle = rgba(colors.accent, 0.065 * clarity);
       ctx.beginPath();
       ctx.ellipse(
-        x + px * (0.2 + r2 * 0.6),
-        y + px * (0.25 + r1 * 0.55),
-        px * 0.09,
-        px * 0.05,
-        r1 * 2,
+        x + px * (0.26 + r1 * 0.48),
+        y + px * (0.28 + r2 * 0.44),
+        px * (0.24 + r1 * 0.12),
+        px * (0.14 + r2 * 0.08),
+        r3 * Math.PI,
         0,
         Math.PI * 2,
       );
       ctx.fill();
-    } else if (biome === 3 && variant % 3 === 0) {
-      // Misty Saltmarsh: shallow peat puddle glint
-      ctx.fillStyle = rgba(colors.accent, 0.24);
-      ctx.beginPath();
-      ctx.ellipse(
-        x + px * (0.3 + r1 * 0.4),
-        y + px * (0.35 + r2 * 0.35),
-        px * 0.22,
-        px * 0.11,
-        0,
-        0,
-        Math.PI * 2,
-      );
-      ctx.fill();
-    } else if (biome === 4 && variant % 4 === 0) {
-      // Moonlit Graveyard: mossy flagstones & faint lavender clover
-      ctx.fillStyle = rgba(PALETTE.stoneLight, 0.2);
-      ctx.fillRect(x + px * (0.2 + r1 * 0.45), y + px * (0.25 + r2 * 0.45), px * 0.18, px * 0.11);
-    } else if (biome === 5 && variant % 2 === 0) {
-      // Cinder Orchard: crimson apple petals
-      ctx.fillStyle = rgba(miasma > 0.5 ? colors.accent : '#e85d3f', 0.38);
-      ctx.beginPath();
-      ctx.arc(x + px * (0.2 + r1 * 0.6), y + px * (0.2 + r2 * 0.6), px * 0.055, 0, Math.PI * 2);
-      ctx.fill();
-    } else if (biome === 6 || terrain === TerrainId.CLIFF_ROCK) {
-      // Obsidian Crags: crisp basalt fracture lines & tiny violet crystal flecks
-      ctx.strokeStyle = rgba('#0b0a12', 0.38);
-      ctx.lineWidth = Math.max(1, px * 0.03);
-      ctx.beginPath();
-      ctx.moveTo(x + px * 0.18, y + px * (0.3 + r1 * 0.3));
-      ctx.lineTo(x + px * 0.52, y + px * (0.5 + r2 * 0.2));
-      ctx.lineTo(x + px * 0.82, y + px * (0.35 + r1 * 0.25));
-      ctx.stroke();
-      if (variant % 5 === 0 && miasma < 0.6) {
-        ctx.fillStyle = rgba(PALETTE.witchstonePurple, 0.45);
-        ctx.fillRect(x + px * 0.46, y + px * 0.44, px * 0.07, px * 0.07);
+      return;
+    }
+
+    // Leave ~55-60% of tiles clean open ground so buildings, crops, villagers & pets pop clearly
+    if (rSelect < 0.68) return;
+
+    const ox = x + px * (0.2 + r1 * 0.6);
+    const oy = y + px * (0.24 + r2 * 0.54);
+
+    if (terrain === TerrainId.CLIFF_ROCK || biome === 6) {
+      // Obsidian Crags: sparse basalt fracture strokes, mossy crag pebbles & rare witchstone flecks
+      if (r3 < 0.55) {
+        ctx.strokeStyle = rgba('#0b0a12', 0.34 * clarity);
+        ctx.lineWidth = Math.max(1, px * 0.028);
+        ctx.beginPath();
+        ctx.moveTo(x + px * (0.16 + r1 * 0.16), y + px * (0.32 + r2 * 0.32));
+        ctx.lineTo(x + px * (0.48 + r2 * 0.12), y + px * (0.44 + r1 * 0.18));
+        ctx.lineTo(x + px * (0.76 + r1 * 0.1), y + px * (0.34 + r3 * 0.24));
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = rgba(colors.accent, 0.34 * clarity);
+        ctx.beginPath();
+        ctx.ellipse(ox, oy, px * 0.07, px * 0.045, r1 * 2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = rgba(colors.foliage, 0.26 * clarity);
+        ctx.beginPath();
+        ctx.arc(ox + px * 0.08, oy + px * 0.04, px * 0.032, 0, Math.PI * 2);
+        ctx.fill();
       }
-    } else if (biome === 7 && variant % 3 === 0) {
-      // Haunted Shoals: sea-salt pebbles & shell glints
-      ctx.fillStyle = rgba(PALETTE.seaSaltIce, 0.28);
+      if (variant % 4 === 0 && miasma < 0.55) {
+        ctx.fillStyle = rgba(PALETTE.witchstonePurple, 0.48 * clarity);
+        ctx.beginPath();
+        ctx.moveTo(ox, oy - px * 0.055);
+        ctx.lineTo(ox + px * 0.04, oy);
+        ctx.lineTo(ox, oy + px * 0.055);
+        ctx.lineTo(ox - px * 0.04, oy);
+        ctx.closePath();
+        ctx.fill();
+      }
+      return;
+    }
+
+    if (terrain === TerrainId.SHOALS_BEACH || biome === 7) {
+      // Haunted Shoals: delicate wind-rippled sand arcs, sea-salt pebbles & shell glints
+      if (r3 < 0.55) {
+        ctx.strokeStyle = rgba(colors.accent, 0.24 * clarity);
+        ctx.lineWidth = Math.max(1, px * 0.025);
+        ctx.beginPath();
+        ctx.moveTo(ox - px * 0.14, oy);
+        ctx.quadraticCurveTo(ox, oy - px * 0.05, ox + px * 0.15, oy + px * 0.01);
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = rgba(PALETTE.seaSaltIce, 0.34 * clarity);
+        ctx.beginPath();
+        ctx.ellipse(ox, oy, px * 0.055, px * 0.035, r1 * 3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = rgba(colors.accent, 0.3 * clarity);
+        ctx.beginPath();
+        ctx.arc(ox - px * 0.08, oy + px * 0.05, px * 0.026, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      return;
+    }
+
+    if (biome === 1) {
+      // Whispering Pine Woods: delicate 3-blade grass tufts, fallen pine-needle clusters & tiny clover
+      if (r3 < 0.52) {
+        ctx.strokeStyle = rgba(colors.foliage, 0.42 * clarity);
+        ctx.lineWidth = Math.max(1, px * 0.028);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(ox, oy + px * 0.05);
+        ctx.quadraticCurveTo(ox - px * 0.05, oy - px * 0.03, ox - px * 0.08, oy - px * 0.07);
+        ctx.moveTo(ox, oy + px * 0.05);
+        ctx.quadraticCurveTo(ox + px * 0.01, oy - px * 0.04, ox + px * 0.02, oy - px * 0.09);
+        ctx.moveTo(ox, oy + px * 0.05);
+        ctx.quadraticCurveTo(ox + px * 0.06, oy - px * 0.02, ox + px * 0.09, oy - px * 0.06);
+        ctx.stroke();
+      } else if (r3 < 0.84) {
+        // Fallen russet pine-needle cluster
+        const needleCol = miasma > 0.5 ? colors.accent : '#8d6243';
+        ctx.strokeStyle = rgba(needleCol, 0.38 * clarity);
+        ctx.lineWidth = Math.max(1, px * 0.022);
+        ctx.beginPath();
+        ctx.moveTo(ox - px * 0.07, oy + px * 0.03);
+        ctx.lineTo(ox + px * 0.06, oy - px * 0.04);
+        ctx.moveTo(ox - px * 0.04, oy - px * 0.05);
+        ctx.lineTo(ox + px * 0.07, oy + px * 0.04);
+        ctx.stroke();
+      } else {
+        // Tiny warm autumn clover & blossom speck
+        ctx.fillStyle = rgba(colors.foliage, 0.4 * clarity);
+        ctx.beginPath();
+        ctx.arc(ox - px * 0.035, oy, px * 0.03, 0, Math.PI * 2);
+        ctx.arc(ox + px * 0.035, oy, px * 0.03, 0, Math.PI * 2);
+        ctx.arc(ox, oy - px * 0.035, px * 0.03, 0, Math.PI * 2);
+        ctx.fill();
+        if (miasma < 0.5) {
+          ctx.fillStyle = rgba(PALETTE.autumnGold, 0.48);
+          ctx.beginPath();
+          ctx.arc(ox, oy - px * 0.01, px * 0.02, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    } else if (biome === 2) {
+      // Pumpkin Patch Hollow: sparse angled autumn leaves & golden harvest blossom specks
+      if (r3 < 0.72) {
+        const leafA = miasma > 0.5 ? colors.accent : PALETTE.autumnOrange;
+        const leafB = miasma > 0.5 ? colors.foliage : PALETTE.autumnGold;
+        ctx.fillStyle = rgba(leafA, 0.42 * clarity);
+        ctx.beginPath();
+        ctx.ellipse(ox, oy, px * 0.07, px * 0.036, r1 * 2.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = rgba(leafB, 0.38 * clarity);
+        ctx.beginPath();
+        ctx.ellipse(ox + px * 0.09, oy + px * 0.06, px * 0.052, px * 0.028, r2 * 2.5, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.strokeStyle = rgba(colors.foliage, 0.4 * clarity);
+        ctx.lineWidth = Math.max(1, px * 0.026);
+        ctx.beginPath();
+        ctx.moveTo(ox, oy + px * 0.05);
+        ctx.lineTo(ox - px * 0.04, oy - px * 0.06);
+        ctx.moveTo(ox, oy + px * 0.05);
+        ctx.lineTo(ox + px * 0.05, oy - px * 0.05);
+        ctx.stroke();
+        if (miasma < 0.5) {
+          ctx.fillStyle = rgba(PALETTE.hearthGold, 0.55);
+          ctx.beginPath();
+          ctx.arc(ox - px * 0.04, oy - px * 0.065, px * 0.025, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    } else if (biome === 3) {
+      // Misty Saltmarsh: slender leaning marsh reed blades & delicate misty shimmer
+      if (r3 < 0.75) {
+        ctx.strokeStyle = rgba(colors.foliage, 0.44 * clarity);
+        ctx.lineWidth = Math.max(1, px * 0.028);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(ox - px * 0.03, oy + px * 0.06);
+        ctx.quadraticCurveTo(ox - px * 0.05, oy - px * 0.03, ox - px * 0.02, oy - px * 0.1);
+        ctx.moveTo(ox + px * 0.02, oy + px * 0.06);
+        ctx.quadraticCurveTo(ox + px * 0.05, oy - px * 0.02, ox + px * 0.07, oy - px * 0.09);
+        ctx.stroke();
+      } else {
+        ctx.strokeStyle = rgba(colors.accent, 0.3 * clarity);
+        ctx.lineWidth = Math.max(1, px * 0.025);
+        ctx.beginPath();
+        ctx.moveTo(ox - px * 0.1, oy);
+        ctx.lineTo(ox + px * 0.1, oy);
+        ctx.stroke();
+      }
+    } else if (biome === 4) {
+      // Moonlit Graveyard: mossy slate flagstone flecks & tiny moon-lavender sprigs
+      if (r3 < 0.48) {
+        ctx.fillStyle = rgba(PALETTE.stoneLight, 0.2 * clarity);
+        ctx.beginPath();
+        ctx.ellipse(ox, oy, px * 0.085, px * 0.05, r1 * 0.6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = rgba(colors.foliage, 0.26 * clarity);
+        ctx.beginPath();
+        ctx.ellipse(ox + px * 0.09, oy + px * 0.05, px * 0.05, px * 0.032, r2 * 0.8, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.strokeStyle = rgba(colors.foliage, 0.36 * clarity);
+        ctx.lineWidth = Math.max(1, px * 0.024);
+        ctx.beginPath();
+        ctx.moveTo(ox, oy + px * 0.05);
+        ctx.lineTo(ox - px * 0.03, oy - px * 0.05);
+        ctx.moveTo(ox, oy + px * 0.05);
+        ctx.lineTo(ox + px * 0.04, oy - px * 0.04);
+        ctx.stroke();
+        ctx.fillStyle = rgba(miasma > 0.55 ? colors.accent : PALETTE.moonLavender, 0.46 * clarity);
+        ctx.beginPath();
+        ctx.arc(ox - px * 0.03, oy - px * 0.055, px * 0.026, 0, Math.PI * 2);
+        ctx.arc(ox + px * 0.04, oy - px * 0.045, px * 0.022, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (biome === 5) {
+      // Cinder Orchard: warm crimson & cider-gold fallen orchard leaves
+      const petalCol = miasma > 0.5 ? colors.accent : '#d9573b';
+      const goldCol = miasma > 0.5 ? colors.foliage : PALETTE.autumnGold;
+      ctx.fillStyle = rgba(petalCol, 0.42 * clarity);
       ctx.beginPath();
-      ctx.arc(x + px * (0.22 + r1 * 0.55), y + px * (0.28 + r2 * 0.45), px * 0.05, 0, Math.PI * 2);
+      ctx.ellipse(ox, oy, px * 0.06, px * 0.034, r1 * 3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = rgba(goldCol, 0.34 * clarity);
+      ctx.beginPath();
+      ctx.ellipse(ox - px * 0.08, oy + px * 0.06, px * 0.048, px * 0.028, r2 * 2, 0, Math.PI * 2);
       ctx.fill();
     }
   }
@@ -680,17 +873,24 @@ export class ChunkTerrainCache {
           const bBL = sampleBiome(tx, ty + 1);
           const bBR = sampleBiome(tx + 1, ty + 1);
           if (bTL !== bTR || bTL !== bBL || bTL !== bBR) {
-            // Paint a soft feathered overlap dot at the junction corner so biome edges feel painterly
+            // Paint a soft feathered overlap dot at the junction corner using smoothed 4-tile miasma
             const dominant = Math.max(bTL, bTR, bBL, bBR);
+            const avgMiasma = smoothstep(
+              (sampleMiasma(tx, ty) +
+                sampleMiasma(tx + 1, ty) +
+                sampleMiasma(tx, ty + 1) +
+                sampleMiasma(tx + 1, ty + 1)) *
+                0.25,
+            );
             const domColors = getTerrainColors(
               TerrainId.PINE_MOSS,
               dominant,
               mood,
-              sampleMiasma(tx, ty),
+              avgMiasma,
             );
-            ctx.fillStyle = rgba(domColors.base, 0.34);
+            ctx.fillStyle = rgba(domColors.base, 0.24);
             ctx.beginPath();
-            ctx.arc(cx + half, cy + half, px * 0.36, 0, Math.PI * 2);
+            ctx.arc(cx + half, cy + half, px * 0.34, 0, Math.PI * 2);
             ctx.fill();
           }
         }

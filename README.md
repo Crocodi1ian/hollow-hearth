@@ -1,52 +1,102 @@
-# Hollow Hearth — Revision 2.0
+# Hollow Hearth — Revision 3.0
 
-A cozy-spooky Halloween farming, cabin life-sim, base-builder, and nighttime tower-defense game where you tend a crooked wooden cabin in an autumn forest valley, restore ancient glades, grow ghostly crops, build lantern defenses, and survive waves of nighttime monsters.
+**A cozy-spooky open-island Halloween township, farming, pet-companion, and mist-defense game** built from the ground up with TypeScript, HTML5 Canvas 2D, and procedural Web Audio — with **zero runtime dependencies**.
 
-Playable edge-to-edge as a zero-dependency standard Web App / Progressive Web App (PWA) across **Desktop**, **32:9 Super-Ultrawide OLED monitors (`5120×1440`)**, **Large 4K OLED TVs (`3840×2160`)**, **OLED Touchscreen Laptops** (hybrid touch + trackpad pinch/pan + mouse + keyboard), and **OLED Smartphones** (portrait & dedicated compact landscape, e.g. Pixel 11 Pro) — with offline support, automatic `localStorage` saving (lossless **v1 → v2 migration**), and **Portable Save Codes** to carry your homestead across devices.
+Begin at a warm, lantern-lit autumn Cabin nestled in the Whispering Pine Woods, surrounded by swirling **Ancient Island Miasma** and an endless moonlit sea. Push back the mist with Hearth Beacons, Lantern Spires, and six Biome Shrines; rescue quirky autumn villagers and welcome newcomers at the Old Ferry Pier; grow glowing crops, brew spiced remedies, befriend six magical pets starting with **Bramble the Black Cat**; and defend your growing coastal hamlet from nighttime rolling **Sea-Fog** until you light the **Grand Harbor Lighthouse**.
 
-## Play Anywhere (Including via Antigravity Remote Control)
+---
 
-Hollow Hearth is a 100% pure, standard web app with zero vendor lock-in:
+## Key Features (Revision 3.0)
 
-- **Play via Antigravity (Remote Control on Phone or Laptop):** With Antigravity **Remote Control** enabled on your home machine, run `npm run preview` (serves `http://localhost:4173` on loopback with `allowedHosts: true` configured in `vite.config.ts`) and open the forwarded `http://localhost:4173` preview directly in the **Antigravity Mobile App** or **`antigravity.google.com`** browser!
-- **Cross-Device Save Transfer:** Open **Settings → Portable Save Code** (`📋 Copy Code` / `📥 Load Code`) to move your homestead cleanly between your Windows Desktop, 4K OLED TV, touchscreen laptop, and phone (supports both v1 and v2 saves).
-- **Adaptive Multi-Device OLED Scaling (Zero Duplicated UI):**
-  - **32:9 Super-Ultrawide (`5120×1440`):** Single centered `19×15` valley with deep obsidian OLED wings and an ergonomic centered `1920px` HUD safe zone + radial-framed Title Screen.
-  - **Large 4K OLED TV (`3840×2160`):** Automatic `160%` 10-foot UI scaling (`Auto / 100% / 115% / 130% / 160% TV` in Settings), overscan-safe corner framing, `128px` terrain tiles, and smart `<= 8.5M px` / `<= 4096` buffer caps for smooth 120Hz.
-  - **Touchscreen Laptop (`>= 900px`):** Dynamic hybrid touch mode (`.is-touch-input` clears hover chips and reveals a 1-line item info ribbon), silky trackpad pinch-to-zoom (`Ctrl+Wheel`), and smooth 2-finger trackpad panning (toggleable in Settings).
-  - **OLED Smartphone Portrait & Compact Landscape (`412×915` / `915×412`):** Dedicated Compact Landscape tier (>72% unobstructed playfield, all 8 buildables in 1 compact row, 2-column horizontal Title Screen), 4-side `env(safe-area-inset-*)` punch-hole padding, `overscroll-behavior: none`, and `<= 2.25` coarse-pointer DPR capping for cool 120Hz OLED play.
+### 1. Procedural Open Halloween Island & Dual-Layer Fog
+- **Seeded Open-Island Worldgen (`64×64`, `80×80` default, or `96×96`):** Deterministic radial-continent generator with organic dual-grid rounded coastlines, sandy coves, natural clearing guarantees, and custom seed sharing on New Island creation.
+- **7 Distinct Halloween Biomes + Surrounding Animated Ocean:**
+  1. **Whispering Pine Woods** (starter sanctuary & Cabin clearing)
+  2. **Pumpkin Patch Hollow** (fertile autumn loam & gourd vines)
+  3. **Misty Saltmarsh** (peat bogs, reeds & Wisp Berries)
+  4. **Moonlit Graveyard** (mossy flagstones, Moonbloom & Spectral Dust)
+  5. **Cinder Orchard** (perennial Cinder Apples & spiced cider bluffs)
+  6. **Obsidian Crags** (basalt cliffs & Witchstone veins)
+  7. **Haunted Shoals** (coastal sands, Sea Salt, Old Ferry Pier & Sunken Lighthouse Cape)
+- **Two-Layer Fog Field:**
+  - **Layer 1 — Reclaimable Ancient Island Miasma:** Shrouds the wild island in desaturated twilight mist with mystical glowing Shrine beacons peeking through. Permanently pushed back by Cabin Hearth upgrades (Tiers 1–4), Hearth Beacons, Lantern Spires, and 6 Biome Shrines, revealing lush storybook autumn ground.
+  - **Layer 2 — Nighttime Rolling Sea-Fog:** Creeps off the ocean at dusk onto beaches and unreclaimed wilds carrying Halloween fog-beasts (*Fog Wisp, Briar Stalker, Bog Wraith, Saltbone Raider, Cinder Imp, Dread Lantern, Brine Herald*, and *Lantern Leviathan*), and recedes into morning dew at dawn.
+- **Grand Harbor Lighthouse Finale & Endless Modes:** Reclaim the island and light the Grand Harbor Lighthouse to banish Ancient Miasma forever, then continue in **Peaceful Eternal Autumn** or opt into voluntary **Coastal Fog Raids** and **All Hallows' Lantern Festivals**.
 
-## Features (Revision 2.0)
+### 2. Cozy Township Life-Sim & Pet Companions
+- **8 Simple Halloween Town Jobs:** *Woodcutter, Pumpkin Farmer, Stone Mason, Tinker & Carpenter, Apothecary, Lanternsmith, Night Watch Constable,* and *Baker & Innkeeper* — each paired with a dedicated workplace building, trait affinities, and visual attire.
+- **24 Buildable Structures:** Organized across **Homes**, **Workplaces**, **Defense & Light**, and **Cozy Decor** (including Cottage, Manor, Lumber Mill, Farmstead Shed, Mason's Yard, Tinker's Shed, Apothecary Hut, Lantern Workshop, Watchpost, Hearth Bakery, Hearth Beacon, Lantern Spire, Candle Turret, Scarecrow Cannon, Runed Salt Wall, Warding Bell, Cobble Path, Lantern Post, Pumpkin Bench, and more).
+- **Living Villagers with Circadian Schedules & Relationships:**
+  - 6-block daily routine (*Dawn Wake → Morning Work → Midday Break → Afternoon Work → Dusk Gather → Night Rest / Night Watch*).
+  - **5-Heart Player Bonds** (Chat, Gift favorite items, Cozy Favors) + **Villager↔Villager Friendships** that brighten town morale and unlock **Lantern Nights**.
+  - **Zero-Tedium Automation:** Tinkers automatically construct blueprints 2× faster and auto-repair battered structures every Dawn & Dusk; Farmers tend nearby plots; Lanternsmiths fuel Beacons to Overbright; Bakers lift town morale.
+- **6 Crops & 6 Hearth/Apothecary Recipes:** *Cinder Pumpkin, Wisp Berry, Bone Turnip, Moonbloom, Cinder Apple* (perennial), and *Salt Lavender*, crafted into *Pumpkin Spice Cider, Ghostberry Jam, Warding Incense, Bog-Peat Hearth Oil, Ward Crystal,* and *All Hallows' Feast*.
+- **6 Adoptable Magical Companions (1★–5★ Affection):** Start with **Bramble the Black Cat** (`🐈‍⬛`, Dawn seed gifts + Cabin Hearth warmth), and rescue/adopt **Poe the Velvet Raven** (mist Shrine scout), **Pip the Moss-Backed Toad** (morning crop watering), **Wisp the Spectral Hound Pup** (wave alerts + enemy slow/stealth reveal), **Ember the Autumn Pumpkin Fox** (moving warmth aura + foraging), and **Pipistrelle the Velvet Moon Bat** (night tower range boost).
 
-- **Expansive `19×15` Autumn Valley (~3.5× Playable Area):** Explore 4 distinct micro-biomes — the sunny **Homestead Core**, surrounding **Autumn Meadow**, the sunlit southern **Fertile Glade** (`+25%` double-harvest chance & `+2✨` bonus Embers), and the outer **Deep Woods** — with smooth damped `Camera2D` pan/zoom, an interactive **Minimap**, and clickable off-screen threat indicators.
-- **4 Discoverable & Restorable Quadrant Landmarks:**
-  - **Forgotten Wishing Well (NW):** Free daily blessing (`0⚡`) restores `+4⚡` Energy and waters up to 4 dry crops.
-  - **Ancient Runed Waystone (NE):** Permanent spectral light, `+15%` range to nearby towers, and `+10%` global Ember drops.
-  - **Wild Berry Thicket (SW):** Free daily harvest (`0⚡`) for `+1 Ghostberry`, `+8✨`, and a 50% chance of a bonus seed.
-  - **Hollow Hearth Stump (SE):** Reduces Dawn warmth decay by 6 and grants `+4🪵 +2🪨` every Dawn.
-- **Zero-Friction Guided Onboarding:** Calm auto-paused Day 1 *Guided Prep* with diegetic world pointers, instant Day 1 ripe pumpkin harvest, Bramble porch petting, North-only triumphant Night 1 wave, 1-click Skip, and Settings replay (automatically bypassed for migrated veteran saves).
-- **Comfortable Dual-Platform UI:**
-  - **Desktop:** Edge-to-edge fullscreen canvas, floating translucent glass pods, non-blocking Right Side-Drawer (Cabin, Field Guide, Settings, Inspector), all 8 buildables visible at once (`1–8` badges), rich hover tooltips, live World Cursor Action Chips, Pantry popover, and hold-drag paint-tend farming.
-  - **Mobile:** Edge-to-edge fullscreen canvas, conflict-free 1-finger inertial pan & 2-finger pinch zoom, collapsible Mini-Radar, and an all-8-visible `4×2` Build grid with a crisp selected-item stat ribbon.
-- **Cabin Life-Sim & Hearth Care:** Stoke the hearth to keep Warmth *Toasty* (widens light, speeds towers, boosts double harvests, and empowers **Hearth Sparks** with bonus splash damage!), upgrade your cabin through 4 visual tiers (*Drafty Shanty* → *Lantern Cottage* → *Witchwood Manor* → *Hearth Sanctuary*), brew cozy kitchen treats (*Pumpkin Spice Cider*, *Ghostberry Jam*, *Warding Incense*), and pet **Bramble the Black Cat** on the porch (who gifts a daily bonus seed at Cabin Tier 2+).
-- **Zero-Energy Cozy Farming:** Clear logs, boulders, and brambles to expand your clearing, then till, plant, water, and harvest 4 Halloween crops (*Cinder Pumpkin*, *Wisp Berry*, *Bone Turnip*, and *Moonbloom*). Planting, watering, harvesting, landmark blessings, and petting Bramble all cost `0⚡` Energy.
-- **Tactical Night Defense & Wave Forecasting:** Plan ahead with *Thronefall*-style **Daytime Wave Forecasts** and glowing live flow-field lane trails. Build *Briar Fences* (upgradeable to Spiked Iron), *Hearth Torches*, *Scarecrows*, and 5 upgradeable Halloween towers (*Candle Turret*, *Jack-o'-Cannon*, *Bramble Snare*, *Lantern Spire*, and *Salt-Bell Ward*) with selectable targeting priorities (`Closest`, `Strongest`, `Fastest`), binary-heap cached pathfinding, and **Endless Moon Modifiers** (*Harvest Moon* & *Blood Moon*) past Night 10.
-- **Rich Lighting & Spatial Procedural Web Audio:** Adaptive `desktop-rich` / `mobile-crisp` rendering with offscreen terrain caching, frustum culling, dynamic Day → Dusk → Night → Dawn lightmaps, directional cabin window spills, drifting forest mist, and zero-dependency Web Audio with stereo spatial panning, fireplace hearth crackle, and independent Music/SFX volume sliders.
+### 3. Multi-OLED Viewport Scaling, PWA & Lossless Saves
+- **5 Adaptive Multi-OLED Profiles:** Automatically scales HUD density, typography, touch hit-targets (`≥ 48px`), safe-area insets, and camera zoom across **Desktop / Ultrawide**, **32:9 Super-Ultrawide** (centered HUD safe rail), **4K OLED TV (`160%` 10-foot UI + full Gamepad D-pad focus)**, **Hybrid Touch Laptop (`700ms` touch hysteresis)**, **Mobile Portrait**, and **Mobile Compact Landscape** (`≤ 500px` height).
+- **Offline PWA + Antigravity Remote Control Ready:** Ships with `public/manifest.webmanifest` and `public/sw.js` for installable offline play, plus full keyboard/gamepad/pointer responsiveness.
+- **Lossless Save Migration & Portable Save Codes:**
+  - Automatically migrates legacy **v1** and **v2** saves cleanly into **Rev 3.0** (`v1 → v2 → v3`) via IndexedDB + `localStorage` fallback.
+  - Export/import compact **`HH3.`** compressed seed+delta Portable Save Codes anytime in Settings.
 
-## Desktop Controls & Hotkeys
+---
 
-- **Camera:** `WASD` / Arrow Keys, Right-Drag, Middle-Drag, or `Space` + Left-Drag to pan · Mouse Wheel / `+` / `-` to zoom · `H` / `Home` to recenter on Cabin · Click/drag **Minimap** (`M` to toggle)
-- **Modes & Quick-Select:** `T` Tend / Spark · `B` Build · `Tab` toggle mode · `1–4` Seeds (Day Tend) · `1–8` Structures (Build) · Hold Left-Drag across crops to paint-tend
-- **Drawers & Inspector:** `C` Cabin Hearth · `G` Field Guide · `U` Upgrade / Restore / Claim · `R` Cycle Tower Targeting · `Delete` / `Backspace` Salvage · `Right-Click` / `Esc` Cancel or Close
-- **Time & Combat:** `Space` Pause / Resume Day or Night · `N` Ring Dusk Bell (Start Night) · `F` Toggle Night `1x` / `2x` Speed
+## 10-Layer Modular Architecture
 
-## Local Development
+Hollow Hearth Rev 3.0 enforces strict one-way layering with **zero DOM, Canvas, or `Math.random()` inside the deterministic simulation kernel** (`core`, `content`, `world`, `sim`):
+
+```text
+src/
+├── core/          # Deterministic Mulberry32 PRNG, 60 Hz fixed clock, spatial hash, typed EventBus, commands, schema validator
+├── content/       # Frozen, schema-validated data registries (biomes, resources, crops, recipes, buildings, jobs, villagers, pets, enemies, shrines, progression) + mod/patch loader
+├── world/         # Seeded value/simplex noise, procedural open-island generator, dual-grid autotile masks, 2-layer fog field, BFS flow-field, villager A*
+├── sim/           # Headless deterministic 60 Hz simulation engine & 14 focused systems (time, fog, farming, building, economy, villager, schedule, relationship, pet, combat, wave, onboarding, progression)
+├── persistence/   # Versioned schemas, compressed HH3. seed+delta codec, lossless v1→v2→v3 migrator, serialized SaveManager
+├── platform/      # Web/IndexedDB adapter, unified Mouse/Touch/Trackpad/Keyboard/Gamepad InputManager, 5-profile Multi-OLED Viewport manager
+├── render/        # 16×16 LRU offscreen chunk terrain cache, organic multi-tile biome detailing, procedural sprite atlas, 2-layer fog + mystical shrine glow, lighting, 1024-slot particles, 4-mode minimap
+├── audio/         # Event-bus driven procedural Web Audio synth with stereo spatial panning & cozy/spooky dynamic ambience
+├── ui/            # Cozy glass HUD shell, top bar, categorized build dock, Town/Pets/Cabin/Inspector/Field Guide/Settings drawers, Title & New Island modal, modular CSS
+└── app/           # Bootstrap, 60 Hz accumulator GameController, PWA registration & entry point
+```
+
+**Runtime dependencies:** `0` (`vite`, `typescript`, and `vitest` are dev-only).
+
+---
+
+## Controls
+
+| Action | Mouse & Keyboard | Touch / Trackpad | Gamepad (4K TV / Deck) |
+| --- | --- | --- | --- |
+| **Interact / Gather / Till / Plant / Spark** | Left Click (drag to paint-tend plots) | Tap (hold-drag to paint-tend) | **A / Cross** (`Enter`) |
+| **Pan Camera** | `WASD` / Arrow Keys / Right-Drag / `Space`+Drag | 1-Finger Drag (inertial fling) / 2-Finger Trackpad Pan | **Left Stick** |
+| **Zoom Camera** | Mouse Wheel / `+` & `-` | 2-Finger Pinch / Trackpad Pinch | **Right Stick** or **LT / RT** |
+| **Reset Camera to Cabin** | `R` / `Home` / `0` | Tap Cabin / Minimap | **L3** |
+| **Build Dock / Place** | `B` (Right-Click / `Esc` to cancel) | Dock Tap | **X / Square** (**B / Circle** cancels) |
+| **Town / Pets / Cabin Drawers** | `T` (Town), `P` (Pets), `C` (Cabin) | Top/Dock Drawer Buttons | **Y** (Town), **RB** (Pets), **LB** (Cabin) |
+| **UI Focus Navigation** | Tab / Click | Tap | **D-Pad** + **A** to confirm |
+| **Field Guide / Settings / Minimap** | `G` / `H` / `?`, `O` / `,`, `M` | HUD Buttons | **Select** (Minimap) |
+| **Pause / Cycle Speed (1×/2×/3×)** | `Space` (Pause), `F` (Speed) | Top Bar Controls | **Start / Menu** (Pause) |
+| **Ring Dusk Bell (Start Night Early)** | `N` | Dusk Bell Button | **R3** |
+
+---
+
+## Development & Verification
 
 ```bash
+# Install dev dependencies (TypeScript, Vite, Vitest — zero runtime deps)
 npm install
-npm run dev      # Start local dev server
-npm test         # Run full Vitest suite (unit, v1->v2 migration, perf & 4-archetype Monte Carlo balance soak)
+
+# Run dev server with HMR
+npm run dev
+
+# Strict TypeScript check
 npm run typecheck
-npm run build    # Typecheck & build production bundle into dist/
-npm run preview  # Preview production build locally
+
+# Run full Vitest suite (architecture, registries, worldgen, sim, persistence/v1-v2-v3, platform, render/audio, UI, E2E & 20-day balance soak)
+npm test
+
+# Production build & preview
+npm run build
+npm run preview
 ```
