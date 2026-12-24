@@ -20,12 +20,12 @@ Begin at a warm, lantern-lit autumn Cabin nestled in the Whispering Pine Woods, 
   7. **Haunted Shoals** (coastal sands, Sea Salt, Old Ferry Pier & Sunken Lighthouse Cape)
 - **Two-Layer Fog Field:**
   - **Layer 1 — Reclaimable Ancient Island Miasma:** Shrouds the wild island in desaturated twilight mist with mystical glowing Shrine beacons peeking through. Permanently pushed back by Cabin Hearth upgrades (Tiers 1–4), Hearth Beacons, Lantern Spires, and 6 Biome Shrines, revealing lush storybook autumn ground.
-  - **Layer 2 — Nighttime Rolling Sea-Fog:** Creeps off the ocean at dusk onto beaches and unreclaimed wilds carrying Halloween fog-beasts (*Fog Wisp, Briar Stalker, Bog Wraith, Saltbone Raider, Cinder Imp, Dread Lantern, Brine Herald*, and *Lantern Leviathan*), and recedes into morning dew at dawn.
+  - **Layer 2 — Nighttime Rolling Sea-Fog:** Creeps off the ocean at dusk onto beaches and unreclaimed wilds carrying Halloween fog-beasts (*Fog Wisp, Briar Stalker, Bog Wraith, Saltbone Raider, Cinder Imp, Dread Lantern, Hollow Shambler,* and *Brine Leviathan Herald*), and recedes into morning dew at dawn.
 - **Grand Harbor Lighthouse Finale & Endless Modes:** Reclaim the island and light the Grand Harbor Lighthouse to banish Ancient Miasma forever, then continue in **Peaceful Eternal Autumn** or opt into voluntary **Coastal Fog Raids** and **All Hallows' Lantern Festivals**.
 
 ### 2. Cozy Township Life-Sim & Pet Companions
 - **8 Simple Halloween Town Jobs:** *Woodcutter, Pumpkin Farmer, Stone Mason, Tinker & Carpenter, Apothecary, Lanternsmith, Night Watch Constable,* and *Baker & Innkeeper* — each paired with a dedicated workplace building, trait affinities, and visual attire.
-- **24 Buildable Structures:** Organized across **Homes**, **Workplaces**, **Defense & Light**, and **Cozy Decor** (including Cottage, Manor, Lumber Mill, Farmstead Shed, Mason's Yard, Tinker's Shed, Apothecary Hut, Lantern Workshop, Watchpost, Hearth Bakery, Hearth Beacon, Lantern Spire, Candle Turret, Scarecrow Cannon, Runed Salt Wall, Warding Bell, Cobble Path, Lantern Post, Pumpkin Bench, and more).
+- **24 Buildable Structures:** Organized across **Homes**, **Workplaces**, **Defense & Light**, and **Cozy Decor** (including Cottage, Lantern Townhouse, Lumber Mill, Farmstead Shed, Mason's Yard, Tinker's Shed, Apothecary Hut, Lantern Workshop, Watchpost, Hearth Bakery, Hearth Beacon, Lantern Spire, Candle Turret, Jack-o'-Cannon, Briar / Iron Fence, Salt-Bell Ward, Cobble Path, Lantern Post, Carved Bench, and more).
 - **Living Villagers with Circadian Schedules & Relationships:**
   - 6-block daily routine (*Dawn Wake → Morning Work → Midday Break → Afternoon Work → Dusk Gather → Night Rest / Night Watch*).
   - **5-Heart Player Bonds** (Chat, Gift favorite items, Cozy Favors) + **Villager↔Villager Friendships** that brighten town morale and unlock **Lantern Nights**.
@@ -34,7 +34,7 @@ Begin at a warm, lantern-lit autumn Cabin nestled in the Whispering Pine Woods, 
 - **6 Adoptable Magical Companions (1★–5★ Affection):** Start with **Bramble the Black Cat** (`🐈‍⬛`, Dawn seed gifts + Cabin Hearth warmth), and rescue/adopt **Poe the Velvet Raven** (mist Shrine scout), **Pip the Moss-Backed Toad** (morning crop watering), **Wisp the Spectral Hound Pup** (wave alerts + enemy slow/stealth reveal), **Ember the Autumn Pumpkin Fox** (moving warmth aura + foraging), and **Pipistrelle the Velvet Moon Bat** (night tower range boost).
 
 ### 3. Multi-OLED Viewport Scaling, PWA & Lossless Saves
-- **5 Adaptive Multi-OLED Profiles:** Automatically scales HUD density, typography, touch hit-targets (`≥ 48px`), safe-area insets, and camera zoom across **Desktop / Ultrawide**, **32:9 Super-Ultrawide** (centered HUD safe rail), **4K OLED TV (`160%` 10-foot UI + full Gamepad D-pad focus)**, **Hybrid Touch Laptop (`700ms` touch hysteresis)**, **Mobile Portrait**, and **Mobile Compact Landscape** (`≤ 500px` height).
+- **5 Adaptive Multi-OLED Profiles:** Automatically scales HUD density, typography, touch hit-targets (`≥ 48px`), safe-area insets, and camera zoom across **Desktop / Ultrawide**, **32:9 Super-Ultrawide** (centered HUD safe rail), **4K OLED TV (`160%` 10-foot UI + full Gamepad D-pad focus)**, **Hybrid Touch Laptop (`700ms` touch hysteresis)**, **Mobile Portrait**, and **Mobile Compact Landscape** (`≤ 559px` height).
 - **Offline PWA + Antigravity Remote Control Ready:** Ships with `public/manifest.webmanifest` and `public/sw.js` for installable offline play, plus full keyboard/gamepad/pointer responsiveness.
 - **Lossless Save Migration & Portable Save Codes:**
   - Automatically migrates legacy **v1** and **v2** saves cleanly into **Rev 3.0** (`v1 → v2 → v3`) via IndexedDB + `localStorage` fallback.
@@ -48,10 +48,10 @@ Hollow Hearth Rev 3.0 enforces strict one-way layering with **zero DOM, Canvas, 
 
 ```text
 src/
-├── core/          # Deterministic Mulberry32 PRNG, 60 Hz fixed clock, spatial hash, typed EventBus, commands, schema validator
+├── core/          # Deterministic sfc32 PRNG, 60 Hz fixed clock, spatial hash, typed EventBus, commands, schema validator
 ├── content/       # Frozen, schema-validated data registries (biomes, resources, crops, recipes, buildings, jobs, villagers, pets, enemies, shrines, progression) + mod/patch loader
-├── world/         # Seeded value/simplex noise, procedural open-island generator, dual-grid autotile masks, 2-layer fog field, BFS flow-field, villager A*
-├── sim/           # Headless deterministic 60 Hz simulation engine & 14 focused systems (time, fog, farming, building, economy, villager, schedule, relationship, pet, combat, wave, onboarding, progression)
+├── world/         # Seeded value/simplex noise, procedural open-island generator, dual-grid autotile masks, 2-layer fog field, Dial's 32-bucket Dijkstra flow-field, villager A*
+├── sim/           # Headless deterministic 60 Hz simulation engine & 13 focused systems (time, fog, farming, building, economy, villager, schedule, relationship, pet, combat, wave, onboarding, progression)
 ├── persistence/   # Versioned schemas, compressed HH3. seed+delta codec, lossless v1→v2→v3 migrator, serialized SaveManager
 ├── platform/      # Web/IndexedDB adapter, unified Mouse/Touch/Trackpad/Keyboard/Gamepad InputManager, 5-profile Multi-OLED Viewport manager
 ├── render/        # 16×16 LRU offscreen chunk terrain cache, organic multi-tile biome detailing, procedural sprite atlas, 2-layer fog + mystical shrine glow, lighting, 1024-slot particles, 4-mode minimap
