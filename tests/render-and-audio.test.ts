@@ -321,6 +321,62 @@ describe('Rev 3.0 ChunkTerrainCache LRU Eviction & Max-2-Rebuild Budget', () => 
     mobileCache.prepareVisibleChunks(grid, cam.getViewport(), mood);
     expect((grid.chunkDirty[centerChunkIdx] & DIRTY_TERRAIN) === 0).toBe(true);
   });
+
+  it('re-bakes all visible (>2) and off-screen cached chunks across frames after a multi-chunk Miasma fogVersion change', () => {
+    const surfaceFactory: ChunkSurfaceFactory = (w, h) => ({
+      canvas: { width: w, height: h } as unknown as OffscreenSurface,
+      ctx: createMock2DContext() as unknown as OffscreenCtx2D,
+    });
+
+    const world64 = createFlatTestWorld(64, 64, 'MIASMA-REBAKE-TEST');
+    const grid = world64.grid;
+    const mood = computeTimeMood({
+      phase: 'day',
+      clockHour: 10,
+      moonModifier: 'none',
+      warmthTier: 'cozy',
+    });
+
+    const cache = new ChunkTerrainCache('desktop-rich', surfaceFactory);
+    const cam = new Camera2D(64, 64, 32, 32);
+    cam.resize(1280, 800, false);
+
+    // Pre-bake an off-screen corner chunk (cx=0, cy=0), then pan to center (covering 4+ chunks)
+    cam.setCenterImmediate(8, 8);
+    for (let i = 0; i < 4; i++) cache.prepareVisibleChunks(grid, cam.getViewport(), mood);
+
+    // Zoom out slightly at center so at least 6 chunks are visible simultaneously, bake them all
+    cam.setCenterImmediate(32, 32);
+    cam.zoomAtScreenPoint(0.5, 640, 400);
+    for (let i = 0; i < 10; i++) cache.prepareVisibleChunks(grid, cam.getViewport(), mood);
+    expect(cache.getLastFrameRebuiltCount()).toBe(0);
+
+    const beforeRebuilds = cache.getTotalRebuilds();
+
+    // Clear Miasma across ALL 16 chunks (e.g. Grand Lighthouse) without touching DIRTY_TERRAIN
+    grid.islandMiasma.fill(0);
+    grid.chunkDirty.fill(0);
+    grid.fogVersion += 1;
+
+    // Frame 1 hits the 2-rebuild cap; subsequent frames must keep baking chunks 3+ until all visible chunks update!
+    cache.prepareVisibleChunks(grid, cam.getViewport(), mood);
+    expect(cache.getLastFrameRebuiltCount()).toBe(MAX_CHUNK_REBUILDS_PER_FRAME);
+
+    let frame2AndBeyond = 0;
+    for (let i = 0; i < 10; i++) {
+      cache.prepareVisibleChunks(grid, cam.getViewport(), mood);
+      frame2AndBeyond += cache.getLastFrameRebuiltCount();
+    }
+    expect(frame2AndBeyond).toBeGreaterThanOrEqual(4);
+    expect(cache.getTotalRebuilds() - beforeRebuilds).toBeGreaterThanOrEqual(6);
+
+    // Now pan back to the off-screen chunk (0,0) — it must ALSO detect stale lastCheckedFogVersion and re-bake!
+    const prePanBackRebuilds = cache.getTotalRebuilds();
+    cam.setCenterImmediate(8, 8);
+    cam.zoomAtScreenPoint(2.0, 640, 400);
+    cache.prepareVisibleChunks(grid, cam.getViewport(), mood);
+    expect(cache.getTotalRebuilds()).toBeGreaterThan(prePanBackRebuilds);
+  });
 });
 
 describe('Rev 3.0 Build-Ghost Zero-Pathfinding Invariant & Renderer Pipeline', () => {
@@ -358,6 +414,21 @@ describe('Rev 3.0 Build-Ghost Zero-Pathfinding Invariant & Renderer Pipeline', (
     const okRes = evaluateBuildGhostFootprint(snapshot, DEFAULT_CONTENT, 'candle_turret', openTx, openTy);
     expect(okRes.valid).toBe(true);
     expect(okRes.combatRange).toBeGreaterThan(0);
+
+    // cobble_path ghost rejects tiles occupied by planted crops (matching buildingSystem.placeBuilding)
+    const starterCrop = Array.from(snapshot.crops.values())[0];
+    expect(starterCrop).toBeDefined();
+    const pathOnCrop = evaluateBuildGhostFootprint(
+      snapshot,
+      DEFAULT_CONTENT,
+      'cobble_path',
+      starterCrop.tx,
+      starterCrop.ty,
+    );
+    expect(pathOnCrop.valid).toBe(false);
+    expect(pathOnCrop.reason).toBe('occupied');
+    const pathOnOpen = evaluateBuildGhostFootprint(snapshot, DEFAULT_CONTENT, 'cobble_path', openTx, openTy);
+    expect(pathOnOpen.valid).toBe(true);
 
     // Hearth Beacon can daisy-chain into Miasma within 3.5 tiles of reclaimed edge, while Candle Turret cannot
     const edgeTx = Math.floor(snapshot.cabinCenterX) + 12;

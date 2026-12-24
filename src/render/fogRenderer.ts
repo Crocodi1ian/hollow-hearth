@@ -266,10 +266,12 @@ export class FogRenderer {
         );
 
         // Two counter-drifting seamless wisp layers masked STRICTLY inside fog density!
+        // originX/Y already move with the world origin on screen, so + originX/Y keeps wisps world-locked.
         cctx.globalCompositeOperation = 'source-atop';
         const driftScale = reducedMotion ? 0 : 1;
-        const drift1X = ((timeSec * 8.5 * driftScale - originX * sxScale) % WISP_PATTERN_SIZE);
-        const drift1Y = ((timeSec * 4.2 * driftScale - originY * syScale) % WISP_PATTERN_SIZE);
+        const wrapPattern = (v: number): number => ((v % WISP_PATTERN_SIZE) + WISP_PATTERN_SIZE) % WISP_PATTERN_SIZE;
+        const drift1X = wrapPattern(timeSec * 8.5 * driftScale + originX * sxScale);
+        const drift1Y = wrapPattern(timeSec * 4.2 * driftScale + originY * syScale);
         cctx.save();
         cctx.globalAlpha = 0.45;
         cctx.translate(drift1X, drift1Y);
@@ -277,8 +279,8 @@ export class FogRenderer {
         cctx.fillRect(-WISP_PATTERN_SIZE, -WISP_PATTERN_SIZE, this.compW + WISP_PATTERN_SIZE * 2, this.compH + WISP_PATTERN_SIZE * 2);
         cctx.restore();
 
-        const drift2X = ((-timeSec * 6.0 * driftScale - originX * sxScale) % WISP_PATTERN_SIZE);
-        const drift2Y = ((timeSec * 5.4 * driftScale - originY * syScale) % WISP_PATTERN_SIZE);
+        const drift2X = wrapPattern(-timeSec * 6.0 * driftScale + originX * sxScale);
+        const drift2Y = wrapPattern(timeSec * 5.4 * driftScale + originY * syScale);
         cctx.save();
         cctx.globalAlpha = 0.3;
         cctx.translate(drift2X, drift2Y);

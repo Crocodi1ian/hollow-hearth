@@ -58,6 +58,7 @@ export function evaluateBuildGhostFootprint(
           grid.buildingAt[idx] !== 0 ||
           grid.obstacleAt[idx] !== 0 ||
           grid.shrineAt[idx] !== 0 ||
+          grid.cropAt[idx] !== 0 ||
           (grid.tileFlags[idx] & (TILE_FLAG_PATH | TILE_FLAG_PATH_TIER2)) !== 0
         ) {
           return { valid: false, reason: 'occupied', fogRadius, combatRange, width: bw, height: bh };

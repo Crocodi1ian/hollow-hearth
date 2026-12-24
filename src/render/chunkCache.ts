@@ -39,6 +39,7 @@ interface CachedChunkEntry {
   lastUsedFrame: number;
   builtMoodKey: string;
   builtMiasmaSig: number;
+  lastCheckedFogVersion: number;
   dirty: boolean;
 }
 
@@ -119,7 +120,6 @@ export class ChunkTerrainCache {
   private chunksY = 0;
 
   private frameCounter = 0;
-  private lastFogVersion = -1;
   private lastFrameRebuiltCount = 0;
   private totalRebuilds = 0;
 
@@ -202,7 +202,6 @@ export class ChunkTerrainCache {
 
   public clear(): void {
     this.entries.clear();
-    this.lastFogVersion = -1;
   }
 
   /**
@@ -226,10 +225,6 @@ export class ChunkTerrainCache {
     }
 
     const moodKey = getMoodBucketKey(mood);
-    const fogChanged = grid.fogVersion !== this.lastFogVersion;
-    if (fogChanged) {
-      this.lastFogVersion = grid.fogVersion;
-    }
 
     const minCx = Math.max(0, Math.floor(viewport.minCol / CHUNK_SIZE));
     const maxCx = Math.min(grid.chunksX - 1, Math.floor(viewport.maxCol / CHUNK_SIZE));
@@ -263,13 +258,15 @@ export class ChunkTerrainCache {
       } else {
         entry.lastUsedFrame = this.frameCounter;
         const gridMarkedDirty = (grid.chunkDirty[cand.chunkIdx] & DIRTY_TERRAIN) !== 0;
-        if (entry.dirty || gridMarkedDirty || entry.builtMoodKey !== moodKey) {
-          needsRebuild = true;
-        } else if (fogChanged) {
+        if (entry.lastCheckedFogVersion !== grid.fogVersion) {
           const nextSig = computeChunkMiasmaSignature(grid, cand.cx, cand.cy);
           if (nextSig !== entry.builtMiasmaSig) {
-            needsRebuild = true;
+            entry.dirty = true;
           }
+          entry.lastCheckedFogVersion = grid.fogVersion;
+        }
+        if (entry.dirty || gridMarkedDirty || entry.builtMoodKey !== moodKey) {
+          needsRebuild = true;
         }
       }
 
@@ -287,6 +284,7 @@ export class ChunkTerrainCache {
               lastUsedFrame: this.frameCounter,
               builtMoodKey: '',
               builtMiasmaSig: 0,
+              lastCheckedFogVersion: -1,
               dirty: true,
             };
             this.entries.set(cand.chunkIdx, entry);
@@ -481,6 +479,7 @@ export class ChunkTerrainCache {
     entry.dirty = false;
     entry.builtMoodKey = moodKey;
     entry.builtMiasmaSig = computeChunkMiasmaSignature(grid, entry.cx, entry.cy);
+    entry.lastCheckedFogVersion = grid.fogVersion;
     // Clear terrain dirty bit once baked
     grid.chunkDirty[entry.chunkIdx] &= ~DIRTY_TERRAIN;
   }
