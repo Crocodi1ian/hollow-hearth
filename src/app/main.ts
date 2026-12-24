@@ -15,11 +15,16 @@ async function launch(): Promise<void> {
     'serviceWorker' in navigator &&
     (window.isSecureContext || window.location.hostname === 'localhost')
   ) {
-    window.addEventListener('load', () => {
+    const registerSw = (): void => {
       void navigator.serviceWorker.register('./sw.js').catch(() => {
         // Offline cache registration is progressive enhancement
       });
-    });
+    };
+    if (document.readyState === 'complete') {
+      registerSw();
+    } else {
+      window.addEventListener('load', registerSw, { once: true });
+    }
   }
 }
 

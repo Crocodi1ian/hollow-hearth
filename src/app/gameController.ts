@@ -67,6 +67,9 @@ export interface HollowHearthDebugApi {
     };
   };
   getEngine(): SimulationEngine;
+  getState(): SimState;
+  getViewModel(): ReturnType<SimulationEngine['getUiViewModel']>;
+  getPerf(): ReturnType<GameRenderer['getPerfStats']>;
   getUiStore(): UiStore;
   getRenderer(): GameRenderer;
   getViewportProfile(): ViewportProfile;
@@ -113,7 +116,8 @@ const FAILURE_TOASTS: Partial<Record<ActionReason, string>> = {
   cooldown: 'Hearth Spark is still recharging!',
   already_done_today: 'Already tended today — check back tomorrow morning!',
   shrine_locked: 'Clear the Ancient Miasma closer to reach this Shrine.',
-  lighthouse_requirements_unmet: 'Cleanse all 6 Biome Shrines & reach 90% reclaimed to light the Lighthouse!',
+  lighthouse_requirements_unmet:
+    'Reclaim Sunken Lighthouse Cape and either cleanse all 6 Shrines or reach 80% reclaimed!',
   no_beds: 'No open cottage beds — build or upgrade a Cottage first!',
   no_workplace_slot: 'All job slots at that workplace are filled.',
   max_level: 'Already upgraded to maximum level!',
@@ -161,7 +165,8 @@ export class GameController {
   private prefs: UserPrefs;
   private viewportProfile: ViewportProfile;
   private hasSavedGame: boolean;
-  private readonly migratedFrom?: 1 | 2;
+  private pendingMigrationNotice?: 1 | 2;
+  private autoPausedUntilFirstAction = false;
 
   private readonly store: UiStore;
   private readonly soundEngine: SoundEngine;
@@ -175,7 +180,10 @@ export class GameController {
   private lastFrameMs = 0;
   private disposed = false;
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
+  private saveChain: Promise<void> = Promise.resolve();
+  private saveEpoch = 0;
   private lastDraggedTileKey = '';
+  private lastDragAtMs = 0;
   private lastViewportUnsub: (() => void) | null = null;
   private lastStoreUnsub: (() => void) | null = null;
 
@@ -214,7 +222,8 @@ export class GameController {
     this.saveManager = deps.saveManager;
     this.engine = deps.initialEngine;
     this.hasSavedGame = deps.hasSavedGame;
-    this.migratedFrom = deps.migratedFrom;
+    this.pendingMigrationNotice = deps.migratedFrom;
+    this.syncAutoPauseForEngine();
     this.createEngineForNewGame = deps.createEngineForNewGame;
     this.createEngineFromState = deps.createEngineFromState;
 
@@ -309,13 +318,10 @@ export class GameController {
 
   dispose(): void {
     this.disposed = true;
+    this.cancelPendingSave(true);
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
-    }
-    if (this.saveTimer !== null) {
-      clearTimeout(this.saveTimer);
-      this.saveTimer = null;
     }
     this.lastViewportUnsub?.();
     this.lastViewportUnsub = null;
@@ -377,6 +383,9 @@ export class GameController {
         };
       },
       getEngine: () => this.engine,
+      getState: () => this.engine.getState(),
+      getViewModel: () => this.engine.getUiViewModel(),
+      getPerf: () => this.renderer.getPerfStats(),
       getUiStore: () => this.store,
       getRenderer: () => this.renderer,
       getViewportProfile: () => this.viewportProfile,
@@ -618,7 +627,20 @@ export class GameController {
   }
 
   private dispatchCommand(cmd: GameCommand): CommandResult {
+    if (cmd.type === 'SET_TIME_CONTROL' && cmd.paused !== undefined) {
+      this.autoPausedUntilFirstAction = false;
+    }
+
     const res = this.engine.dispatch(cmd);
+    if (res.ok && this.autoPausedUntilFirstAction && this.isFirstWorldActionCommand(cmd)) {
+      this.autoPausedUntilFirstAction = false;
+      const st = this.engine.getState();
+      if (st.paused) {
+        st.paused = false;
+        st.uiRevision++;
+      }
+    }
+
     this.drainAndRouteEvents();
 
     if (!res.ok) {
@@ -632,12 +654,38 @@ export class GameController {
     return res;
   }
 
+  private syncAutoPauseForEngine(): void {
+    const st = this.engine.getState();
+    this.autoPausedUntilFirstAction = st.paused && st.day === 1;
+  }
+
+  private isFirstWorldActionCommand(cmd: GameCommand): boolean {
+    switch (cmd.type) {
+      case 'TEND_TILE':
+      case 'CLEAR_OBSTACLE':
+      case 'PLACE_BUILDING':
+      case 'PET_COMPANION':
+      case 'TREAT_COMPANION':
+      case 'ADOPT_PET':
+      case 'CLEANSE_SHRINE':
+      case 'USE_SHRINE_BLESSING':
+      case 'STOKE_HEARTH':
+      case 'CHAT_VILLAGER':
+      case 'GIFT_VILLAGER':
+        return true;
+      default:
+        return false;
+    }
+  }
+
   private handleContinueSave(): void {
     this.store.setTitleVisible(false);
     this.store.setNewIslandModalOpen(false);
-    if (this.migratedFrom) {
+    if (this.pendingMigrationNotice) {
+      const fromVer = this.pendingMigrationNotice;
+      this.pendingMigrationNotice = undefined;
       this.hudShell.showToast(
-        `✨ Migrated your Rev ${this.migratedFrom}.0 Homestead cleanly into Hollow Hearth Rev 3.0!`,
+        `✨ Migrated your Rev ${fromVer}.0 Homestead cleanly into Hollow Hearth Rev 3.0!`,
         'good',
       );
     }
@@ -645,7 +693,10 @@ export class GameController {
   }
 
   private handleNewIsland(options: NewGameOptions): void {
+    this.cancelPendingSave(true);
+    this.pendingMigrationNotice = undefined;
     this.engine = this.createEngineForNewGame(options);
+    this.syncAutoPauseForEngine();
     this.timestep.reset();
     this.store.setNewIslandModalOpen(false);
     this.store.setTitleVisible(false);
@@ -670,7 +721,10 @@ export class GameController {
     const imported = await this.saveManager.importCode(rawCode);
     if (!imported) return false;
 
+    this.cancelPendingSave(true);
+    this.pendingMigrationNotice = undefined;
     this.engine = this.createEngineFromState(imported.state);
+    this.syncAutoPauseForEngine();
     this.timestep.reset();
     this.store.setTitleVisible(false);
     this.store.setNewIslandModalOpen(false);
@@ -691,7 +745,17 @@ export class GameController {
   }
 
   private async handleResetSave(): Promise<void> {
-    await this.saveManager.clearActive();
+    this.cancelPendingSave(true);
+    const epoch = this.saveEpoch;
+    this.pendingMigrationNotice = undefined;
+
+    await (this.saveChain = this.saveChain.then(async () => {
+      if (this.disposed || epoch !== this.saveEpoch) return;
+      await this.saveManager.clearActive();
+    }));
+
+    if (this.disposed || epoch !== this.saveEpoch) return;
+
     this.hasSavedGame = false;
     this.engine = this.createEngineForNewGame({
       seed: 'AUTUMN-COVE-303',
@@ -700,6 +764,7 @@ export class GameController {
       peacefulMode: false,
       startPreset: 'lone_cabin',
     });
+    this.syncAutoPauseForEngine();
     this.timestep.reset();
     this.store.closeDrawers();
     this.store.setTitleVisible(true);
@@ -762,6 +827,7 @@ export class GameController {
   }
 
   private handleTapWorld(clientX: number, clientY: number, _isTouch: boolean): void {
+    this.lastDraggedTileKey = '';
     if (this.store.isBlockingDrawerOpen()) return;
     const state = this.engine.getState();
     if (state.phase === 'dawn_summary') return;
@@ -795,8 +861,11 @@ export class GameController {
       return;
     }
 
-    // 3. Night combat priority: collect drops + cast Hearth Spark!
-    if (state.phase === 'night' && !state.peacefulMode) {
+    // 3. Night combat priority (including post-Lighthouse voluntary Coastal Raids in Peaceful Mode!)
+    if (
+      state.phase === 'night' &&
+      (!state.peacefulMode || state.enemies.size > 0 || state.waveQueue.length > 0)
+    ) {
       const dropRes = this.engine.dispatch({ type: 'COLLECT_DROPS', wx, wy, radius: 3.0 });
       if (dropRes.ok) {
         this.drainAndRouteEvents();
@@ -912,6 +981,12 @@ export class GameController {
     const { wx, wy, tx, ty } = this.screenToWorld(clientX, clientY);
     if (!state.world.inBounds(tx, ty)) return;
 
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (nowMs - this.lastDragAtMs > 150) {
+      this.lastDraggedTileKey = '';
+    }
+    this.lastDragAtMs = nowMs;
+
     const tileKey = `${tx},${ty}`;
     if (tileKey === this.lastDraggedTileKey) return;
     this.lastDraggedTileKey = tileKey;
@@ -923,7 +998,17 @@ export class GameController {
       ui.mode === 'build' &&
       (ui.selectedBuildId === 'cobble_path' || ui.selectedBuildId === 'briar_wall')
     ) {
-      this.engine.dispatch({ type: 'PLACE_BUILDING', defId: ui.selectedBuildId, tx, ty });
+      const res = this.engine.dispatch({
+        type: 'PLACE_BUILDING',
+        defId: ui.selectedBuildId,
+        tx,
+        ty,
+      });
+      if (res.ok && this.autoPausedUntilFirstAction && state.paused) {
+        this.autoPausedUntilFirstAction = false;
+        state.paused = false;
+        state.uiRevision++;
+      }
       this.drainAndRouteEvents();
       this.hudShell.syncViewModel(this.engine.getUiViewModel(), this.hasSavedGame);
       return;
@@ -936,10 +1021,16 @@ export class GameController {
     }
 
     const idx = state.world.tileIndex(tx, ty);
+    let acted = false;
     if (state.world.grid.obstacleAt[idx] !== 0) {
-      this.engine.dispatch({ type: 'CLEAR_OBSTACLE', tx, ty });
+      acted = this.engine.dispatch({ type: 'CLEAR_OBSTACLE', tx, ty }).ok;
     } else if (state.world.grid.buildingAt[idx] === 0 && state.world.grid.shrineAt[idx] === 0) {
-      this.engine.dispatch({ type: 'TEND_TILE', tx, ty, seedId: ui.selectedSeedId });
+      acted = this.engine.dispatch({ type: 'TEND_TILE', tx, ty, seedId: ui.selectedSeedId }).ok;
+    }
+    if (acted && this.autoPausedUntilFirstAction && state.paused) {
+      this.autoPausedUntilFirstAction = false;
+      state.paused = false;
+      state.uiRevision++;
     }
     this.drainAndRouteEvents();
     this.hudShell.syncViewModel(this.engine.getUiViewModel(), this.hasSavedGame);
@@ -1244,24 +1335,43 @@ export class GameController {
     }
   }
 
+  private cancelPendingSave(bumpEpoch: boolean): void {
+    if (this.saveTimer !== null) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    if (bumpEpoch) {
+      this.saveEpoch++;
+    }
+  }
+
   private scheduleSave(delayMs: number): void {
+    if (this.disposed) return;
     if (this.saveTimer !== null) {
       clearTimeout(this.saveTimer);
     }
+    const scheduledEpoch = this.saveEpoch;
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null;
-      void this.flushSaveNow();
+      if (!this.disposed && scheduledEpoch === this.saveEpoch) {
+        void this.flushSaveNow();
+      }
     }, delayMs);
   }
 
-  private async flushSaveNow(): Promise<void> {
-    if (this.saveTimer !== null) {
-      clearTimeout(this.saveTimer);
-      this.saveTimer = null;
-    }
-    const ok = await this.saveManager.saveActive(this.engine.getState());
-    if (ok) {
-      this.hasSavedGame = true;
-    }
+  private flushSaveNow(): Promise<void> {
+    if (this.disposed) return this.saveChain;
+    this.cancelPendingSave(false);
+    const epoch = this.saveEpoch;
+    const stateToSave = this.engine.getState();
+
+    this.saveChain = this.saveChain.then(async () => {
+      if (this.disposed || epoch !== this.saveEpoch) return;
+      const ok = await this.saveManager.saveActive(stateToSave);
+      if (ok && !this.disposed && epoch === this.saveEpoch) {
+        this.hasSavedGame = true;
+      }
+    });
+    return this.saveChain;
   }
 }
