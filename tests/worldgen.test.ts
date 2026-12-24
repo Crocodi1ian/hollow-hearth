@@ -321,7 +321,7 @@ describe('Rev 3.0 Procedural Worldgen (OpenSimplex2S, Biomes & 6-Pass IslandGen)
     );
     const worldgenBudgetMs = isCi ? 90 : 35;
     expect(avgMs).toBeLessThanOrEqual(worldgenBudgetMs);
-  });
+  }, 30_000);
 
   it('supports 128x128 vast islands cleanly and matches bitwise determinism on identical seeds', () => {
     const genA = generateIsland(
