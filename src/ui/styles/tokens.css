@@ -1,0 +1,148 @@
+:root {
+  --bg-void: #070510;
+  --bg-plum: #0e0b1a;
+  --bg-plum-elev: #1a142c;
+  --glass-bg: rgba(20, 15, 35, 0.86);
+  --glass-bg-strong: rgba(16, 12, 30, 0.95);
+  --panel-wood: linear-gradient(180deg, rgba(39, 28, 58, 0.97) 0%, rgba(19, 14, 33, 0.98) 100%);
+  --panel-card: rgba(34, 25, 54, 0.82);
+  --panel-card-deep: rgba(16, 12, 29, 0.86);
+  --border-amber: rgba(246, 183, 86, 0.3);
+  --border-amber-strong: rgba(246, 183, 86, 0.72);
+  --gold: #f6b756;
+  --gold-bright: #ffe09e;
+  --ember: #ff7b3b;
+  --mint: #76f7df;
+  --leaf: #88d498;
+  --lavender: #c9a7ff;
+  --danger: #ff6b6b;
+  --missing: #ff8a7a;
+  /* Warm parchment (never harsh #ffffff) for long OLED comfort */
+  --parchment: #f6ecde;
+  --parchment-dim: #c9b8a5;
+  --font-display: 'Georgia', 'Palatino Linotype', 'Book Antiqua', serif;
+  --font-ui: 'Segoe UI', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  /* Dynamic UI Scale (1.0 desktop/mobile, 1.1–1.3 QHD/32:9, 1.6 on 4K OLED TV) */
+  --ui-scale: 1;
+  /* Centered 1920px ergonomic safe-zone on 32:9 Super-Ultrawide (collapses to 12px on <=1920px) */
+  --hud-inset-x: max(12px, calc((100vw - 1920px) / 2));
+  --shadow-pod: 0 10px 28px rgba(4, 2, 10, 0.64), 0 0 0 1px rgba(246, 183, 86, 0.08);
+}
+
+/* 16:9 4K OLED TV overscan-safe corner framing */
+@media (min-width: 2200px) and (max-aspect-ratio: 2/1) {
+  :root {
+    --hud-inset-x: max(36px, calc((100vw - 3400px) / 2));
+  }
+}
+
+@media (min-width: 3200px) and (min-height: 1800px) and (max-aspect-ratio: 2/1) {
+  :root {
+    --ui-scale: 1.6;
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(246, 183, 86, 0.45) rgba(20, 15, 34, 0.75);
+}
+
+*::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+*::-webkit-scrollbar-track {
+  background: rgba(18, 13, 30, 0.72);
+  border-radius: 999px;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: rgba(246, 183, 86, 0.42);
+  border-radius: 999px;
+  border: 1px solid rgba(20, 15, 34, 0.65);
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: rgba(246, 183, 86, 0.68);
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+  overscroll-behavior: none;
+  background-color: var(--bg-void);
+  color: var(--parchment);
+  font-family: var(--font-ui);
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+#app {
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+  overscroll-behavior: none;
+  background: var(--bg-void);
+}
+
+button,
+select,
+input,
+textarea {
+  font-family: inherit;
+  color: inherit;
+}
+
+button {
+  border: none;
+  background: none;
+  padding: 0;
+  margin: 0;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--gold);
+  outline-offset: 2px;
+}
+
+button:disabled {
+  cursor: default;
+  opacity: 0.48;
+}
+
+.is-hidden {
+  display: none !important;
+}
+
+.hh-cost-ok {
+  color: var(--parchment);
+}
+
+.hh-cost-missing {
+  color: var(--missing);
+}
