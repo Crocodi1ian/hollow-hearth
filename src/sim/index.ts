@@ -18,7 +18,22 @@ import {
   setActiveLayer,
   stepCavern1Hz,
 } from './systems/cavernSystem.ts';
+import {
+  douseFire,
+  douseFireAt,
+  douseFireRadius,
+  igniteBrushfire,
+  isCropFireflyPollinated,
+  stepChemistry1Hz,
+  stepChemistry2Hz,
+  syncActiveFireIndices,
+} from './systems/chemistrySystem.ts';
 import { castHearthSpark, collectDropsNear, stepCombat } from './systems/combatSystem.ts';
+import {
+  acceptPeddlerOffer,
+  setActiveEventDebug,
+  stepEmergentEvents1Hz,
+} from './systems/emergentEventSystem.ts';
 import {
   collectWardEmitters,
   discoverNearbyShrines,
@@ -26,6 +41,17 @@ import {
   SHRINE_DISCOVERY_BASE_RADIUS,
   stepFog,
 } from './systems/fogSystem.ts';
+import {
+  leaveWildlifeOffering,
+  setSandboxRules,
+  terraformTile,
+} from './systems/sandboxSystem.ts';
+import {
+  checkVillagerWishes,
+  grantMoodlet,
+  learnRumorFromVillager,
+  stepSocialMemory1Hz,
+} from './systems/socialMemorySystem.ts';
 import {
   computeMoonModifierForDay,
   createTownSystems,
@@ -38,6 +64,7 @@ import {
   ringDuskBell,
   stepTime,
 } from './systems/timeSystem.ts';
+import { stepUtilityAi } from './systems/utilityAiSystem.ts';
 import { buildWaveForecast, startNightWave, triggerCoastalRaid } from './systems/waveSystem.ts';
 import {
   createInitialWeatherState,
@@ -64,6 +91,25 @@ export {
   stepFlora1Hz,
   stepWeather2Hz,
   stepWeatherFlash60Hz,
+  stepChemistry2Hz,
+  stepChemistry1Hz,
+  igniteBrushfire,
+  douseFire,
+  douseFireAt,
+  douseFireRadius,
+  syncActiveFireIndices,
+  isCropFireflyPollinated,
+  terraformTile,
+  setSandboxRules,
+  leaveWildlifeOffering,
+  stepUtilityAi,
+  stepSocialMemory1Hz,
+  grantMoodlet,
+  learnRumorFromVillager,
+  checkVillagerWishes,
+  stepEmergentEvents1Hz,
+  acceptPeddlerOffer,
+  setActiveEventDebug,
   spawnInitialWildlife,
   spookWildlifeNear,
   stepWildlife10Hz,
@@ -100,6 +146,13 @@ export type LivingSystemBundle = Pick<
   | 'dismissDawnSummary'
   | 'stepWeather2Hz'
   | 'setWeatherOverride'
+  | 'stepChemistry2Hz'
+  | 'stepChemistry1Hz'
+  | 'igniteBrushfire'
+  | 'douseFire'
+  | 'terraformTile'
+  | 'setSandboxRules'
+  | 'leaveWildlifeOffering'
   | 'stepWildlife10Hz'
   | 'stepFlora1Hz'
   | 'spookWildlifeNear'
@@ -119,6 +172,13 @@ export function createLivingSystems(): LivingSystemBundle {
     dismissDawnSummary,
     stepWeather2Hz,
     setWeatherOverride,
+    stepChemistry2Hz,
+    stepChemistry1Hz,
+    igniteBrushfire,
+    douseFire,
+    terraformTile,
+    setSandboxRules,
+    leaveWildlifeOffering,
     stepWildlife10Hz,
     stepFlora1Hz,
     spookWildlifeNear,
@@ -131,12 +191,20 @@ export function createLivingSystems(): LivingSystemBundle {
 }
 
 /**
- * Assembles the complete Rev 4.0 SimSystemBundle across all 16 simulation systems.
+ * Assembles the complete Rev 5.0 SimSystemBundle across all 21 simulation systems.
  */
 export function createFullSystemBundle(): SimSystemBundle {
   return {
     ...createTownSystems(),
     ...createLivingSystems(),
+    stepUtilityAi,
+    stepSocialMemory1Hz,
+    grantMoodlet,
+    learnRumorFromVillager,
+    checkVillagerWishes,
+    stepEmergentEvents1Hz,
+    acceptPeddlerOffer,
+    setActiveEventDebug,
     buildWaveForecast,
     startNightWave,
     stepCombat,
@@ -146,9 +214,9 @@ export function createFullSystemBundle(): SimSystemBundle {
 }
 
 /**
- * Wraps an initialized or restored Rev 4.0 SimState inside a primed SimulationEngine.
+ * Wraps an initialized or restored Rev 5.0 SimState inside a primed SimulationEngine.
  */
-export function createRev4EngineFromState(
+export function createRev5EngineFromState(
   state: SimState,
   content: ContentRegistries = DEFAULT_CONTENT,
 ): SimulationEngine {
@@ -156,7 +224,10 @@ export function createRev4EngineFromState(
   const bus = new SimulationEventBus();
   const engine = new SimulationEngine(state, content, systems, bus);
 
-  systems.stepFog(state, content, bus, 0.01, true);
+  if (state.tick === 0) {
+    systems.stepFog(state, content, bus, 0.01, true);
+    systems.stepChemistry2Hz(state, content, bus, engine.spatialHash, 0.01);
+  }
   recomputeCavernLightField(state, content);
   rebuildStaticLightCache(state, content);
   if (state.phase === 'day' && state.waveForecast === null) {
@@ -170,9 +241,9 @@ export function createRev4EngineFromState(
 }
 
 /**
- * Builds a complete deterministic Rev 4.0 headless SimulationEngine backed by `generatorVersion: 4`.
+ * Builds a complete deterministic Rev 5.0 headless SimulationEngine backed by `generatorVersion: 5`.
  */
-export function createRev4Engine(
+export function createRev5Engine(
   options: NewGameOptions,
   content: ContentRegistries = DEFAULT_CONTENT,
 ): SimulationEngine {
@@ -181,10 +252,26 @@ export function createRev4Engine(
       seed: options.seed,
       width: options.mapSize,
       height: options.mapSize,
-      generatorVersion: 4,
+      generatorVersion: 5,
     },
     content,
   );
   const state = createInitialSimState(world, content, options);
-  return createRev4EngineFromState(state, content);
+  return createRev5EngineFromState(state, content);
+}
+
+/** Backward-compatible Rev 4.0 alias delegating directly to the Rev 5.0 engine factory. */
+export function createRev4EngineFromState(
+  state: SimState,
+  content: ContentRegistries = DEFAULT_CONTENT,
+): SimulationEngine {
+  return createRev5EngineFromState(state, content);
+}
+
+/** Backward-compatible Rev 4.0 alias building a deterministic engine. */
+export function createRev4Engine(
+  options: NewGameOptions,
+  content: ContentRegistries = DEFAULT_CONTENT,
+): SimulationEngine {
+  return createRev5Engine(options, content);
 }

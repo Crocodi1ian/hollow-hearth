@@ -15,11 +15,13 @@ import {
 import { DEFAULT_CONTENT } from '../src/content/index.ts';
 import { SimulationEventBus, type SimEvent } from '../src/core/events.ts';
 import { PET_IDS, WILDLIFE_IDS } from '../src/core/types.ts';
-import type {
-  AudioPrefs,
-  IPlatformAdapter,
-  UserPrefs,
-  ViewportProfile,
+import {
+  DEFAULT_ACCESSIBILITY_PREFS,
+  type AudioPrefs,
+  type IPlatformAdapter,
+  type UserPrefs,
+  type ViewportMetrics,
+  type ViewportProfile,
 } from '../src/platform/types.ts';
 import {
   buildWorldSnapshot,
@@ -328,6 +330,8 @@ function createMockPlatform(initialAudio: AudioPrefs = DEFAULT_AUDIO_PREFS): {
   getStored: () => UserPrefs;
 } {
   let storedPrefs: UserPrefs = {
+    performanceMode: 'auto',
+    a11y: { ...DEFAULT_ACCESSIBILITY_PREFS },
     qualityTier: 'desktop-rich',
     renderQuality: 'high',
     uiScalePref: 'auto',
@@ -335,6 +339,23 @@ function createMockPlatform(initialAudio: AudioPrefs = DEFAULT_AUDIO_PREFS): {
     reducedMotion: false,
     hudOpacity: 'full',
     audio: { ...initialAudio },
+  };
+
+  const mockMetrics: ViewportMetrics = {
+    inlineSize: 1280,
+    blockSize: 800,
+    aspectRatio: 1.6,
+    rawDpr: 1,
+    safeArea: { top: 0, right: 0, bottom: 0, left: 0 },
+    segments: [{ left: 0, top: 0, width: 1280, height: 800 }],
+    foldPosture: 'flat',
+    hingeRect: null,
+    pointerCoarse: false,
+    anyPointerCoarse: false,
+    canHover: true,
+    activeInput: 'mouse',
+    prefersReducedMotion: false,
+    prefersHighContrast: false,
   };
 
   const platform: IPlatformAdapter = {
@@ -352,6 +373,8 @@ function createMockPlatform(initialAudio: AudioPrefs = DEFAULT_AUDIO_PREFS): {
     savePrefs: (p) => {
       storedPrefs = p;
     },
+    getViewportMetrics: () => mockMetrics,
+    onViewportMetricsChange: () => () => {},
     getViewportProfile: () => ({}) as ViewportProfile,
     onViewportChange: () => () => {},
     requestWakeLock: async () => {},

@@ -79,10 +79,12 @@ export function collectWardEmitters(
     }
   }
 
+  const isPeacefulFrontier =
+    state.peacefulMode || state.sandboxRules.frontierMode === 'cozy_peaceful';
   const isCoastalRaidNight =
     state.lighthouseLit &&
     (state.phase === 'dusk' || state.phase === 'night') &&
-    (!state.peacefulMode || state.waveQueue.length > 0 || state.enemies.size > 0) &&
+    (!isPeacefulFrontier || state.waveQueue.length > 0 || state.enemies.size > 0) &&
     !state.buffs.festivalActiveTonight &&
     state.moonModifier !== 'peaceful_autumn' &&
     state.moonModifier !== 'all_hallows';
@@ -374,8 +376,10 @@ export function stepFog(
   // Layer B: Wind-advected Night Rolling Sea-Fog diffusion (strictly 4 Hz, seaFogVersion only)
   const isDaytime = state.phase === 'day' || state.phase === 'dawn_summary';
   const hasActiveRaid = state.waveQueue.length > 0 || state.enemies.size > 0;
+  const isPeacefulFrontier =
+    state.peacefulMode || state.sandboxRules.frontierMode === 'cozy_peaceful';
   const peacefulOffshoreOnly =
-    (state.peacefulMode && !hasActiveRaid) ||
+    (isPeacefulFrontier && !hasActiveRaid) ||
     state.buffs.festivalActiveTonight ||
     state.moonModifier === 'peaceful_autumn' ||
     state.moonModifier === 'all_hallows';

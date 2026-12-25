@@ -5,14 +5,17 @@ import type {
   CavernBiomeId,
   CropId,
   DifficultyPreset,
+  EmergentEventId,
   EnemyId,
   JobId,
+  MoodletId,
   MoonModifier,
   ObstacleKind,
   PetId,
   RecipeId,
   ResourceId,
   ShrineId,
+  TerraformToolId,
   TraitId,
   VillagerArchetypeId,
   WeatherId,
@@ -28,8 +31,19 @@ import {
 } from './buildings.ts';
 import { CAVERN_BIOME_DEF_SCHEMA, CAVERN_BIOME_DEFS, type CavernBiomeDef } from './caverns.ts';
 import { CROP_DEF_SCHEMA, CROP_DEFS, type CropDef } from './crops.ts';
+import {
+  EMERGENT_EVENT_DEF_SCHEMA,
+  EMERGENT_EVENT_DEFS,
+  type EmergentEventDef,
+} from './emergentEvents.ts';
 import { ENEMY_DEF_SCHEMA, ENEMY_DEFS, type EnemyDef } from './enemies.ts';
 import { JOB_DEF_SCHEMA, JOB_DEFS, type JobDef } from './jobs.ts';
+import {
+  MOODLET_DEF_SCHEMA,
+  MOODLET_DEFS,
+  type MoodletCategory,
+  type MoodletDef,
+} from './moodlets.ts';
 import { PET_DEF_SCHEMA, PET_DEFS, type PetDef } from './pets.ts';
 import {
   COZINESS_STAR_THRESHOLDS,
@@ -57,6 +71,11 @@ import {
 } from './registry.ts';
 import { RESOURCE_DEF_SCHEMA, RESOURCE_DEFS, type ResourceDef } from './resources.ts';
 import { SHRINE_DEF_SCHEMA, SHRINE_DEFS, type ShrineDef } from './shrines.ts';
+import {
+  TERRAFORM_TOOL_DEF_SCHEMA,
+  TERRAFORM_TOOL_DEFS,
+  type TerraformToolDef,
+} from './terraformTools.ts';
 import {
   PROCEDURAL_FIRST_NAMES,
   PROCEDURAL_LAST_NAMES,
@@ -91,6 +110,15 @@ export function createContentRegistries(mods: readonly ModPack[] = []): ContentR
     CAVERN_BIOME_DEF_SCHEMA,
   );
   const wildlife = new ContentTable<WildlifeId, WildlifeDef>('wildlife', WILDLIFE_DEF_SCHEMA);
+  const moodlets = new ContentTable<MoodletId, MoodletDef>('moodlets', MOODLET_DEF_SCHEMA);
+  const emergentEvents = new ContentTable<EmergentEventId, EmergentEventDef>(
+    'emergentEvents',
+    EMERGENT_EVENT_DEF_SCHEMA,
+  );
+  const terraformTools = new ContentTable<TerraformToolId, TerraformToolDef>(
+    'terraformTools',
+    TERRAFORM_TOOL_DEF_SCHEMA,
+  );
 
   for (const def of BIOME_DEFS) biomes.register(def);
   for (const def of RESOURCE_DEFS) resources.register(def);
@@ -106,6 +134,9 @@ export function createContentRegistries(mods: readonly ModPack[] = []): ContentR
   for (const def of WEATHER_DEFS) weathers.register(def);
   for (const def of CAVERN_BIOME_DEFS) cavernBiomes.register(def);
   for (const def of WILDLIFE_DEFS) wildlife.register(def);
+  for (const def of MOODLET_DEFS) moodlets.register(def);
+  for (const def of EMERGENT_EVENT_DEFS) emergentEvents.register(def);
+  for (const def of TERRAFORM_TOOL_DEFS) terraformTools.register(def);
 
   const tableMap: Record<ContentTableName, ContentTable<string, { readonly id: string }>> = {
     biomes: biomes as unknown as ContentTable<string, { readonly id: string }>,
@@ -122,6 +153,9 @@ export function createContentRegistries(mods: readonly ModPack[] = []): ContentR
     weathers: weathers as unknown as ContentTable<string, { readonly id: string }>,
     cavernBiomes: cavernBiomes as unknown as ContentTable<string, { readonly id: string }>,
     wildlife: wildlife as unknown as ContentTable<string, { readonly id: string }>,
+    moodlets: moodlets as unknown as ContentTable<string, { readonly id: string }>,
+    emergentEvents: emergentEvents as unknown as ContentTable<string, { readonly id: string }>,
+    terraformTools: terraformTools as unknown as ContentTable<string, { readonly id: string }>,
   };
 
   const diagnostics: ModLoadDiagnostic[] = [];
@@ -197,6 +231,9 @@ export function createContentRegistries(mods: readonly ModPack[] = []): ContentR
     weathers,
     cavernBiomes,
     wildlife,
+    moodlets,
+    emergentEvents,
+    terraformTools,
     cabinTiers: deepFreeze([...CABIN_TIERS]),
     obstacles: deepFreeze(obstaclesRecord),
     reclamationTiers: deepFreeze([...RECLAMATION_TIERS]),
@@ -240,6 +277,16 @@ export const WILDLIFE: Readonly<Record<WildlifeId, Readonly<WildlifeDef>>> = bui
   DEFAULT_CONTENT.wildlife.all(),
 );
 
+export const MOODLETS: Readonly<Record<MoodletId, Readonly<MoodletDef>>> = buildFrozenRecord(
+  DEFAULT_CONTENT.moodlets.all(),
+);
+
+export const EMERGENT_EVENTS: Readonly<Record<EmergentEventId, Readonly<EmergentEventDef>>> =
+  buildFrozenRecord(DEFAULT_CONTENT.emergentEvents.all());
+
+export const TERRAFORM_TOOLS: Readonly<Record<TerraformToolId, Readonly<TerraformToolDef>>> =
+  buildFrozenRecord(DEFAULT_CONTENT.terraformTools.all());
+
 export {
   BIOME_DEFS,
   BUILDING_DEFS,
@@ -248,8 +295,10 @@ export {
   COZINESS_STAR_THRESHOLDS,
   CROP_DEFS,
   DIFFICULTY_DEFS,
+  EMERGENT_EVENT_DEFS,
   ENEMY_DEFS,
   JOB_DEFS,
+  MOODLET_DEFS,
   MOON_MODIFIERS,
   OBSTACLE_DEFS,
   ONBOARDING_STEPS,
@@ -260,6 +309,7 @@ export {
   RECLAMATION_TIERS,
   RESOURCE_DEFS,
   SHRINE_DEFS,
+  TERRAFORM_TOOL_DEFS,
   TRAIT_DEFS,
   VILLAGER_TEMPLATES,
   WEATHER_DEFS,
@@ -274,10 +324,13 @@ export type {
   ContentRegistries,
   CropDef,
   DifficultyDef,
+  EmergentEventDef,
   EnemyDef,
   JobDef,
   ModLoadDiagnostic,
   ModPack,
+  MoodletCategory,
+  MoodletDef,
   MoonModifierDef,
   ObstacleDef,
   OnboardingStepDef,
@@ -286,6 +339,7 @@ export type {
   ReclamationTierDef,
   ResourceDef,
   ShrineDef,
+  TerraformToolDef,
   TraitDef,
   VillagerTemplateDef,
   WeatherDef,

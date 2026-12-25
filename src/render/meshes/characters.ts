@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { ContentRegistries } from '../../content/registry.ts';
 import type { EnemyId, JobId, PetId, WildlifeId } from '../../core/types.ts';
+import type { QualityBudget, RenderOverlayState } from '../../platform/types.ts';
 import type { WorldSnapshot } from '../../sim/types.ts';
 import type { SceneContext3D } from '../types.ts';
 import {
@@ -17,7 +18,7 @@ function lerp(a: number, b: number, t: number): number {
 }
 
 /**
- * Builds canonical static low-poly BufferGeometry for each of the 6 autonomous Wildlife guilds
+ * Builds canonical static low-poly BufferGeometry for each of the 7 autonomous Wildlife guilds
  * (also served directly by `AssetRegistry3D.getWildlifeGeometry()`!).
  */
 export function buildWildlifeGeometry(kind: WildlifeId): THREE.BufferGeometry {
@@ -102,6 +103,34 @@ export function buildWildlifeGeometry(kind: WildlifeId): THREE.BufferGeometry {
       });
       break;
     }
+
+    case 'wild_fox': {
+      // Charming Rev 5.0 low-poly Autumn Red Fox: fluffy auburn body, cream chest, pointed ears & white-tipped brush tail!
+      b.addSphere(0, 0.24, 0, 0.15, 0.13, 0.28, 7, 5, STORY_COLORS.foxAuburn);
+      b.addSphere(0, 0.21, 0.14, 0.11, 0.095, 0.14, 6, 4, STORY_COLORS.foxCream);
+      // Pointed head, cream cheeks & dark nose tip
+      b.addSphere(0, 0.37, 0.23, 0.11, 0.1, 0.13, 7, 5, STORY_COLORS.foxAuburn);
+      b.addCone(0, 0.35, 0.36, 0.048, 0.13, 5, STORY_COLORS.foxCream, { rotX: Math.PI * 0.5 });
+      b.addSphere(0, 0.35, 0.43, 0.022, 0.02, 0.02, 4, 3, STORY_COLORS.foxDarkEar);
+      // Pointed ears with dark tips + bright amber eyes
+      b.addCone(-0.075, 0.5, 0.2, 0.046, 0.13, 4, STORY_COLORS.foxAuburn, { rotZ: 0.15 });
+      b.addCone(0.075, 0.5, 0.2, 0.046, 0.13, 4, STORY_COLORS.foxAuburn, { rotZ: -0.15 });
+      b.addCone(-0.082, 0.55, 0.2, 0.024, 0.055, 4, STORY_COLORS.foxDarkEar, { rotZ: 0.15 });
+      b.addCone(0.082, 0.55, 0.2, 0.024, 0.055, 4, STORY_COLORS.foxDarkEar, { rotZ: -0.15 });
+      b.addSphere(-0.045, 0.39, 0.32, 0.02, 0.02, 0.018, 4, 3, 0x1a1420);
+      b.addSphere(0.045, 0.39, 0.32, 0.02, 0.02, 0.018, 4, 3, 0x1a1420);
+      // 4 slender auburn legs with dark paws
+      for (const lx of [-0.08, 0.08]) {
+        for (const lz of [-0.15, 0.14]) {
+          b.addCylinder(lx, 0.12, lz, 0.032, 0.026, 0.16, 5, STORY_COLORS.foxAuburn);
+          b.addCylinder(lx, 0.03, lz, 0.026, 0.024, 0.06, 5, STORY_COLORS.foxDarkEar);
+        }
+      }
+      // Fluffy auburn tail with unmistakable white-cream tip!
+      b.addSphere(0, 0.26, -0.34, 0.095, 0.09, 0.22, 7, 5, STORY_COLORS.foxAuburn, { rotX: 0.15 });
+      b.addSphere(0, 0.3, -0.52, 0.072, 0.07, 0.11, 6, 4, STORY_COLORS.foxCream);
+      break;
+    }
   }
 
   return b.build();
@@ -116,6 +145,9 @@ interface CharacterPartKit {
   readonly villagerLimb: THREE.BufferGeometry;
   readonly jobHats: Record<JobId, THREE.BufferGeometry>;
   readonly jobTools: Record<JobId, THREE.BufferGeometry>;
+  readonly waterBucketGeo: THREE.BufferGeometry;
+  readonly bucketDropMarkerGeo: THREE.BufferGeometry;
+  readonly friendlyHaloDotGeo: THREE.BufferGeometry;
 
   // Pet articulated parts
   readonly petCatBody: THREE.BufferGeometry;
@@ -147,10 +179,15 @@ interface CharacterPartKit {
   readonly caveBatBody: THREE.BufferGeometry;
   readonly caveBatWingRight: THREE.BufferGeometry;
   readonly caveBatWingLeft: THREE.BufferGeometry;
+  readonly wildFoxBody: THREE.BufferGeometry;
+  readonly wildFoxLeg: THREE.BufferGeometry;
+  readonly wildFoxTail: THREE.BufferGeometry;
+  readonly wildFoxCurled: THREE.BufferGeometry;
 
-  // 8 Distinct Enemies + Boss Crown
+  // 8 Distinct Enemies + Boss Crown + High-Contrast Shape Marker
   readonly enemyGeos: Record<EnemyId, THREE.BufferGeometry>;
   readonly bossCrownGeo: THREE.BufferGeometry;
+  readonly threatDiamondGeo: THREE.BufferGeometry;
   readonly hpBarBgGeo: THREE.BufferGeometry;
   readonly hpBarFillGeo: THREE.BufferGeometry;
 
@@ -285,6 +322,32 @@ function createPartKit(): CharacterPartKit {
       .addCylinder(0, 0.08, 0.2, 0.09, 0.1, 0.05, 7, STORY_COLORS.pumpkinBright, { emissive: 0.45 })
       .build(),
   };
+
+  // Distinct wooden water bucket held in hand during autonomous Villager Bucket Brigades!
+  const waterBucketGeo = new GeometryBuilder()
+    // Tapered oak stave bucket hanging from hand (0, 0, 0)
+    .addCylinder(0, -0.15, 0.12, 0.115, 0.088, 0.2, 8, STORY_COLORS.timberWarm)
+    // Twin dark-iron bucket hoops
+    .addCylinder(0, -0.1, 0.12, 0.112, 0.108, 0.025, 8, STORY_COLORS.ironDark)
+    .addCylinder(0, -0.2, 0.12, 0.096, 0.092, 0.025, 8, STORY_COLORS.ironDark)
+    // Arched iron carry handle
+    .addArch(0, -0.05, 0.12, 0.11, 0.02, 0.022, 6, STORY_COLORS.ironMid)
+    // Gleaming brimming aqua water surface (slight emissive so players spot firefighters immediately!)
+    .addCylinder(0, -0.058, 0.12, 0.098, 0.098, 0.024, 8, STORY_COLORS.waterBucketAqua, {
+      emissive: 1.35,
+    })
+    .build();
+
+  // Crisp shape-coded aqua droplet emblem over active Bucket Brigade villagers
+  const bucketDropMarkerGeo = new GeometryBuilder()
+    .addSphere(0, 0, 0, 0.065, 0.075, 0.065, 6, 5, STORY_COLORS.waterBucketAqua, { emissive: 2.1 })
+    .addCone(0, 0.09, 0, 0.055, 0.1, 6, STORY_COLORS.waterBucketAqua, { emissive: 2.1 })
+    .build();
+
+  // High-contrast / CVD friendly circular ring accent (circle = friendly villager vs sharp diamond = threat)
+  const friendlyHaloDotGeo = new GeometryBuilder()
+    .addCylinder(0, 0.02, 0, 0.34, 0.36, 0.03, 12, 0xffffff, { emissive: 1.45, aoStrength: 0 })
+    .build();
 
   // --- 6 Magical Companions ---
   const petCatBody = new GeometryBuilder()
@@ -446,6 +509,51 @@ function createPartKit(): CharacterPartKit {
     .addBox(-0.16, 0, 0, 0.32, 0.018, 0.14, STORY_COLORS.batVelvet)
     .build();
 
+  // --- Rev 5.0 Articulated Wild Fox (Trotting + Cozy Curled-by-Bonfire Sleeping Pose!) ---
+  const wildFoxBody = new GeometryBuilder()
+    .addSphere(0, 0.24, 0, 0.15, 0.13, 0.28, 7, 5, STORY_COLORS.foxAuburn)
+    .addSphere(0, 0.21, 0.15, 0.11, 0.095, 0.14, 6, 4, STORY_COLORS.foxCream)
+    // Pointed snout, cream cheeks & curious dark eyes
+    .addSphere(0, 0.37, 0.23, 0.11, 0.1, 0.13, 7, 5, STORY_COLORS.foxAuburn)
+    .addCone(0, 0.35, 0.36, 0.048, 0.13, 5, STORY_COLORS.foxCream, { rotX: Math.PI * 0.5 })
+    .addSphere(0, 0.35, 0.43, 0.022, 0.02, 0.02, 4, 3, STORY_COLORS.foxDarkEar)
+    // Pointed auburn ears with dark tips
+    .addCone(-0.075, 0.5, 0.2, 0.046, 0.13, 4, STORY_COLORS.foxAuburn, { rotZ: 0.15 })
+    .addCone(0.075, 0.5, 0.2, 0.046, 0.13, 4, STORY_COLORS.foxAuburn, { rotZ: -0.15 })
+    .addCone(-0.082, 0.55, 0.2, 0.024, 0.055, 4, STORY_COLORS.foxDarkEar, { rotZ: 0.15 })
+    .addCone(0.082, 0.55, 0.2, 0.024, 0.055, 4, STORY_COLORS.foxDarkEar, { rotZ: -0.15 })
+    .addSphere(-0.045, 0.39, 0.32, 0.022, 0.022, 0.018, 4, 3, STORY_COLORS.hearthAmber, { emissive: 1.5 })
+    .addSphere(0.045, 0.39, 0.32, 0.022, 0.022, 0.018, 4, 3, STORY_COLORS.hearthAmber, { emissive: 1.5 })
+    .build();
+
+  const wildFoxLeg = new GeometryBuilder()
+    .addCylinder(0, -0.08, 0, 0.032, 0.026, 0.16, 5, STORY_COLORS.foxAuburn)
+    .addCylinder(0, -0.18, 0, 0.026, 0.024, 0.06, 5, STORY_COLORS.foxDarkEar)
+    .build();
+
+  const wildFoxTail = new GeometryBuilder()
+    .addSphere(0, 0.03, -0.14, 0.095, 0.09, 0.22, 7, 5, STORY_COLORS.foxAuburn)
+    .addSphere(0, 0.06, -0.32, 0.072, 0.068, 0.11, 6, 4, STORY_COLORS.foxCream)
+    .build();
+
+  // Cozy curled-by-bonfire sleeping pose (snug auburn doughnut + tucked head + wrapped white-tipped tail!)
+  const wildFoxCurled = new GeometryBuilder()
+    // Snug rounded sleeping body cushion
+    .addSphere(0, 0.12, -0.02, 0.24, 0.12, 0.22, 8, 6, STORY_COLORS.foxAuburn)
+    .addSphere(-0.06, 0.14, -0.08, 0.18, 0.11, 0.15, 7, 5, STORY_COLORS.foxAuburn)
+    // Tucked head resting peacefully onto front paws
+    .addSphere(0.14, 0.14, 0.1, 0.105, 0.09, 0.115, 7, 5, STORY_COLORS.foxAuburn, { rotY: -0.6 })
+    .addCone(0.06, 0.11, 0.2, 0.042, 0.11, 5, STORY_COLORS.foxCream, { rotX: Math.PI * 0.5, rotY: -0.85 })
+    // Relaxed pointed ears peeking up
+    .addCone(0.12, 0.24, 0.04, 0.042, 0.11, 4, STORY_COLORS.foxAuburn, { rotZ: 0.25 })
+    .addCone(0.21, 0.23, 0.11, 0.042, 0.11, 4, STORY_COLORS.foxAuburn, { rotZ: -0.25 })
+    .addCone(0.11, 0.28, 0.04, 0.022, 0.045, 4, STORY_COLORS.foxDarkEar, { rotZ: 0.25 })
+    .addCone(0.22, 0.27, 0.11, 0.022, 0.045, 4, STORY_COLORS.foxDarkEar, { rotZ: -0.25 })
+    // Fluffy auburn-and-white tail curled snugly across nose!
+    .addSphere(-0.14, 0.11, 0.14, 0.11, 0.085, 0.16, 7, 5, STORY_COLORS.foxAuburn, { rotY: 0.72 })
+    .addSphere(-0.03, 0.11, 0.22, 0.082, 0.075, 0.1, 6, 4, STORY_COLORS.foxCream)
+    .build();
+
   // --- 8 Distinct Halloween Fog-Beasts (Crisp silhouettes with selective eye/core bloom!) ---
   const enemyGeos: Record<EnemyId, THREE.BufferGeometry> = {
     fog_wisp: new GeometryBuilder()
@@ -572,6 +680,12 @@ function createPartKit(): CharacterPartKit {
   }
   const bossCrownGeo = crownB.build();
 
+  // Sharp angular diamond threat chevron for crisp colorblind & high-contrast threat legibility
+  const threatDiamondGeo = new GeometryBuilder()
+    .addCone(0, 0.12, 0, 0.15, 0.24, 4, 0xffffff, { emissive: 2.3, aoStrength: 0 })
+    .addCone(0, -0.12, 0, 0.15, 0.24, 4, 0xffffff, { rotX: Math.PI, emissive: 2.3, aoStrength: 0 })
+    .build();
+
   // Enemy damaged health bar pips
   const hpBarBgGeo = new GeometryBuilder()
     .addBox(0, 0, 0, 0.82, 0.09, 0.05, 0x151120, { aoStrength: 0 })
@@ -612,6 +726,9 @@ function createPartKit(): CharacterPartKit {
     villagerLimb,
     jobHats,
     jobTools,
+    waterBucketGeo,
+    bucketDropMarkerGeo,
+    friendlyHaloDotGeo,
     petCatBody,
     petCatTail,
     petRavenBody,
@@ -639,8 +756,13 @@ function createPartKit(): CharacterPartKit {
     caveBatBody,
     caveBatWingRight,
     caveBatWingLeft,
+    wildFoxBody,
+    wildFoxLeg,
+    wildFoxTail,
+    wildFoxCurled,
     enemyGeos,
     bossCrownGeo,
+    threatDiamondGeo,
     hpBarBgGeo,
     hpBarFillGeo,
     projOrbGeo,
@@ -662,8 +784,9 @@ const SCRATCH_HAIR: [number, number, number] = [1, 1, 1];
 const SCRATCH_SKIN: [number, number, number] = [1, 1, 1];
 
 /**
- * Renders ALL articulated 3D Villagers, 6 Magical Companions, 6 Autonomous Wildlife Guilds,
- * 8 Distinct Halloween Fog-Beasts, Projectiles, and Floating Collectible Drops!
+ * Renders ALL articulated 3D Villagers (incl. autonomous Bucket Brigade water buckets),
+ * 6 Magical Companions, 7 Autonomous Wildlife Guilds (incl. Wild Fox trotting + curled-by-fire pose),
+ * 8 Distinct Halloween Fog-Beasts (w/ high-contrast & CVD threat shape markers), Projectiles, and Drops!
  *
  * Uses zero-allocation DynamicGeometryBatch:
  * - Surface opaque articulated cast: 1 draw call (casts real directional shadows!)
@@ -747,7 +870,13 @@ export class CharactersLayer {
     }
   }
 
-  update(snapshot: WorldSnapshot, alpha: number): void {
+  applyQualityBudget(budget: QualityBudget): void {
+    if (this.surfaceOpaqueBatch) {
+      this.surfaceOpaqueBatch.mesh.castShadow = budget.rung >= 1;
+    }
+  }
+
+  update(snapshot: WorldSnapshot, alpha: number, overlay?: RenderOverlayState): void {
     if (
       !this.ctx ||
       !this.parts ||
@@ -762,13 +891,18 @@ export class CharactersLayer {
     const sampler = this.ctx.heightSampler;
     const time = this.ctx.uniforms.uTime.value;
     const a = Math.max(0, Math.min(1, alpha));
+    const highContrast = overlay?.highContrast === true;
+    const cvdMode = overlay?.colorVisionMode ?? 'standard';
+    const isOkabeIto = cvdMode === 'okabe-ito';
+    const showShapeMarkers = highContrast || cvdMode !== 'standard';
+    const reducedMotion = overlay?.reducedMotion === true || this.ctx.uniforms.uReducedMotion.value > 0.5;
 
     this.surfaceOpaqueBatch.reset();
     this.surfaceEtherealBatch.reset();
     this.cavernOpaqueBatch.reset();
 
     // ------------------------------------------------------------------
-    // 1. ARTICULATED 3D VILLAGERS (Job hats, tools, walk-bob & storm cloaks!)
+    // 1. ARTICULATED 3D VILLAGERS (Job hats, tools, walk-bob, storm cloaks & Bucket Brigades!)
     // ------------------------------------------------------------------
     for (const v of snapshot.villagers.values()) {
       if (v.indoors) continue;
@@ -782,9 +916,13 @@ export class CharactersLayer {
       const speed = Math.hypot(dx, dz);
       const moving = speed > 0.002;
       const yaw = moving ? Math.atan2(dx, dz) : v.facingX < 0 ? -Math.PI * 0.5 : Math.PI * 0.5;
-      const stridePhase = time * 10.5 + v.id * 1.7;
-      const swing = moving ? Math.sin(stridePhase) * 0.52 : 0;
-      const walkBob = moving ? Math.abs(Math.sin(stridePhase)) * 0.06 : Math.sin(time * 2.2 + v.id) * 0.015;
+      const carryingBucket = v.carryingWaterBucket === true;
+      const strideSpeed = carryingBucket ? 13.5 : 10.5;
+      const stridePhase = time * strideSpeed + v.id * 1.7;
+      const swing = moving ? Math.sin(stridePhase) * (carryingBucket ? 0.64 : 0.52) * (reducedMotion ? 0.5 : 1) : 0;
+      const walkBob = moving
+        ? Math.abs(Math.sin(stridePhase)) * (carryingBucket ? 0.075 : 0.06)
+        : Math.sin(time * 2.2 + v.id) * 0.015;
       const baseY = groundY + walkBob;
 
       const tmpl = this.content.villagers.tryGet(v.archetypeId);
@@ -797,20 +935,30 @@ export class CharactersLayer {
       }
       hexToLinearRgb(SKIN_PALETTE[v.visualVariant % SKIN_PALETTE.length], SCRATCH_SKIN);
 
+      // High-contrast / CVD friendly circular ground ring (circle = friendly villager vs sharp diamond = threat!)
+      if (showShapeMarkers) {
+        const fr = isOkabeIto ? 0.34 : 0.42;
+        const fg = isOkabeIto ? 0.71 : 0.94;
+        const fb = isOkabeIto ? 0.91 : 0.84;
+        batch.append(p.friendlyHaloDotGeo, wx, groundY + 0.03, wz, 0, 1, 1, 1, fr, fg, fb);
+      }
+
       // Legs (articulated walk stride!)
       batch.appendArticulated(p.villagerLimb, wx, baseY, wz, yaw, -0.08, 0.26, 0, swing, 0, 1, 1, 1, 0.22, 0.19, 0.25);
       batch.appendArticulated(p.villagerLimb, wx, baseY, wz, yaw, 0.08, 0.26, 0, -swing, 0, 1, 1, 1, 0.22, 0.19, 0.25);
 
       // Torso OR Cozy Hooded Autumn Storm Cloak when `v.wearingCloak === true`!
+      const hcEmissive = highContrast ? 0.24 : 0;
       if (v.wearingCloak) {
-        batch.append(p.villagerStormCloak, wx, baseY, wz, yaw, 1, 1, 1, 1, 1, 1, 0);
+        batch.append(p.villagerStormCloak, wx, baseY, wz, yaw, 1, 1, 1, 1, 1, 1, hcEmissive);
       } else {
-        batch.append(p.villagerTorso, wx, baseY, wz, yaw, 1, 1, 1, SCRATCH_RGB[0], SCRATCH_RGB[1], SCRATCH_RGB[2], 0);
+        batch.append(p.villagerTorso, wx, baseY, wz, yaw, 1, 1, 1, SCRATCH_RGB[0], SCRATCH_RGB[1], SCRATCH_RGB[2], hcEmissive);
       }
 
-      // Articulated swinging arms
+      // Articulated swinging arms (right arm holds water bucket forward when in a Bucket Brigade!)
+      const rightArmPitch = carryingBucket ? -0.42 + swing * 0.25 : swing * 0.8;
       batch.appendArticulated(p.villagerLimb, wx, baseY, wz, yaw, -0.2, 0.58, 0, -swing * 0.8, 0.12, 0.85, 0.9, 0.85, SCRATCH_RGB[0], SCRATCH_RGB[1], SCRATCH_RGB[2]);
-      batch.appendArticulated(p.villagerLimb, wx, baseY, wz, yaw, 0.2, 0.58, 0, swing * 0.8, -0.12, 0.85, 0.9, 0.85, SCRATCH_RGB[0], SCRATCH_RGB[1], SCRATCH_RGB[2]);
+      batch.appendArticulated(p.villagerLimb, wx, baseY, wz, yaw, 0.2, 0.58, 0, rightArmPitch, -0.12, 0.85, 0.9, 0.85, SCRATCH_RGB[0], SCRATCH_RGB[1], SCRATCH_RGB[2]);
 
       // Head + Hair
       batch.appendArticulated(p.villagerHead, wx, baseY, wz, yaw, 0, 0.8, 0.02, 0, 0, 1, 1, 1, SCRATCH_SKIN[0], SCRATCH_SKIN[1], SCRATCH_SKIN[2]);
@@ -818,12 +966,18 @@ export class CharactersLayer {
         batch.appendArticulated(p.villagerHair, wx, baseY, wz, yaw, 0, 0.82, 0.02, 0, 0, 1, 1, 1, SCRATCH_HAIR[0], SCRATCH_HAIR[1], SCRATCH_HAIR[2]);
       }
 
-      // Distinct Job Hat & Tool!
+      // Distinct Job Hat & Handheld Tool — OR Prominent Wooden Water Bucket for Bucket Brigades!
       const effectiveJob = v.jobId ?? v.preferredJob;
-      if (effectiveJob) {
-        if (!v.wearingCloak) {
-          batch.appendArticulated(p.jobHats[effectiveJob], wx, baseY, wz, yaw, 0, 0.83, 0.02, 0, 0);
-        }
+      if (effectiveJob && !v.wearingCloak) {
+        batch.appendArticulated(p.jobHats[effectiveJob], wx, baseY, wz, yaw, 0, 0.83, 0.02, 0, 0);
+      }
+      if (carryingBucket) {
+        const bucketSway = moving ? Math.sin(stridePhase) * 0.24 : Math.sin(time * 3.0 + v.id) * 0.05;
+        batch.appendArticulated(p.waterBucketGeo, wx, baseY, wz, yaw, 0.23, 0.42, 0.12, bucketSway, 0);
+        // Subtle gleaming water-droplet crest above sprinting firefighter so Bucket Brigades read cleanly at any zoom!
+        const dropBob = reducedMotion ? 0 : Math.sin(time * 6.5 + v.id) * 0.04;
+        batch.append(p.bucketDropMarkerGeo, wx, baseY + 1.24 + dropBob, wz, time * 1.8);
+      } else if (effectiveJob) {
         batch.appendArticulated(p.jobTools[effectiveJob], wx, baseY, wz, yaw, 0.21, 0.42, 0.04, swing * 0.65, 0);
       }
     }
@@ -909,7 +1063,7 @@ export class CharactersLayer {
     }
 
     // ------------------------------------------------------------------
-    // 3. SIX AUTONOMOUS WILDLIFE GUILDS
+    // 3. SEVEN AUTONOMOUS WILDLIFE GUILDS (incl. Rev 5.0 Wild Fox!)
     // ------------------------------------------------------------------
     for (const w of snapshot.wildlife.values()) {
       if (w.state === 'burrow') continue;
@@ -987,6 +1141,26 @@ export class CharactersLayer {
           batch.appendArticulated(p.caveBatWingLeft, wx, yPos, wz, yaw, -0.06, 0.1, 0, 0, -flap);
           break;
         }
+        case 'wild_fox': {
+          // Cozy curled-by-bonfire sleeping pose vs lively trotting / foraging wild fox!
+          if (w.state === 'curled' || w.curledByFire === true) {
+            const breath = reducedMotion ? 1.0 : 1.0 + Math.sin(time * 2.2 + w.id) * 0.045;
+            batch.append(p.wildFoxCurled, wx, groundY, wz, yaw, 1.04, breath, 1.04);
+          } else {
+            const movingFox = Math.hypot(w.vx, w.vy) > 0.04;
+            const foraging = w.state === 'forage_offering';
+            const trot = movingFox ? Math.sin(time * 12.5 + w.id * 1.3) * 0.55 : 0;
+            const hop = movingFox ? Math.abs(Math.sin(time * 12.5 + w.id * 1.3)) * 0.055 : 0;
+            const tailWag = Math.sin(time * (foraging ? 7.5 : 4.2) + w.id) * (foraging ? 0.42 : 0.26);
+            batch.append(p.wildFoxBody, wx, groundY + hop, wz, yaw);
+            batch.appendArticulated(p.wildFoxTail, wx, groundY + hop, wz, yaw, 0, 0.24, -0.24, 0.14, tailWag);
+            batch.appendArticulated(p.wildFoxLeg, wx, groundY + hop, wz, yaw, -0.08, 0.21, 0.14, trot, 0);
+            batch.appendArticulated(p.wildFoxLeg, wx, groundY + hop, wz, yaw, 0.08, 0.21, 0.14, -trot, 0);
+            batch.appendArticulated(p.wildFoxLeg, wx, groundY + hop, wz, yaw, -0.08, 0.21, -0.15, -trot, 0);
+            batch.appendArticulated(p.wildFoxLeg, wx, groundY + hop, wz, yaw, 0.08, 0.21, -0.15, trot, 0);
+          }
+          break;
+        }
       }
     }
 
@@ -1051,11 +1225,17 @@ export class CharactersLayer {
         );
       }
 
-      // Crisp 3D overhead HP bar for damaged enemies only
+      // Crisp 3D overhead HP bar for damaged enemies + high-contrast angular threat diamond crest!
+      const barY =
+        groundY +
+        floatOff +
+        (e.defId === 'brine_herald' ? 3.1 : e.defId === 'hollow_shambler' ? 1.9 : 1.5);
       if (e.hp < e.maxHp && e.hp > 0) {
         const hpRatio = Math.max(0.05, Math.min(1, e.hp / e.maxHp));
-        const barY = groundY + floatOff + (e.defId === 'brine_herald' ? 3.1 : e.defId === 'hollow_shambler' ? 1.9 : 1.5);
         this.surfaceOpaqueBatch.append(p.hpBarBgGeo, wx, barY, wz, 0);
+        const hr = isOkabeIto ? 0.84 : 1.0;
+        const hg = isOkabeIto ? 0.37 : 1.0;
+        const hb = isOkabeIto ? 0.0 : 1.0;
         this.surfaceOpaqueBatch.append(
           p.hpBarFillGeo,
           wx - (1 - hpRatio) * 0.38,
@@ -1065,6 +1245,29 @@ export class CharactersLayer {
           hpRatio,
           1,
           1,
+          hr,
+          hg,
+          hb,
+        );
+      }
+      if (showShapeMarkers || e.defId === 'brine_herald') {
+        const markerY = barY + (e.hp < e.maxHp ? 0.28 : 0.18);
+        const markerScale = e.defId === 'brine_herald' ? 1.35 : highContrast ? 1.1 : 0.88;
+        const tr = isOkabeIto ? 0.84 : 1.0;
+        const tg = isOkabeIto ? 0.37 : 0.28;
+        const tb = isOkabeIto ? 0.0 : 0.42;
+        this.surfaceOpaqueBatch.append(
+          p.threatDiamondGeo,
+          wx,
+          markerY,
+          wz,
+          reducedMotion ? 0 : time * 2.2,
+          markerScale,
+          markerScale,
+          markerScale,
+          tr,
+          tg,
+          tb,
         );
       }
     }
@@ -1162,6 +1365,9 @@ export class CharactersLayer {
       p.villagerLimb.dispose();
       for (const g of Object.values(p.jobHats)) g.dispose();
       for (const g of Object.values(p.jobTools)) g.dispose();
+      p.waterBucketGeo.dispose();
+      p.bucketDropMarkerGeo.dispose();
+      p.friendlyHaloDotGeo.dispose();
       p.petCatBody.dispose();
       p.petCatTail.dispose();
       p.petRavenBody.dispose();
@@ -1189,8 +1395,13 @@ export class CharactersLayer {
       p.caveBatBody.dispose();
       p.caveBatWingRight.dispose();
       p.caveBatWingLeft.dispose();
+      p.wildFoxBody.dispose();
+      p.wildFoxLeg.dispose();
+      p.wildFoxTail.dispose();
+      p.wildFoxCurled.dispose();
       for (const g of Object.values(p.enemyGeos)) g.dispose();
       p.bossCrownGeo.dispose();
+      p.threatDiamondGeo.dispose();
       p.hpBarBgGeo.dispose();
       p.hpBarFillGeo.dispose();
       p.projOrbGeo.dispose();

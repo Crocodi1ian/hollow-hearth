@@ -2,16 +2,21 @@ import type {
   BuildingId,
   CropId,
   DifficultyPreset,
+  EmergentEventId,
   EntityId,
+  GrovePlantKind,
   JobId,
   MoonModifier,
   PetId,
   RecipeId,
   ResourceId,
+  SandboxRules,
   ShrineId,
   SimSpeed,
+  TerraformToolId,
   TowerTargeting,
   WeatherId,
+  WildlifeOfferingResourceId,
   WorldLayer,
 } from './types.ts';
 
@@ -44,6 +49,25 @@ export type GameCommand =
   | { readonly type: 'DISCOVER_CAVE_PORTAL'; readonly portalId: number }
   | { readonly type: 'FORAGE_CAVERN_NODE'; readonly tx: number; readonly ty: number }
   | { readonly type: 'SET_WEATHER_OVERRIDE'; readonly weatherId: WeatherId | null }
+  // Systemic Sandbox, Chemistry, Wildlife Offerings, Rumors & Emergent Events (Rev 5.0)
+  | {
+      readonly type: 'TERRAFORM_TILE';
+      readonly tool: TerraformToolId;
+      readonly tx: number;
+      readonly ty: number;
+      readonly groveKind?: GrovePlantKind;
+    }
+  | { readonly type: 'SET_SANDBOX_RULES'; readonly patch: Partial<SandboxRules> }
+  | {
+      readonly type: 'LEAVE_WILDLIFE_OFFERING';
+      readonly tx: number;
+      readonly ty: number;
+      readonly resourceId: WildlifeOfferingResourceId;
+    }
+  | { readonly type: 'DOUSE_FIRE'; readonly tx: number; readonly ty: number }
+  | { readonly type: 'ACCEPT_PEDDLER_OFFER'; readonly offerIndex: number }
+  | { readonly type: 'LEARN_RUMOR'; readonly villagerId: EntityId; readonly rumorId?: string }
+  | { readonly type: 'SET_ACTIVE_EVENT_DEBUG'; readonly eventId: EmergentEventId | null }
   // Cabin, Economy & Crafting
   | { readonly type: 'STOKE_HEARTH' }
   | { readonly type: 'UPGRADE_CABIN' }

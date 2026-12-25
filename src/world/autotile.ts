@@ -2,8 +2,10 @@ import {
   MOVE_COST_IMPASSABLE,
   MOVE_COST_WALL_BREACH,
   TerrainId,
+  TILE_FLAG_FROZEN_ICE,
   TILE_FLAG_PATH,
   type CavernGrid,
+  type ChemistryGrid,
   type WorldGrid,
 } from './types.ts';
 
@@ -53,13 +55,27 @@ export function isWaterTerrainId(terrain: number): boolean {
   );
 }
 
+/** True when a tile currently carries the walkable frozen-ice hysteresis flag on ChemistryGrid. */
+export function isTileFrozenIce(chemistry: ChemistryGrid | undefined, idx: number): boolean {
+  return chemistry !== undefined && (chemistry.iceMask[idx] & TILE_FLAG_FROZEN_ICE) !== 0;
+}
+
 /**
- * Full surface tile walkability check taking slope/cliffs, shallow fords, and timber bridges into account.
- * Ocean and sheer cliffs are never traversable; streams/ponds are traversable when shallow ford or bridged.
+ * Full surface tile walkability check taking slope/cliffs, shallow fords, timber bridges,
+ * stone stepping fords, and frozen freshwater Ice Bridges (`chemistry.iceMask & TILE_FLAG_FROZEN_ICE`)
+ * into account. Ocean and sheer cliffs are never traversable; streams/ponds are traversable when
+ * shallow ford, bridged, or frozen solid.
  */
-export function isTraversableSurfaceTile(grid: WorldGrid, idx: number): boolean {
+export function isTraversableSurfaceTile(
+  grid: WorldGrid,
+  idx: number,
+  chemistry?: ChemistryGrid,
+): boolean {
   const t = grid.terrainId[idx];
   if (t <= TerrainId.SHALLOW_WATER || t === TerrainId.CLIFF_ROCK) return false;
+  if (isFreshwaterTerrainId(t) && isTileFrozenIce(chemistry, idx)) {
+    return true;
+  }
   return grid.moveCost[idx] < MOVE_COST_IMPASSABLE;
 }
 

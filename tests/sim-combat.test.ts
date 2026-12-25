@@ -35,6 +35,7 @@ import type {
 } from '../src/sim/types.ts';
 import {
   allocateCavernGrid,
+  allocateChemistryGrid,
   allocateWorldGrid,
   CHUNK_SIZE,
   DIRTY_CAVERN,
@@ -77,6 +78,7 @@ interface CadenceSpy {
 function createFlatTestWorldV4(width = 64, height = 64, seed = 'COMBAT-TEST'): IWorldState {
   const grid = allocateWorldGrid(width, height);
   const cavern = allocateCavernGrid(width, height);
+  const chemistry = allocateChemistryGrid(width, height);
   const cx = Math.floor(width / 2);
   const cy = Math.floor(height / 2);
   const cabinAnchor: TileCoord = { tx: cx - 1, ty: cy - 1 };
@@ -156,6 +158,7 @@ function createFlatTestWorldV4(width = 64, height = 64, seed = 'COMBAT-TEST'): I
     config: { seed, width, height, generatorVersion: 4 },
     grid,
     cavern,
+    chemistry,
     portals: [],
     waterfalls: [],
     cabinAnchor,
@@ -498,6 +501,22 @@ function addTestVillager(
     social: 80,
     mood: 'cozy',
     spookedTimer: 0,
+    needs: {
+      warmth: 90,
+      nourishment: 85,
+      rest: 90,
+      belonging: 80,
+      craft: 70,
+      wonder: 70,
+    },
+    currentAction: jobId === 'night_watch' ? 'patrol_watch' : 'work_shift',
+    actionLabel: jobId === 'night_watch' ? 'Patrolling watch' : 'Working shift',
+    actionCommitUntilTick: 0,
+    carryingWaterBucket: false,
+    moodlets: [],
+    memories: [],
+    rumors: [],
+    activeWish: null,
     playerFriendship: 100,
     chattedToday: false,
     giftedToday: false,
@@ -575,6 +594,23 @@ function createMockSystemBundle(spy?: CadenceSpy): SimSystemBundle {
     },
     stepWeather2Hz() {},
     setWeatherOverride() {
+      return ok();
+    },
+    stepChemistry2Hz() {},
+    stepChemistry1Hz() {},
+    igniteBrushfire() {
+      return false;
+    },
+    douseFire() {
+      return ok();
+    },
+    terraformTile() {
+      return ok();
+    },
+    setSandboxRules() {
+      return ok();
+    },
+    leaveWildlifeOffering() {
       return ok();
     },
     stepWildlife10Hz() {},
@@ -657,6 +693,20 @@ function createMockSystemBundle(spy?: CadenceSpy): SimSystemBundle {
         spy.stepVillagersCalls++;
         spy.villagerSlotsSeen.push(staggerSlot);
       }
+    },
+    stepUtilityAi() {},
+    stepSocialMemory1Hz() {},
+    grantMoodlet() {},
+    learnRumorFromVillager() {
+      return ok();
+    },
+    checkVillagerWishes() {},
+    stepEmergentEvents1Hz() {},
+    acceptPeddlerOffer() {
+      return ok();
+    },
+    setActiveEventDebug() {
+      return ok();
     },
     welcomeVisitor() {
       return ok();

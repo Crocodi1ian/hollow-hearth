@@ -6,6 +6,7 @@ export interface CavernMaterialBundle {
   readonly material: THREE.MeshStandardMaterial;
   readonly uCavernColorTex: { value: THREE.DataTexture };
   readonly uCavernMetaTex: { value: THREE.DataTexture };
+  readonly uCamTarget: { value: THREE.Vector3 };
 }
 
 /**
@@ -31,6 +32,7 @@ export function createCavernMaterial(
 ): CavernMaterialBundle {
   const uCavernColorTex = { value: cavernColorTex };
   const uCavernMetaTex = { value: cavernMetaTex };
+  const uCamTarget = { value: new THREE.Vector3(40, -6, 40) };
 
   const material = new THREE.MeshStandardMaterial({
     color: 0xffffff,
@@ -39,24 +41,50 @@ export function createCavernMaterial(
     side: THREE.FrontSide,
   });
 
-  material.customProgramCacheKey = () => 'hh_cavern_v4_2';
+  material.customProgramCacheKey = () => 'hh_cavern_v5_0';
 
   material.onBeforeCompile = (shader) => {
     shader.uniforms.uTime = uniforms.uTime;
+    shader.uniforms.uReducedMotion = uniforms.uReducedMotion;
     shader.uniforms.uWorldSize = uniforms.uWorldSize;
     shader.uniforms.uLightmapTex = uniforms.uLightmapTex;
     shader.uniforms.uCavernColorTex = uCavernColorTex;
     shader.uniforms.uCavernMetaTex = uCavernMetaTex;
+    shader.uniforms.uCamTarget = uCamTarget;
 
     shader.vertexShader = shader.vertexShader
       .replace(
         '#include <common>',
         /* glsl */ `
 #include <common>
+uniform vec3 uCamTarget;
 attribute vec3 aCavernMask;
 varying vec3 vHhCavWorldPos;
 varying vec3 vHhCavNormal;
 varying vec3 vHhCavMask;
+varying float vHhFgCut;
+`,
+      )
+      .replace(
+        '#include <begin_vertex>',
+        /* glsl */ `
+#include <begin_vertex>
+// BUG-6 Fix: Gently lower camera-side foreground cavern cutaway rim walls near the viewing
+// frustum so cave chambers, lanterns, and villagers are NEVER occluded at any orbital yaw!
+vec4 hhCavPreWorld = modelMatrix * vec4(transformed, 1.0);
+vec2 hhToCamXZ = cameraPosition.xz - uCamTarget.xz;
+float hhCamDistXZ = max(0.001, length(hhToCamXZ));
+vec2 hhCamFwd = hhToCamXZ / hhCamDistXZ;
+vec2 hhRelXZ = hhCavPreWorld.xz - uCamTarget.xz;
+float hhFgDepth = dot(hhRelXZ, hhCamFwd);
+float hhLateral = abs(dot(hhRelXZ, vec2(-hhCamFwd.y, hhCamFwd.x)));
+float hhFgStart = smoothstep(-0.6, 3.8, hhFgDepth);
+float hhCorridor = 1.0 - smoothstep(10.5, 22.0, hhLateral);
+float hhNearLens = smoothstep(22.0, 8.5, length(cameraPosition.xz - hhCavPreWorld.xz));
+float hhFgDrop = clamp(max(hhFgStart * hhCorridor, hhNearLens * 0.9), 0.0, 1.0);
+float hhWallHeightMask = smoothstep(0.08, 0.92, aCavernMask.x);
+transformed.y -= hhWallHeightMask * hhFgDrop * 2.02;
+vHhFgCut = hhWallHeightMask * hhFgDrop;
 `,
       )
       .replace(
@@ -76,6 +104,7 @@ vHhCavMask = aCavernMask;
         /* glsl */ `
 #include <common>
 uniform float uTime;
+uniform float uReducedMotion;
 uniform vec2 uWorldSize;
 uniform sampler2D uLightmapTex;
 uniform sampler2D uCavernColorTex;
@@ -84,6 +113,7 @@ uniform sampler2D uCavernMetaTex;
 varying vec3 vHhCavWorldPos;
 varying vec3 vHhCavNormal;
 varying vec3 vHhCavMask;
+varying float vHhFgCut;
 
 ${GLSL_NOISE_HELPERS}
 `,
@@ -146,7 +176,7 @@ vec3 capSlate = vec3(0.042, 0.054, 0.098);
 vec3 capAlbedo = mix(capDark, capSlate, rockMacro * 0.65 + rockFine * 0.35);
 // Subtle architectural bevel rim highlight tracing every carved cavern chamber silhouette
 vec3 rimTrimCol = vec3(0.115, 0.155, 0.255);
-capAlbedo = mix(capAlbedo, rimTrimCol, rimLip * 0.75);
+capAlbedo = mix(capAlbedo, rimTrimCol, clamp(rimLip * 0.75 + vHhFgCut * 0.28, 0.0, 0.92));
 
 // Smooth blend: Floor (0..0.14) -> Basalt Wall (0.14..0.88) -> Cutaway Cap (0.88..1.0)
 float wallMix = smoothstep(0.06, 0.26, cliffRise);
@@ -176,7 +206,7 @@ roughnessFactor = cavRough;
         /* glsl */ `
 #include <emissivemap_fragment>
 // Smooth atmospheric crystal/lantern bounce on floors & walls + legible slate rim on cutaway caps
-float cavPulse = 0.97 + 0.03 * sin(uTime * 2.6 + wp.x * 0.35 + wp.y * 0.4);
+float cavPulse = 1.0 + 0.03 * mix(1.0, 0.2, uReducedMotion) * sin(uTime * 2.6 + wp.x * 0.35 + wp.y * 0.4);
 vec3 lmGlow = cavLm.rgb * 2.05 * cavPulse;
 float chamberMask = 1.0 - capMix;
 
@@ -192,5 +222,5 @@ totalEmissiveRadiance += mix(capEmit, chamberEmit, chamberMask);
       );
   };
 
-  return { material, uCavernColorTex, uCavernMetaTex };
+  return { material, uCavernColorTex, uCavernMetaTex, uCamTarget };
 }

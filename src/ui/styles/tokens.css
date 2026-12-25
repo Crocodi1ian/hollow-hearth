@@ -46,43 +46,58 @@
 
 @layer tokens {
   :root {
-    --font-display: 'Fraunces', 'Cinzel', 'Iowan Old Style', 'Palatino Linotype', Georgia, serif;
-    --font-ui: 'Plus Jakarta Sans', 'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+    /* Self-Hosted Offline Fontsource Stacks */
+    --font-display: 'Fraunces', 'Iowan Old Style', 'Palatino Linotype', Georgia, serif;
+    --font-ui: 'Plus Jakarta Sans Variable', 'Plus Jakarta Sans', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+    --font-hyperlegible: 'Atkinson Hyperlegible Next Variable', 'Atkinson Hyperlegible Next', system-ui, sans-serif;
 
     /* Carved Slate & Storybook Hearth Palette */
     --bg-void: #0a0814;
-    --surface-slate: rgba(17, 13, 30, 0.9);
+    --surface-slate: rgba(17, 13, 30, 0.92);
     --surface-slate-solid: #141024;
-    --surface-card: rgba(25, 20, 44, 0.88);
-    --surface-card-hover: rgba(36, 29, 60, 0.94);
-    --surface-inset: rgba(11, 9, 20, 0.72);
+    --surface-card: rgba(26, 21, 46, 0.92);
+    --surface-card-hover: rgba(38, 30, 64, 0.96);
+    --surface-inset: rgba(12, 10, 22, 0.84);
+    --surface-muted: #1b162e;
 
     /* Borders & Weather-Reactive Tint */
     --weather-tint: #f6b756;
-    --border-brass: rgba(246, 183, 86, 0.34);
-    --border-brass-strong: rgba(246, 183, 86, 0.72);
-    --border-subtle: rgba(245, 235, 220, 0.14);
+    --border-brass: rgba(246, 183, 86, 0.38);
+    --border-brass-strong: rgba(246, 183, 86, 0.78);
+    --border-subtle: rgba(245, 235, 220, 0.18);
 
-    /* High-Contrast Inks */
-    --ink-parchment: #f5ebdc;
-    --ink-muted: #c2b6d4;
-    --ink-espresso: #1a1118;
+    /* High-Contrast Inks (WCAG AA >= 4.5:1 guaranteed across all surfaces!) */
+    --ink-parchment: #f8f1e6;
+    --ink-muted: #d6cce8;
+    --ink-espresso: #160e16;
 
     /* Semantic Accents */
     --accent-amber: #f6b756;
     --accent-gold: #ffd166;
     --accent-ember: #ff8e42;
     --accent-mint: #6be7d5;
-    --accent-violet: #c9a7ff;
-    --accent-crimson: #ff6b84;
+    --accent-violet: #d1b3ff;
+    --accent-crimson: #ff7c93;
     --accent-ice: #a8e6ff;
 
-    /* Typography Floor: STRICT >= 12px everywhere! */
-    --text-xs: 12px;
-    --text-sm: 13px;
-    --text-md: 14px;
-    --text-lg: 16px;
-    --text-xl: 20px;
+    /* Capability-Driven Minimum Hit Target Floor (NOT tied to screen width!) */
+    --min-hit-target: 28px;
+    --user-ui-scale: 1;
+    --ui-scale: var(--user-ui-scale);
+
+    /* Continuous Fluid Typography × Working --user-ui-scale (0.85..1.60), strict >= 12px floor! */
+    --text-xs: max(12px, calc(clamp(12px, 11.4px + 0.14dvmin, 15px) * var(--user-ui-scale, 1)));
+    --text-sm: max(12px, calc(clamp(13px, 12.2px + 0.20dvmin, 17px) * var(--user-ui-scale, 1)));
+    --text-md: max(13px, calc(clamp(14px, 13.0px + 0.26dvmin, 19px) * var(--user-ui-scale, 1)));
+    --text-lg: max(15px, calc(clamp(16px, 14.8px + 0.34dvmin, 23px) * var(--user-ui-scale, 1)));
+    --text-xl: max(18px, calc(clamp(20px, 17.5px + 0.50dvmin, 28px) * var(--user-ui-scale, 1)));
+
+    /* Scaled Interactive Chrome Tokens (Measurably scales EVERY bar, button & dock card!) */
+    --bar-height: max(var(--min-hit-target), calc(clamp(40px, 36px + 0.45dvmin, 46px) * var(--user-ui-scale, 1)));
+    --btn-size: max(var(--min-hit-target), calc(32px * var(--user-ui-scale, 1)));
+    --pod-pad-x: calc(clamp(6px, 0.7cqi, 12px) * var(--user-ui-scale, 1));
+    --dock-card-min-w: calc(78px * var(--user-ui-scale, 1));
+    --drawer-width: min(calc(396px * min(var(--user-ui-scale, 1), 1.35)), calc(100dvw - 24px));
 
     /* Radii & Shadows */
     --radius-sm: 8px;
@@ -92,15 +107,85 @@
     --shadow-pod: 0 8px 24px rgba(5, 3, 14, 0.48), inset 0 1px 0 rgba(255, 240, 210, 0.08);
     --shadow-modal: 0 20px 56px rgba(3, 2, 10, 0.72), inset 0 1px 0 rgba(255, 240, 210, 0.12);
 
-    /* Multi-OLED Dynamic Insets & Scaling */
-    --ui-scale: 1;
-    --hud-inset-x: 12px;
+    /* Continuous Ergonomic Safe Rail & Dynamic Measurements */
     --safe-top: 0px;
     --safe-right: 0px;
     --safe-bottom: 0px;
     --safe-left: 0px;
+    --hud-pad-inline: clamp(6px, 1.1cqi, 20px);
+    --hud-pad-block: clamp(4px, 0.9cqb, 14px);
+    --hud-max-inline: min(calc(100dvw - 2 * var(--hud-pad-inline)), max(1920px, 155dvh));
+    --hud-rail-margin: max(0px, calc((100dvw - var(--hud-max-inline)) / 2));
+    --hud-inset-left: max(var(--hud-pad-inline), env(safe-area-inset-left, 0px), var(--safe-left), var(--hud-rail-margin));
+    --hud-inset-right: max(var(--hud-pad-inline), env(safe-area-inset-right, 0px), var(--safe-right), var(--hud-rail-margin));
+    --hud-inset-top: max(var(--hud-pad-block), env(safe-area-inset-top, 0px), var(--safe-top));
+    --hud-inset-bottom: max(var(--hud-pad-block), env(safe-area-inset-bottom, 0px), var(--safe-bottom));
     --hud-gap: 8px;
-    --drawer-width: 384px;
-    --min-touch-target: 36px;
+    --dock-height: 112px;
+  }
+
+  /* Automatically promote hit targets to >= 44×44 px on coarse pointers OR active touch */
+  @media (pointer: coarse) {
+    :root {
+      --min-hit-target: 44px;
+    }
+  }
+
+  .hh-shell[data-input='touch'],
+  .hh-shell.is-touch-input {
+    --min-hit-target: 44px;
+  }
+
+  /* Braille Institute Atkinson Hyperlegible Next Toggle */
+  :root[data-font='hyperlegible'],
+  .hh-shell[data-font='hyperlegible'] {
+    --font-display: var(--font-hyperlegible);
+    --font-ui: var(--font-hyperlegible);
+    letter-spacing: 0.018em;
+    line-height: 1.5;
+  }
+
+  /* Okabe-Ito & CVD-Safe HUD Semantic Palette */
+  :root[data-cvd='okabe-ito'],
+  .hh-shell[data-cvd='okabe-ito'],
+  :root[data-cvd='deuteranopia'],
+  .hh-shell[data-cvd='deuteranopia'],
+  :root[data-cvd='protanopia'],
+  .hh-shell[data-cvd='protanopia'],
+  :root[data-cvd='tritanopia'],
+  .hh-shell[data-cvd='tritanopia'] {
+    --accent-mint: #009e73;
+    --accent-crimson: #d55e00;
+    --accent-amber: #e69f00;
+    --accent-gold: #f0e442;
+    --accent-ember: #e69f00;
+    --accent-ice: #56b4e9;
+    --accent-violet: #cc79a7;
+  }
+
+  /* Calibrated SVG Daltonization scoped strictly to 3D Canvas Stage (keeps HUD razor-sharp!) */
+  .hh-shell[data-cvd='deuteranopia'] .hh-stage {
+    filter: url(#hh-cvd-deuteranopia);
+  }
+  .hh-shell[data-cvd='protanopia'] .hh-stage {
+    filter: url(#hh-cvd-protanopia);
+  }
+  .hh-shell[data-cvd='tritanopia'] .hh-stage {
+    filter: url(#hh-cvd-tritanopia);
+  }
+
+  /* WCAG AAA High-Contrast Mode */
+  :root[data-contrast='high'],
+  .hh-shell[data-contrast='high'] {
+    --surface-slate: #0b0816;
+    --surface-slate-solid: #0b0816;
+    --surface-card: #120d22;
+    --surface-card-hover: #1d1636;
+    --surface-inset: #080611;
+    --border-brass: #ffd166;
+    --border-brass-strong: #ffe999;
+    --border-subtle: rgba(255, 224, 130, 0.72);
+    --ink-parchment: #ffffff;
+    --ink-muted: #ffe699;
   }
 }

@@ -1,12 +1,49 @@
 @layer layout {
   .hh-shell {
     position: relative;
-    width: 100%;
-    height: 100%;
+    width: 100dvw;
     height: 100dvh;
     overflow: hidden;
     background: var(--bg-void);
-    font-size: calc(var(--text-sm) * var(--ui-scale));
+    font-family: var(--font-ui);
+    font-size: var(--text-sm);
+    container: shell / size;
+  }
+
+  .hh-cvd-svg-defs {
+    position: absolute;
+    width: 0;
+    height: 0;
+    overflow: hidden;
+    pointer-events: none;
+  }
+
+  /* Hidden-until-focused WCAG 2.2 Skip Links */
+  .hh-skip-links {
+    position: absolute;
+    top: 8px;
+    left: 8px;
+    z-index: 90;
+    display: flex;
+    gap: 6px;
+    pointer-events: none;
+  }
+
+  .hh-skip-link {
+    position: absolute;
+    left: -9999px;
+    padding: 8px 14px;
+    min-height: var(--min-hit-target);
+    border-radius: var(--radius-md);
+    background: var(--accent-gold);
+    color: var(--ink-espresso);
+    font-weight: 700;
+    text-decoration: none;
+    pointer-events: auto;
+  }
+
+  .hh-skip-link:focus {
+    position: static;
   }
 
   .hh-stage {
@@ -46,7 +83,7 @@
   .hh-shell.hud-minimal .hh-status-row,
   .hh-shell.hud-minimal .hh-onboarding-pill,
   .hh-shell.hud-minimal .hh-minimap-card {
-    opacity: 0.25;
+    opacity: 0.3;
   }
 
   .hh-interactive {
@@ -70,18 +107,19 @@
     font-variant-numeric: tabular-nums;
   }
 
-  /* ── TOP BAR 3-COLUMN NON-OVERLAPPING ERGONOMIC FLEX ──────────────────── */
+  /* ── TOP BAR FLUID CONTAINER (container: topbar / inline-size) ────────── */
   .hh-topbar {
     position: absolute;
-    top: max(8px, var(--safe-top));
-    left: max(var(--hud-inset-x), var(--safe-left));
-    right: max(var(--hud-inset-x), var(--safe-right));
+    top: var(--hud-inset-top);
+    left: var(--hud-inset-left);
+    right: var(--hud-inset-right);
     z-index: 20;
     display: flex;
     align-items: flex-start;
     justify-content: space-between;
     gap: 8px;
     pointer-events: none;
+    container: topbar / inline-size;
   }
 
   .hh-top-left {
@@ -111,39 +149,54 @@
     pointer-events: none;
   }
 
-  /* ── BOTTOM DOCK AREA ─────────────────────────────────────────────────── */
+  /* ── BOTTOM DOCK AREA (ZERO NEGATIVE LEFT-SHIFT HACK — FIXES MORPH-2 & BUG-5!) ── */
   .hh-dock-wrap {
     position: absolute;
-    left: 50%;
-    bottom: max(8px, var(--safe-bottom));
-    transform: translateX(-50%);
+    left: var(--hud-inset-left);
+    right: var(--hud-inset-right);
+    bottom: var(--hud-inset-bottom);
     z-index: 22;
     display: flex;
     flex-direction: column;
     align-items: center;
     gap: 5px;
-    max-width: min(736px, calc(100vw - var(--hud-inset-x) * 2 - 24px));
     pointer-events: none;
   }
 
-  .hh-shell.has-open-drawer .hh-dock-wrap {
-    left: calc(50% - min(180px, 16vw));
+  .hh-dock-wrap > .hh-dock {
+    width: fit-content;
+    max-width: min(calc(820px * min(var(--user-ui-scale, 1), 1.35)), 100%);
   }
 
-  /* ── RIGHT-HAND SIDE DRAWER (DESKTOP) ─────────────────────────────────── */
+  /* One-Handed Ergonomic Dock Alignment */
+  .hh-shell[data-dock-align='left'] .hh-dock-wrap {
+    align-items: flex-start;
+  }
+
+  .hh-shell[data-dock-align='right'] .hh-dock-wrap {
+    align-items: flex-end;
+  }
+
+  /* When a Side Drawer is open on wide viewports, bound Dock cleanly inside remaining canvas (NEVER < left inset!) */
+  .hh-shell.has-open-drawer .hh-dock-wrap {
+    left: var(--hud-inset-left);
+    right: calc(var(--hud-inset-right) + var(--drawer-width) + 12px);
+    align-items: center;
+  }
+
+  /* ── RIGHT-HAND SIDE DRAWER ───────────────────────────────────────────── */
   .hh-drawer {
     position: absolute;
-    top: calc(max(8px, var(--safe-top)) + 48px);
-    right: max(var(--hud-inset-x), var(--safe-right));
-    bottom: max(10px, var(--safe-bottom));
-    width: min(var(--drawer-width), calc(100vw - 24px));
+    top: calc(var(--hud-inset-top) + var(--bar-height) + 8px);
+    right: var(--hud-inset-right);
+    bottom: var(--hud-inset-bottom);
+    width: var(--drawer-width);
     z-index: 30;
     display: flex;
     flex-direction: column;
     border-radius: var(--radius-lg);
     overflow: hidden;
-    container-type: inline-size;
-    container-name: drawer;
+    container: drawer / inline-size;
   }
 
   .hh-drawer-body {
@@ -156,17 +209,46 @@
     gap: 10px;
   }
 
-  /* ── TOAST SAFE RAIL (BOTTOM-LEFT, NEVER COVERS CENTER CABIN OR DOCK!) ── */
+  /* ── TOAST SAFE RAIL (ANCHORED DYNAMICALLY ABOVE --dock-height — FIXES BUG-5!) ── */
   .hh-toast-rail {
     position: absolute;
-    left: max(var(--hud-inset-x), var(--safe-left));
-    bottom: max(12px, var(--safe-bottom));
+    left: var(--hud-inset-left);
+    bottom: calc(var(--hud-inset-bottom) + var(--dock-height, 112px) + 10px);
     z-index: 35;
     display: flex;
     flex-direction: column;
     gap: 6px;
-    max-width: min(296px, 23vw);
+    max-width: min(320px, calc(100dvw - var(--hud-inset-left) - var(--hud-inset-right)));
     pointer-events: none;
+  }
+
+  /* ── VISUAL SOUND CAPTIONS LAYER (ANCHORED ABOVE --dock-height, RIGHT/CENTER!) ── */
+  .hh-captions-layer {
+    position: absolute;
+    right: var(--hud-inset-right);
+    bottom: calc(var(--hud-inset-bottom) + var(--dock-height, 112px) + 10px);
+    z-index: 34;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 6px;
+    max-width: min(340px, calc(100dvw - var(--hud-inset-left) - var(--hud-inset-right)));
+    pointer-events: none;
+  }
+
+  .hh-shell.has-open-drawer .hh-captions-layer {
+    right: calc(var(--hud-inset-right) + var(--drawer-width) + 16px);
+    max-width: min(340px, calc(100dvw - var(--drawer-width) - var(--hud-inset-left) - var(--hud-inset-right) - 24px));
+  }
+
+  /* ── PWA UPDATE READY BANNER ──────────────────────────────────────────── */
+  .hh-pwa-banner {
+    position: absolute;
+    top: calc(var(--hud-inset-top) + var(--bar-height) + 10px);
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 42;
+    max-width: min(520px, calc(100dvw - 24px));
   }
 
   /* ── DIEGETIC WORLD CALLOUTS & THREAT CHEVRONS ───────────────────────── */
@@ -191,12 +273,13 @@
   /* ── PHOTO MODE EXIT BUTTON ───────────────────────────────────────────── */
   .hh-photo-exit {
     position: absolute;
-    top: max(16px, var(--safe-top));
-    right: max(16px, var(--safe-right));
+    top: max(16px, var(--hud-inset-top));
+    right: max(16px, var(--hud-inset-right));
     z-index: 60;
     display: inline-flex;
     align-items: center;
     gap: 8px;
+    min-height: var(--min-hit-target);
     padding: 10px 16px;
     border-radius: var(--radius-pill);
     font-weight: 600;

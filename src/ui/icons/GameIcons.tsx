@@ -1,8 +1,11 @@
 import type { ComponentChildren, JSX } from 'preact';
 import {
+  Accessibility,
   AlertTriangle,
   Anchor,
   Bell,
+  BellRing,
+  Bird,
   BookOpen,
   Camera,
   Check,
@@ -19,11 +22,13 @@ import {
   Droplets,
   Eye,
   Flame,
+  FlameKindling,
   FlaskConical,
   Footprints,
   Gauge,
   Gift,
   Hammer,
+  Hand,
   Heart,
   HelpCircle,
   Home,
@@ -34,32 +39,42 @@ import {
   MessageCircle,
   Moon,
   Mountain,
+  Music,
   Navigation,
+  Palette,
   Pause,
   PawPrint,
   Pickaxe,
   Play,
+  Radar,
   RefreshCw,
   RotateCcw,
   RotateCw,
+  ScrollText,
   Settings,
   Shield,
+  ShieldCheck,
+  Shovel,
   Sliders,
   Snowflake,
   Sparkles,
   Sprout,
   Star,
+  Subtitles,
   Sun,
   Thermometer,
   Trash2,
   Trees,
+  Type,
   Upload,
   Users,
   Volume2,
   VolumeX,
+  Waves,
   Wind,
   Wrench,
   X,
+  ZapOff,
   ZoomIn,
   ZoomOut,
 } from 'lucide-preact';
@@ -72,6 +87,7 @@ import type {
   MoonModifier,
   ResourceId,
   ShrineId,
+  TerraformToolId,
   WeatherId,
   WildlifeId,
   WorldLayer,
@@ -83,17 +99,20 @@ export interface IconProps {
   color?: string;
 }
 
-// Re-export commonly used Lucide icons so components stay lean and uniform
 export {
+  Accessibility,
   AlertTriangle,
   Anchor,
   Bell,
+  BellRing,
+  Bird,
   BookOpen,
   Camera,
   Check,
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  CloudLightning,
   Compass,
   Crosshair,
   Crown,
@@ -101,11 +120,13 @@ export {
   Droplets,
   Eye,
   Flame,
+  FlameKindling,
   FlaskConical,
   Footprints,
   Gauge,
   Gift,
   Hammer,
+  Hand,
   Heart,
   HelpCircle,
   Home,
@@ -116,31 +137,42 @@ export {
   MessageCircle,
   Moon,
   Mountain,
+  Music,
   Navigation,
+  Palette,
   Pause,
   PawPrint,
   Pickaxe,
   Play,
+  Radar,
   RefreshCw,
   RotateCcw,
   RotateCw,
+  ScrollText,
   Settings,
   Shield,
+  ShieldCheck,
+  Shovel,
   Sliders,
+  Snowflake,
   Sparkles,
   Sprout,
   Star,
+  Subtitles,
   Sun,
   Thermometer,
   Trash2,
   Trees,
+  Type,
   Upload,
   Users,
   Volume2,
   VolumeX,
+  Waves,
   Wind,
   Wrench,
   X,
+  ZapOff,
   ZoomIn,
   ZoomOut,
 };
@@ -168,7 +200,7 @@ function SvgBase({
   );
 }
 
-/** High-contrast carved timber log icon (replaces invisible dark-brown OS emoji) */
+/** High-contrast carved timber log icon */
 export function TimberIcon({ size = 18, class: cls }: IconProps): JSX.Element {
   return (
     <SvgBase size={size} class={cls}>
@@ -212,7 +244,7 @@ export function EmberIcon({ size = 18, class: cls }: IconProps): JSX.Element {
   );
 }
 
-/** High-contrast glowing Witchstone prism crystal (replaces dark purple orb emoji) */
+/** High-contrast glowing Witchstone prism crystal */
 export function WitchstoneIcon({ size = 18, class: cls }: IconProps): JSX.Element {
   return (
     <SvgBase size={size} class={cls}>
@@ -297,7 +329,7 @@ export function LanternIcon({ size = 18, class: cls }: IconProps): JSX.Element {
   );
 }
 
-/** Subterranean Cavern Archway icon (distinct from Surface Mountain!) */
+/** Subterranean Cavern Archway icon */
 export function CavernArchIcon({ size = 18, class: cls }: IconProps): JSX.Element {
   return (
     <SvgBase size={size} class={cls}>
@@ -330,6 +362,25 @@ export function SurfacePeakIcon({ size = 18, class: cls }: IconProps): JSX.Eleme
   );
 }
 
+/** Autumn Red Fox face medallion icon */
+export function FoxIcon({ size = 18, class: cls }: IconProps): JSX.Element {
+  return (
+    <SvgBase size={size} class={cls}>
+      <polygon
+        points="4,6 9,10 15,10 20,6 19,15 12,20 5,15"
+        fill="#e0662e"
+        stroke="#f8eee2"
+        stroke-width="1.4"
+        stroke-linejoin="round"
+      />
+      <polygon points="6,14 12,20 18,14 14,15 12,17 10,15" fill="#f7efe3" />
+      <circle cx="9.2" cy="13" r="1.1" fill="#1a1118" />
+      <circle cx="14.8" cy="13" r="1.1" fill="#1a1118" />
+      <circle cx="12" cy="18.2" r="1.2" fill="#1a1118" />
+    </SvgBase>
+  );
+}
+
 /** Animated Wind Compass Needle pointing along live weather windAngle */
 export function WindCompassDial({
   angleRad,
@@ -353,18 +404,18 @@ export function WindCompassDial({
   );
 }
 
-/** Crisp SVG Heart Pips (replaces blurry ♥♥♥♡♡ Unicode strings) */
+/** Crisp SVG Heart Pips */
 export function HeartPips({ count, max = 5, size = 14 }: { count: number; max?: number; size?: number }): JSX.Element {
   const filled = Math.max(0, Math.min(max, Math.floor(count)));
   return (
-    <span class="hh-pips" aria-label={`${filled} of ${max} hearts`}>
+    <span class="hh-pips" role="img" aria-label={`${filled} of ${max} hearts`}>
       {Array.from({ length: max }, (_, idx) => (
         <Heart
           key={idx}
           size={size}
           class={idx < filled ? 'hh-pip hh-pip--heart-on' : 'hh-pip hh-pip--off'}
           fill={idx < filled ? '#f6b756' : 'none'}
-          stroke={idx < filled ? '#ffe3a8' : 'rgba(245,235,220,0.36)'}
+          stroke={idx < filled ? '#ffe3a8' : 'rgba(245,235,220,0.42)'}
           strokeWidth={1.8}
         />
       ))}
@@ -372,18 +423,18 @@ export function HeartPips({ count, max = 5, size = 14 }: { count: number; max?: 
   );
 }
 
-/** Crisp SVG Star Pips (replaces blurry ★★★★☆ Unicode strings) */
+/** Crisp SVG Star Pips */
 export function StarPips({ count, max = 5, size = 14 }: { count: number; max?: number; size?: number }): JSX.Element {
   const filled = Math.max(0, Math.min(max, Math.floor(count)));
   return (
-    <span class="hh-pips" aria-label={`${filled} of ${max} stars`}>
+    <span class="hh-pips" role="img" aria-label={`${filled} of ${max} stars`}>
       {Array.from({ length: max }, (_, idx) => (
         <Star
           key={idx}
           size={size}
           class={idx < filled ? 'hh-pip hh-pip--star-on' : 'hh-pip hh-pip--off'}
           fill={idx < filled ? '#ffd166' : 'none'}
-          stroke={idx < filled ? '#fff2c2' : 'rgba(245,235,220,0.36)'}
+          stroke={idx < filled ? '#fff2c2' : 'rgba(245,235,220,0.42)'}
           strokeWidth={1.8}
         />
       ))}
@@ -466,7 +517,14 @@ export function ResourceIcon({
       return <Droplets size={size} class={cls} color="#76f7df" strokeWidth={2} />;
     case 'pumpkin_cider':
     case 'frostward_tea':
-      return <FlaskConical size={size} class={cls} color={resourceId === 'frostward_tea' ? '#9de6ff' : '#ffb84d'} strokeWidth={2} />;
+      return (
+        <FlaskConical
+          size={size}
+          class={cls}
+          color={resourceId === 'frostward_tea' ? '#9de6ff' : '#ffb84d'}
+          strokeWidth={2}
+        />
+      );
     case 'ghostberry_jam':
       return <FlaskConical size={size} class={cls} color="#6be7d5" strokeWidth={2} />;
     case 'warding_incense':
@@ -483,18 +541,43 @@ export function CropIcon({ cropId, size = 18, class: cls }: { cropId: CropId; si
   return <ResourceIcon resourceId={cropId} size={size} class={cls} />;
 }
 
+export function TerraformToolIcon({
+  toolId,
+  size = 18,
+  class: cls,
+}: {
+  toolId: TerraformToolId;
+  size?: number;
+  class?: string;
+}): JSX.Element {
+  switch (toolId) {
+    case 'raise_hill':
+      return <Mountain size={size} class={cls} color="#ffd166" strokeWidth={2} />;
+    case 'lower_basin':
+      return <Shovel size={size} class={cls} color="#ffae57" strokeWidth={2} />;
+    case 'soften_terrace':
+      return <Layers size={size} class={cls} color="#d6d0e0" strokeWidth={2} />;
+    case 'sculpt_water':
+      return <Waves size={size} class={cls} color="#6be7d5" strokeWidth={2} />;
+    case 'plant_grove':
+      return <Trees size={size} class={cls} color="#a4d48c" strokeWidth={2} />;
+  }
+}
+
 export function BuildingCategoryIcon({
   category,
   size = 16,
   class: cls,
 }: {
-  category: BuildingCategory | 'tend';
+  category: BuildingCategory | 'tend' | 'terraform';
   size?: number;
   class?: string;
 }): JSX.Element {
   switch (category) {
     case 'tend':
       return <Sprout size={size} class={cls} strokeWidth={2} />;
+    case 'terraform':
+      return <Mountain size={size} class={cls} strokeWidth={2} />;
     case 'homes':
       return <Home size={size} class={cls} strokeWidth={2} />;
     case 'workplaces':
@@ -568,6 +651,17 @@ export function BuildingIcon({
       return <WitchstoneIcon size={size} class={cls} />;
     case 'glowcap_bed':
       return <GlowcapIcon size={size} class={cls} />;
+    // Rev 5.0 Living-World Sandbox Props
+    case 'hearth_bonfire':
+      return <FlameKindling size={size} class={cls} color="#ff9e42" strokeWidth={1.9} />;
+    case 'wind_chime_post':
+      return <BellRing size={size} class={cls} color="#ffd166" strokeWidth={1.9} />;
+    case 'autumn_birdhouse':
+      return <Bird size={size} class={cls} color="#f5cfa0" strokeWidth={1.9} />;
+    case 'wishing_lantern_arch':
+      return <LanternIcon size={size} class={cls} />;
+    case 'stone_stepping_ford':
+      return <Footprints size={size} class={cls} color="#76f7df" strokeWidth={1.9} />;
   }
 }
 
@@ -668,6 +762,8 @@ export function WildlifeIcon({
       return <Droplets size={size} class={cls} color="#76f7df" strokeWidth={2} />;
     case 'cavern_bat':
       return <CavernArchIcon size={size} class={cls} />;
+    case 'wild_fox':
+      return <FoxIcon size={size} class={cls} />;
   }
 }
 

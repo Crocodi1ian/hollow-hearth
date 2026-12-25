@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import type { LightingUniforms } from '../types.ts';
 
 /**
@@ -107,6 +108,17 @@ export const STORY_COLORS = {
   fishSilver: 0x9ce3de,
   fishCopper: 0xd99b4e,
   batVelvet: 0x3d2c56,
+
+  // Rev 5.0 Systemic Sandbox Props, Wild Fox & Bucket Brigade Accents
+  foxAuburn: 0xd95b26,
+  foxCream: 0xf7efe3,
+  foxDarkEar: 0x3b2218,
+  waterBucketAqua: 0x52c8e8,
+  lanternPaperWarm: 0xffd27a,
+  mossStone: 0x587a4e,
+  emberOrange: 0xff6a1a,
+  fireCoreGold: 0xfff0a8,
+  songbirdBlue: 0x3a527a,
 } as const;
 
 export interface PartOptions {
@@ -379,6 +391,73 @@ export class GeometryBuilder {
       this.pushTri(baseV, baseV + 1, baseV + 2);
       this.pushTri(baseV, baseV + 2, baseV + 3);
     }
+    return this;
+  }
+
+  /**
+   * Add a clean beveled low-poly rounded box backed by Three.js built-in `RoundedBoxGeometry`.
+   * Ideal for sculpted river stepping stones, mossy hearth rings, timber frames & offering dishes.
+   */
+  addRoundedBox(
+    cx: number,
+    cy: number,
+    cz: number,
+    sx: number,
+    sy: number,
+    sz: number,
+    radius: number,
+    colorHex: number,
+    opts: PartOptions = {},
+    segs = 2,
+  ): this {
+    const rx = opts.rotX ?? 0;
+    const ry = opts.rotY ?? 0;
+    const rz = opts.rotZ ?? 0;
+    const emissive = opts.emissive ?? 0;
+    const swayTop = opts.sway ?? 0;
+    const swayBot = opts.swayBase ?? swayTop * 0.25;
+    const ao = opts.aoStrength ?? 0.65;
+
+    const safeRadius = Math.max(0.002, Math.min(radius, Math.min(sx, sy, sz) * 0.44));
+    const safeSegs = Math.max(1, Math.min(4, Math.floor(segs)));
+    const rbGeo = new RoundedBoxGeometry(sx, sy, sz, safeSegs, safeRadius);
+    const pos = rbGeo.getAttribute('position');
+    const norm = rbGeo.getAttribute('normal');
+    const idx = rbGeo.getIndex();
+    const invSy = 1 / Math.max(sy, 0.001);
+    const baseV = this.vertexCount;
+
+    for (let i = 0; i < pos.count; i++) {
+      const lx = pos.getX(i);
+      const ly = pos.getY(i);
+      const lz = pos.getZ(i);
+      const [wx, wy, wz] = this.transformPoint(lx, ly, lz, cx, cy, cz, rx, ry, rz);
+      const [nx, ny, nz] = this.transformNormal(norm.getX(i), norm.getY(i), norm.getZ(i), rx, ry, rz);
+      const y01 = Math.max(0, Math.min(1, ly * invSy + 0.5));
+      const [r, g, b] = this.computeShadedColor(
+        colorHex,
+        y01,
+        ny,
+        emissive,
+        ao,
+        opts.crestColor,
+        opts.creviceColor,
+      );
+      const sw = swayBot + (swayTop - swayBot) * y01;
+      this.pushVertex(wx, wy, wz, nx, ny, nz, r, g, b, emissive, sw);
+    }
+
+    if (idx) {
+      for (let i = 0; i < idx.count; i++) {
+        this.indices.push(baseV + idx.getX(i));
+      }
+    } else {
+      for (let i = 0; i < pos.count; i++) {
+        this.indices.push(baseV + i);
+      }
+    }
+
+    rbGeo.dispose();
     return this;
   }
 
@@ -1464,7 +1543,7 @@ export function createStorybookMaterial(
   const windStrength = opts.windStrength ?? 1.0;
   const isCavernFlag = opts.isCavern ? 1.0 : 0.0;
 
-  mat.customProgramCacheKey = () => `hh4_storybook_${opts.cacheKey}`;
+  mat.customProgramCacheKey = () => `hh5_storybook_${opts.cacheKey}`;
 
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uTime = uniforms.uTime;
@@ -1473,11 +1552,14 @@ export function createStorybookMaterial(
     shader.uniforms.uRainIntensity = uniforms.uRainIntensity;
     shader.uniforms.uFrostIntensity = uniforms.uFrostIntensity;
     shader.uniforms.uLightningFlash = uniforms.uLightningFlash;
+    shader.uniforms.uReduceFlashes = uniforms.uReduceFlashes;
+    shader.uniforms.uReducedMotion = uniforms.uReducedMotion;
     shader.uniforms.uNightFactor = uniforms.uNightFactor;
     shader.uniforms.uCavernBlend = uniforms.uCavernBlend;
     shader.uniforms.uWorldSize = uniforms.uWorldSize;
     shader.uniforms.uFieldTex = uniforms.uFieldTex;
     shader.uniforms.uLightmapTex = uniforms.uLightmapTex;
+    shader.uniforms.uChemTex = uniforms.uChemTex;
     shader.uniforms.uWindScale = { value: windStrength };
     shader.uniforms.uIsCavernMat = { value: isCavernFlag };
 
@@ -1490,6 +1572,7 @@ export function createStorybookMaterial(
         uniform float uTime;
         uniform vec2 uWindDir;
         uniform float uWindSpeed;
+        uniform float uReducedMotion;
         uniform float uWindScale;
         uniform float uIsCavernMat;
         varying float vEmissive;
@@ -1511,12 +1594,13 @@ export function createStorybookMaterial(
         vStoryWorldNormal = normalize(mat3(modelMatrix) * storyObjNormal);
 
         if (aSway > 0.001 && uWindScale > 0.001 && uIsCavernMat < 0.5) {
+          float motionDamp = mix(1.0, 0.28, clamp(uReducedMotion, 0.0, 1.0));
           float wSpd = max(0.08, uWindSpeed);
           vec2 wDir = length(uWindDir) > 0.001 ? normalize(uWindDir) : vec2(0.8, 0.6);
-          float gustPhase = dot(storyAnchorWorld.xz, wDir) * 0.24 - uTime * (1.6 + wSpd * 3.4);
+          float gustPhase = dot(storyAnchorWorld.xz, wDir) * 0.24 - uTime * (1.6 + wSpd * 3.4) * mix(1.0, 0.45, clamp(uReducedMotion, 0.0, 1.0));
           float gustWave = sin(gustPhase) * 0.55 + sin(gustPhase * 2.13 + storyAnchorWorld.x * 0.41) * 0.28 + 0.32;
           float flutter = sin(uTime * (4.2 + wSpd * 4.5) + storyAnchorWorld.x * 1.7 + storyAnchorWorld.z * 1.3) * 0.14;
-          float swayMag = aSway * uWindScale * (0.12 + wSpd * 0.58) * (gustWave + flutter);
+          float swayMag = aSway * uWindScale * motionDamp * (0.12 + wSpd * 0.58) * (gustWave + flutter);
           vec2 worldDisp = wDir * swayMag;
           #ifdef USE_INSTANCING
             vec3 ax = instanceMatrix[0].xyz;
@@ -1543,11 +1627,13 @@ export function createStorybookMaterial(
         uniform float uRainIntensity;
         uniform float uFrostIntensity;
         uniform float uLightningFlash;
+        uniform float uReduceFlashes;
         uniform float uNightFactor;
         uniform float uCavernBlend;
         uniform vec2 uWorldSize;
         uniform sampler2D uFieldTex;
         uniform sampler2D uLightmapTex;
+        uniform sampler2D uChemTex;
         uniform float uIsCavernMat;
         varying float vEmissive;
         varying vec3 vStoryWorldPos;
@@ -1560,6 +1646,7 @@ export function createStorybookMaterial(
         vec2 storyFieldUv = clamp(vStoryWorldPos.xz / max(uWorldSize, vec2(1.0)), 0.0, 1.0);
         vec4 storyField = texture2D(uFieldTex, storyFieldUv);
         vec3 storyLightmap = texture2D(uLightmapTex, storyFieldUv).rgb;
+        vec4 storyChem = texture2D(uChemTex, storyFieldUv);
         float surfaceMask = 1.0 - max(uCavernBlend, uIsCavernMat);
         float upFace = smoothstep(0.20, 0.88, vStoryWorldNormal.y);
 
@@ -1572,7 +1659,8 @@ export function createStorybookMaterial(
           vec3 shroudedCol = vec3(luma * 0.62, luma * 0.66, luma * 0.94);
           diffuseColor.rgb = mix(diffuseColor.rgb, shroudedCol, miasmaAmt * 0.52);
 
-          float frostAmt = uFrostIntensity * surfaceMask * upFace * clamp(0.45 + vStoryWorldPos.y * 0.07, 0.45, 1.0);
+          float localFrost = max(uFrostIntensity, storyChem.g * 0.72);
+          float frostAmt = localFrost * surfaceMask * upFace * clamp(0.45 + vStoryWorldPos.y * 0.07, 0.45, 1.0);
           diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.74, 0.87, 0.99), frostAmt * 0.46);
         }
         `,
@@ -1589,10 +1677,13 @@ export function createStorybookMaterial(
         `#include <emissivemap_fragment>
         float glowTimeBoost = mix(0.68, 1.48, max(uNightFactor, max(uCavernBlend, uIsCavernMat)));
         totalEmissiveRadiance += storyLightmap * diffuseColor.rgb * mix(0.38, 1.12, max(uNightFactor, max(uCavernBlend, uIsCavernMat)));
+        // Subtle warm ground-bounce glow on props/flora near active fires & bonfires (uChemTex.b)
+        totalEmissiveRadiance += vec3(0.42, 0.20, 0.05) * storyChem.b * (1.0 - max(uCavernBlend, uIsCavernMat)) * (1.0 - upFace * 0.45) * 0.35;
         if (vEmissive > 0.01) {
           totalEmissiveRadiance += diffuseColor.rgb * vEmissive * glowTimeBoost;
         }
-        totalEmissiveRadiance += vec3(0.55, 0.72, 0.98) * uLightningFlash * (1.0 - max(uCavernBlend, uIsCavernMat)) * smoothstep(0.25, 0.92, vStoryWorldNormal.y) * 0.34;
+        float flashGuard = 1.0 - clamp(uReduceFlashes, 0.0, 1.0);
+        totalEmissiveRadiance += vec3(0.55, 0.72, 0.98) * uLightningFlash * flashGuard * (1.0 - max(uCavernBlend, uIsCavernMat)) * smoothstep(0.25, 0.92, vStoryWorldNormal.y) * 0.34;
         `,
       );
   };

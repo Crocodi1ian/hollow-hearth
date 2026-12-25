@@ -1,7 +1,7 @@
 import { DEFAULT_CONTENT, type ContentRegistries } from '../content/index.ts';
 import type { SimEvent } from '../core/events.ts';
-import type { BuildingId, RenderQualityPreset, WorldLayer } from '../core/types.ts';
-import type { QualityTier, RenderOverlayState } from '../platform/types.ts';
+import type { BuildingId, RenderQualityPreset, TerraformToolId, WorldLayer } from '../core/types.ts';
+import type { QualityBudget, QualityTier, RenderOverlayState } from '../platform/types.ts';
 import type { WorldSnapshot } from '../sim/types.ts';
 import { AssetRegistry3D } from './assetRegistry.ts';
 import { BuildingsAndShrinesLayer } from './meshes/buildings.ts';
@@ -11,13 +11,13 @@ import type { IEntityAndVfxLayer, SceneContext3D } from './types.ts';
 import { WeatherAndEventVfx } from './vfx/weatherVfx.ts';
 
 /**
- * Authoritative Rev 4.0 3D Assets, Flora, Characters & Weather VFX Orchestrator.
+ * Authoritative Rev 5.0 3D Assets, Sandbox Props, Flora, Characters & Chemistry/Weather VFX Orchestrator.
  * Implements frozen `IEntityAndVfxLayer` from `src/render/types.ts`.
  *
- * Connects seamlessly to `SceneContext3D` owned by `GameRenderer3D` (`@render-world`),
+ * Connects seamlessly to `SceneContext3D` owned by `GameRenderer3D` (`render-governor-world`),
  * cleanly separating Surface (`layer 0`) vs Subterranean Cavern (`layer 1`) scene groups,
- * keeping active entity+flora+VFX draw calls strictly <= 28 (<= 45 budget) and VRAM < 8 MB (<= 24 MB budget),
- * with ZERO per-frame geometry or material allocations!
+ * scaling grass & particle budgets in O(1) via `applyQualityBudget(budget)` without GPU buffer
+ * reallocations, keeping active entity+flora+VFX draw calls comfortably <= 45 desktop / <= 30 mobile!
  */
 export class EntityAndVfxLayer implements IEntityAndVfxLayer {
   public readonly assetKit: AssetRegistry3D;
@@ -59,6 +59,19 @@ export class EntityAndVfxLayer implements IEntityAndVfxLayer {
     this.vfx.setQuality(qualityTier, renderQuality);
   }
 
+  /**
+   * Closed-loop AdaptivePerfGovernor quality scaling hook:
+   * Dynamically adjusts grass/fern `InstancedMesh.count` (`foliageDensity`) and particle budgets
+   * (`particleBudget`) in O(1) without reallocating GPU buffers!
+   */
+  applyQualityBudget(budget: QualityBudget): void {
+    if (!this.initialized) return;
+    this.flora.applyQualityBudget(budget);
+    this.buildings.applyQualityBudget(budget);
+    this.characters.applyQualityBudget(budget);
+    this.vfx.applyQualityBudget(budget);
+  }
+
   consumeEvents(events: readonly SimEvent[], snapshot: WorldSnapshot): void {
     if (!this.initialized || events.length === 0) return;
 
@@ -82,12 +95,22 @@ export class EntityAndVfxLayer implements IEntityAndVfxLayer {
       } else if (ev.type === 'combat:saltBellPulse') {
         const p = ev.payload as { wx: number; wy: number };
         this.buildings.triggerSaltBellPulse(p.wx, p.wy);
+      } else if (ev.type === 'chemistry:windChime') {
+        const p = ev.payload as { wx: number; wy: number };
+        this.buildings.triggerWindChimePulse(p.wx, p.wy);
+      } else if (ev.type === 'sandbox:terraformed') {
+        const p = ev.payload as { tx: number; ty: number; tool: TerraformToolId; waterChanged: boolean };
+        if (p.tool === 'sculpt_water' || p.waterChanged) {
+          this.flora.clearAmbientFootprint(p.tx - 1, p.ty - 1, 3, 3);
+        } else if (p.tool === 'plant_grove') {
+          this.flora.clearAmbientFootprint(p.tx, p.ty, 1, 1);
+        }
       } else if (ev.type === 'tile:changed') {
         const p = ev.payload as { tx: number; ty: number; reason: string; layer?: WorldLayer };
         if ((p.layer ?? 0) === 0 && (p.reason === 'till' || p.reason === 'path' || p.reason === 'building')) {
           this.flora.clearAmbientFootprint(p.tx, p.ty, 1, 1);
         }
-        if (p.reason === 'path' || p.reason === 'building') {
+        if (p.reason === 'path' || p.reason === 'building' || p.reason === 'terraform') {
           this.buildings.invalidateStatic();
         }
       }
@@ -112,7 +135,7 @@ export class EntityAndVfxLayer implements IEntityAndVfxLayer {
     if (!this.initialized) return;
     this.flora.update(snapshot, dtSeconds);
     this.buildings.update(snapshot, overlay, dtSeconds);
-    this.characters.update(snapshot, alpha);
+    this.characters.update(snapshot, alpha, overlay);
     this.vfx.update(snapshot, dtSeconds);
   }
 

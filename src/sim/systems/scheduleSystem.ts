@@ -6,6 +6,11 @@ import { CAVERN_BIOME_INDEX_TO_ID } from '../../world/types.ts';
 import type { SimState, VillagerEntity } from '../types.ts';
 import { hasFestiveSquare } from './economySystem.ts';
 import { hasGoodCompanyAura } from './relationshipSystem.ts';
+import {
+  computeMoodletDeltaSum,
+  mirrorNeedsToLegacyScalars,
+  syncExternalLegacyScalarsToNeeds,
+} from './socialMemorySystem.ts';
 
 export function isLanternNightEligible(state: SimState): boolean {
   if (state.buffs.festivalActiveTonight) return true;
@@ -23,6 +28,9 @@ export function computeVillagerMood(
   if (villager.spookedTimer > 0) return 'spooked';
 
   let score = (villager.warmth + villager.rest + villager.social) / 3;
+  // Rev 5.0 Storybook Moodlets feed directly into villager morale!
+  score += computeMoodletDeltaSum(villager);
+
   if (state.buffs.ciderDaysLeft > 0) score += 15;
   if (state.buffs.frostwardDaysLeft > 0) score += 10;
   if (hasGoodCompanyAura(state, villager)) score += 8;
@@ -67,8 +75,10 @@ export function stepSchedules(
     state.uiRevision++;
 
     for (const v of state.villagers.values()) {
-      v.social = Math.min(100, v.social + 12);
-      v.warmth = Math.min(100, v.warmth + 8);
+      const n = syncExternalLegacyScalarsToNeeds(v);
+      n.belonging = Math.min(100, n.belonging + 12);
+      n.warmth = Math.min(100, n.warmth + 8);
+      mirrorNeedsToLegacyScalars(v);
       if (v.spookedTimer > 0) v.spookedTimer = 0;
     }
 
@@ -109,9 +119,10 @@ export function stepSchedules(
   const emberAuraWarmthBonus = isHarshColdOrStorm ? 22 : 14;
 
   for (const v of state.villagers.values()) {
+    const n = syncExternalLegacyScalarsToNeeds(v);
     const isWatch = v.jobId === 'night_watch';
 
-    // Phase overrides keep schedule responsive even when Dusk Bell is rung early
+    // Phase overrides keep advisory circadian block responsive even when Dusk Bell is rung early
     if (state.phase === 'night') {
       v.scheduleBlock = isWatch ? 'night_patrol' : 'night_shelter';
     } else if (state.phase === 'dusk') {
@@ -140,7 +151,7 @@ export function stepSchedules(
       const cBiome = CAVERN_BIOME_INDEX_TO_ID[state.world.cavern.biomeIndex[state.world.tileIndex(tx, ty)]];
       if (cBiome === 'thermal_spring') {
         warmthTarget = Math.min(100, warmthTarget + 20);
-        v.rest = Math.min(100, v.rest + 0.8);
+        n.rest = Math.min(100, n.rest + 0.8);
       } else {
         warmthTarget = Math.min(100, warmthTarget + 10);
       }
@@ -155,8 +166,8 @@ export function stepSchedules(
       }
     }
 
-    if (v.warmth < warmthTarget) {
-      v.warmth = Math.min(warmthTarget, v.warmth + (v.indoors || v.shelteredInCave ? 1.8 : 0.8));
+    if (n.warmth < warmthTarget) {
+      n.warmth = Math.min(warmthTarget, n.warmth + (v.indoors || v.shelteredInCave ? 1.8 : 0.8));
     } else {
       let chillRate = state.phase === 'night' && !v.indoors && v.layer === 0 ? 0.35 : 0.12;
       if (isHarshColdOrStorm && !v.indoors && v.layer === 0 && !stormShielded) {
@@ -164,7 +175,7 @@ export function stepSchedules(
       } else if (stormShielded) {
         chillRate *= 0.4;
       }
-      v.warmth = Math.max(warmthTarget, v.warmth - chillRate);
+      n.warmth = Math.max(warmthTarget, n.warmth - chillRate);
     }
 
     // 2. Rest Need (0..100)
@@ -172,39 +183,41 @@ export function stepSchedules(
       v.scheduleBlock === 'night_shelter' || v.scheduleBlock === 'watch_sleep';
     if (isSleeping) {
       const hasHome = v.homeId !== null && !state.buildings.get(v.homeId)?.ruined;
-      v.rest = Math.min(100, v.rest + (hasHome ? 2.8 : 1.8));
+      n.rest = Math.min(100, n.rest + (hasHome ? 2.8 : 1.8));
     } else if (
       v.scheduleBlock === 'morning_shift' ||
       v.scheduleBlock === 'afternoon_shift' ||
       v.scheduleBlock === 'night_patrol'
     ) {
-      v.rest = Math.max(10, v.rest - 0.18);
+      n.rest = Math.max(10, n.rest - 0.18);
     } else {
-      v.rest = Math.min(100, v.rest + 0.35);
+      n.rest = Math.min(100, n.rest + 0.35);
     }
 
-    // 3. Social Need (0..100)
+    // 3. Social / Belonging Need (0..100)
     if (v.scheduleBlock === 'midday_social' || state.isLanternNight) {
-      v.social = Math.min(100, v.social + (state.isLanternNight ? 2.8 : 1.6));
+      n.belonging = Math.min(100, n.belonging + (state.isLanternNight ? 2.8 : 1.6));
     } else if (hasGoodCompanyAura(state, v)) {
-      v.social = Math.min(100, v.social + 0.5);
+      n.belonging = Math.min(100, n.belonging + 0.5);
     } else {
-      v.social = Math.max(15, v.social - 0.1);
+      n.belonging = Math.max(15, n.belonging - 0.1);
     }
 
     // Cozy hearth-gathering lift while sheltering indoors or inside a cave during rain/storms
     if (isRainOrStorm && (v.indoors || v.shelteredInCave)) {
-      v.social = Math.min(100, v.social + 0.45);
-      v.warmth = Math.min(100, v.warmth + 0.4);
+      n.belonging = Math.min(100, n.belonging + 0.45);
+      n.warmth = Math.min(100, n.warmth + 0.4);
     }
 
     if (hasActiveBaker) {
-      v.social = Math.min(100, v.social + 0.2);
-      v.warmth = Math.min(100, v.warmth + 0.15);
+      n.belonging = Math.min(100, n.belonging + 0.2);
+      n.warmth = Math.min(100, n.warmth + 0.15);
     }
     if (festiveSquare) {
-      v.social = Math.min(100, v.social + 0.25);
+      n.belonging = Math.min(100, n.belonging + 0.25);
     }
+
+    mirrorNeedsToLegacyScalars(v);
 
     const nextMood = computeVillagerMood(state, v);
     if (nextMood !== v.mood) {

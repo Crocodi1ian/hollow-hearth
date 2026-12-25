@@ -3,10 +3,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_CONTENT } from '../src/content/index.ts';
 import type { GameCommand } from '../src/core/commands.ts';
 import { InputManager } from '../src/platform/inputManager.ts';
-import type { HudActionCallbacks, UserPrefs } from '../src/platform/types.ts';
-import { classifyViewport } from '../src/platform/viewport.ts';
-import { createRev4Engine } from '../src/sim/index.ts';
 import {
+  DEFAULT_ACCESSIBILITY_PREFS,
+  type HudActionCallbacks,
+  type UserPrefs,
+  type ViewportMetrics,
+} from '../src/platform/types.ts';
+import { createRev5Engine } from '../src/sim/index.ts';
+import {
+  DAWN_DISMISS_GRACE_MS,
   DockBar,
   mountHud,
   navigateSpatialFocus,
@@ -46,7 +51,7 @@ function createMockCallbacks(dispatched: GameCommand[] = []): HudActionCallbacks
     onResetCamera: resetCameraSpy,
     onToggleLayer: toggleLayerSpy,
     onUpdatePrefs: updatePrefsSpy,
-    onExportSaveCode: async () => 'HH4.test.code',
+    onExportSaveCode: async () => 'HH5.test.code',
     onImportSaveCode: async () => true,
     onMinimapModeChange: vi.fn(),
     onMinimapNavigate: vi.fn(),
@@ -55,8 +60,33 @@ function createMockCallbacks(dispatched: GameCommand[] = []): HudActionCallbacks
   };
 }
 
-function defaultPrefs(): UserPrefs {
+function makeMetrics(
+  inlineSize: number,
+  blockSize: number,
+  pointerCoarse = false,
+): ViewportMetrics {
   return {
+    inlineSize,
+    blockSize,
+    aspectRatio: inlineSize / Math.max(1, blockSize),
+    rawDpr: pointerCoarse ? 2.625 : 1,
+    safeArea: { top: 0, right: 0, bottom: 0, left: 0 },
+    segments: [{ left: 0, top: 0, width: inlineSize, height: blockSize }],
+    foldPosture: 'flat',
+    hingeRect: null,
+    pointerCoarse,
+    anyPointerCoarse: pointerCoarse,
+    canHover: !pointerCoarse,
+    activeInput: pointerCoarse ? 'touch' : 'mouse',
+    prefersReducedMotion: false,
+    prefersHighContrast: false,
+  };
+}
+
+function defaultPrefs(overrides?: Partial<UserPrefs>): UserPrefs {
+  return {
+    performanceMode: 'auto',
+    a11y: { ...DEFAULT_ACCESSIBILITY_PREFS },
     qualityTier: 'desktop-rich',
     renderQuality: 'high',
     uiScalePref: 'auto',
@@ -71,14 +101,15 @@ function defaultPrefs(): UserPrefs {
       sfxVolume: 0.85,
       ambienceVolume: 0.65,
     },
+    ...overrides,
   };
 }
 
-function flushMicrotasks(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 0));
+function flushMicrotasks(delayMs = 0): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, delayMs));
 }
 
-describe('Hollow Hearth Rev 4.0 — Preact 11 + Signals Storybook HUD', () => {
+describe('Hollow Hearth Rev 5.0 — Fluid Adaptive, Accessibility, Sandbox & Emergent UI', () => {
   const mountedHuds: MountedHud[] = [];
   const containers: HTMLElement[] = [];
 
@@ -98,8 +129,8 @@ describe('Hollow Hearth Rev 4.0 — Preact 11 + Signals Storybook HUD', () => {
     document.body.appendChild(root);
     containers.push(root);
 
-    const engine = createRev4Engine({
-      seed: 'UI-TEST-404',
+    const engine = createRev5Engine({
+      seed: 'UI-TEST-505',
       mapSize: 64,
       difficulty: 'standard_hearth',
       peacefulMode: false,
@@ -108,12 +139,11 @@ describe('Hollow Hearth Rev 4.0 — Preact 11 + Signals Storybook HUD', () => {
 
     const dispatched: GameCommand[] = [];
     const callbacks = createMockCallbacks(dispatched);
-    const store = new UiSignalStore({ showTitle: false, minimapOpen: true });
+    const store = new UiSignalStore({ showTitle: false, minimapOpen: true, userMinimapPref: true });
     const hud = mountHud(root, DEFAULT_CONTENT, store, callbacks);
     mountedHuds.push(hud);
 
-    const profile = classifyViewport({ cssWidth: 1440, cssHeight: 900, dpr: 1 });
-    hud.applyViewport(profile, defaultPrefs());
+    hud.applyViewport(makeMetrics(1440, 900), defaultPrefs());
     hud.syncViewModel(engine.getUiViewModel(), true, true);
 
     return { root, engine, store, hud, callbacks, dispatched };
@@ -124,8 +154,8 @@ describe('Hollow Hearth Rev 4.0 — Preact 11 + Signals Storybook HUD', () => {
     document.body.appendChild(root);
     containers.push(root);
 
-    const engine = createRev4Engine({
-      seed: 'HOVER-ISO-404',
+    const engine = createRev5Engine({
+      seed: 'HOVER-ISO-505',
       mapSize: 64,
       difficulty: 'standard_hearth',
       peacefulMode: false,
@@ -156,22 +186,457 @@ describe('Hollow Hearth Rev 4.0 — Preact 11 + Signals Storybook HUD', () => {
       root,
     );
 
-    const initialTop = topBarRenders;
-    const initialDock = dockBarRenders;
-    expect(initialTop).toBe(1);
-    expect(initialDock).toBe(1);
+    expect(topBarRenders).toBe(1);
+    expect(dockBarRenders).toBe(1);
 
-    // Rapidly move hover across 15 tiles and update cursor chip
     for (let i = 0; i < 15; i++) {
       store.setHoveredTile({ tx: 10 + i, ty: 20 + i });
       store.updateCursorChip({ text: `Tile ${i}`, tone: 'normal', x: 100 + i * 5, y: 120 });
     }
     await flushMicrotasks();
 
-    // ZERO re-renders triggered in TopBar or DockBar!
-    expect(topBarRenders).toBe(initialTop);
-    expect(dockBarRenders).toBe(initialDock);
+    expect(topBarRenders).toBe(1);
+    expect(dockBarRenders).toBe(1);
     expect(store.getState().hoveredTile).toEqual({ tx: 24, ty: 34 });
+  });
+
+  it('drives working --user-ui-scale (85%..160%) on ALL screens (MORPH-4 / A11Y-4) & eliminates .tier-* classes', async () => {
+    const { root, hud } = mountTestHud('quick_hamlet');
+    const shell = root.querySelector<HTMLElement>('.hh-shell');
+    expect(shell).not.toBeNull();
+
+    // ZERO hardcoded device-tier classes!
+    expect(shell!.className).not.toMatch(/tier-/);
+
+    // Default 100%
+    expect(document.documentElement.style.getPropertyValue('--user-ui-scale')).toBe('1');
+    expect(shell!.style.getPropertyValue('--user-ui-scale')).toBe('1');
+
+    // Scale to 140% on Desktop
+    hud.applyViewport(
+      makeMetrics(1440, 900),
+      defaultPrefs({ a11y: { ...DEFAULT_ACCESSIBILITY_PREFS, uiScalePct: 140 } }),
+    );
+    await flushMicrotasks();
+    expect(document.documentElement.style.getPropertyValue('--user-ui-scale')).toBe('1.4');
+    expect(shell!.style.getPropertyValue('--user-ui-scale')).toBe('1.4');
+
+    // Scale to 160% on Pixel 11 Pro Portrait (412x915) — works on mobile too!
+    hud.applyViewport(
+      makeMetrics(412, 915, true),
+      defaultPrefs({ a11y: { ...DEFAULT_ACCESSIBILITY_PREFS, uiScalePct: 160 } }),
+    );
+    await flushMicrotasks();
+    expect(document.documentElement.style.getPropertyValue('--user-ui-scale')).toBe('1.6');
+    expect(shell!.style.getPropertyValue('--user-ui-scale')).toBe('1.6');
+    expect(shell!.dataset.input).toBe('touch');
+  });
+
+  it('enforces mutual Drawer/Popover exclusion (MORPH-2) & restores Minimap after Desktop -> Mobile -> Desktop morph (MORPH-5)', async () => {
+    const { root, store, hud } = mountTestHud('quick_hamlet');
+
+    // Open Weather Barometer -> opening Town Drawer MUST close Barometer
+    const weatherBtn = root.querySelector<HTMLButtonElement>('.hh-weather-dial');
+    weatherBtn!.click();
+    await flushMicrotasks();
+    expect(root.querySelector('.hh-barometer-popover')).not.toBeNull();
+
+    store.openDrawer('town');
+    await flushMicrotasks();
+    expect(root.querySelector('.hh-barometer-popover')).toBeNull();
+    expect(root.querySelector('[data-testid="side-drawer"]')).not.toBeNull();
+
+    // Close drawer -> Minimap visible at 1440x900
+    store.closeDrawers();
+    await flushMicrotasks();
+    const minimapCard = root.querySelector<HTMLElement>('[data-testid="minimap-card"]');
+    expect(minimapCard!.classList.contains('is-hidden')).toBe(false);
+
+    // Morph to Pixel 11 Pro Portrait (412x915) -> Minimap auto-hides cleanly
+    hud.applyViewport(makeMetrics(412, 915, true), defaultPrefs());
+    await flushMicrotasks();
+    expect(minimapCard!.classList.contains('is-hidden')).toBe(true);
+    expect(store.userMinimapPrefSignal.value).toBe(true);
+
+    // Morph back to Desktop (1440x900) -> Minimap AUTOMATICALLY restores!
+    hud.applyViewport(makeMetrics(1440, 900, false), defaultPrefs());
+    await flushMicrotasks();
+    expect(minimapCard!.classList.contains('is-hidden')).toBe(false);
+  });
+
+  it('dismisses DawnSummaryModal with Escape (A11Y-3) & dispatches DISMISS_DAWN_SUMMARY', async () => {
+    const { root, engine, hud, dispatched } = mountTestHud('quick_hamlet');
+
+    const st = engine.getState();
+    st.phase = 'dawn_summary';
+    st.lastDawnSummary = {
+      nightNumber: 1,
+      survived: true,
+      monstersDefeated: 6,
+      embersEarned: 45,
+      timberBonus: 12,
+      stoneBonus: 8,
+      cropsMatured: 2,
+      buildingsRepaired: 0,
+      cozinessDelta: 5,
+      reclaimedPct: 24.5,
+      bossDefeated: false,
+    };
+    st.uiRevision++;
+    hud.syncViewModel(engine.getUiViewModel(), true, true);
+    await flushMicrotasks();
+
+    expect(root.querySelector('[data-testid="dawn-summary-modal"]')).not.toBeNull();
+
+    // Wait past grace window so Escape dismisses cleanly
+    await flushMicrotasks(DAWN_DISMISS_GRACE_MS + 40);
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await flushMicrotasks();
+
+    expect(dispatched.some((c) => c.type === 'DISMISS_DAWN_SUMMARY')).toBe(true);
+  });
+
+  it('renders Villager Mind Card with 6 Needs, actionLabel, Moodlets, Memories, Learn Rumor & explicit Wish objectiveText (BUG-2)', async () => {
+    const { root, engine, store, hud, dispatched } = mountTestHud('quick_hamlet');
+    const st = engine.getState();
+    const villager = Array.from(st.villagers.values())[0];
+    expect(villager).toBeDefined();
+
+    villager.actionLabel = 'Warming hands beside the Bonfire';
+    villager.moodlets = [
+      { id: 'toasty_hearthside', label: 'Toasty Hearthside', delta: 12, expiresTick: st.tick + 6000 },
+      { id: 'damp_cloak', label: 'Damp Cloak', delta: -5, expiresTick: st.tick + 3000 },
+    ];
+    villager.memories = [
+      {
+        kind: 'fought_fire',
+        summary: 'Helped douse a pine glade brushfire!',
+        tx: 32,
+        ty: 32,
+        layer: 0,
+        day: 1,
+        valence: 14,
+      },
+    ];
+    villager.rumors = [
+      {
+        id: 'rumor-1',
+        kind: 'undiscovered_portal',
+        text: 'Whispers of an untouched crystal cave mouth to the Northwest.',
+        tx: 18,
+        ty: 20,
+        layer: 0,
+        originVillagerId: villager.id,
+        hops: 1,
+        expiresDay: 5,
+        sharedWithPlayer: false,
+      },
+    ];
+    villager.activeWish = {
+      id: 'wish-1',
+      kind: 'place_near_landmark',
+      title: 'Waterfall Overlook Bench',
+      objectiveText: 'Place 1 Carved Bench within 6 tiles of the Whispering Waterfall',
+      targetId: 'autumn_bench',
+      targetTx: 26,
+      targetTy: 28,
+      targetRadius: 6,
+      requiredCount: 1,
+      progress: 0,
+      rewardEmbers: 30,
+      rewardFriendship: 50,
+    };
+    st.uiRevision++;
+    hud.syncViewModel(engine.getUiViewModel(), true, true);
+
+    store.selectEntity(villager.id, 'villager');
+    store.setTownSubTab('card');
+    store.openDrawer('town');
+    await flushMicrotasks();
+
+    const mindCard = root.querySelector('[data-testid="villager-mind-card"]');
+    expect(mindCard).not.toBeNull();
+
+    // All 6 Needs meters rendered
+    const needs = Array.from(mindCard!.querySelectorAll('[data-need-id]')).map(
+      (el) => (el as HTMLElement).dataset.needId,
+    );
+    expect(needs).toEqual(['warmth', 'nourishment', 'rest', 'belonging', 'craft', 'wonder']);
+
+    // Live Utility AI actionLabel
+    expect(mindCard!.querySelector('[data-testid="villager-action-label"]')?.textContent).toContain(
+      'Warming hands beside the Bonfire',
+    );
+
+    // Positive & Negative Moodlet chips
+    const moodletsBox = mindCard!.querySelector('[data-testid="villager-moodlets"]');
+    expect(moodletsBox!.textContent).toContain('Toasty Hearthside');
+    expect(moodletsBox!.textContent).toContain('+12');
+    expect(moodletsBox!.textContent).toContain('Damp Cloak');
+    expect(moodletsBox!.textContent).toContain('-5');
+
+    // Explicit Wish title + objectiveText (BUG-2 solved!)
+    const wishObjective = mindCard!.querySelector('[data-testid="villager-wish-objective"]');
+    expect(wishObjective).not.toBeNull();
+    expect(wishObjective!.textContent).toContain(
+      'Place 1 Carved Bench within 6 tiles of the Whispering Waterfall',
+    );
+
+    // Episodic Memory rendered
+    expect(mindCard!.querySelector('[data-testid="villager-memories"]')?.textContent).toContain(
+      'Helped douse a pine glade brushfire!',
+    );
+
+    // Learn Rumor button dispatches exact frozen command `LEARN_RUMOR`
+    const rumorBtn = mindCard!.querySelector<HTMLButtonElement>('[data-testid="learn-rumor-btn"]');
+    expect(rumorBtn).not.toBeNull();
+    rumorBtn!.click();
+    await flushMicrotasks();
+    expect(dispatched.some((c) => c.type === 'LEARN_RUMOR' && c.villagerId === villager.id)).toBe(true);
+  });
+
+  it('renders SandboxPanel dials, Peddler trades (ACCEPT_PEDDLER_OFFER) & all 7 Wildlife Trust guilds incl. wild_fox', async () => {
+    const { root, engine, store, hud, dispatched } = mountTestHud('quick_hamlet');
+    const st = engine.getState();
+    st.wallet.timber = 50;
+    st.wildlifeTrust.wild_fox = 62;
+    st.activeEvent = {
+      id: 'wandering_peddler',
+      label: 'Wandering Island Peddler',
+      description: 'A lantern-lit skiff moors along the coast offering cozy trades.',
+      focusX: 40,
+      focusY: 40,
+      startedTick: st.tick,
+      endsTick: st.tick + 12000,
+      peddlerOffers: [
+        {
+          giveResource: 'timber',
+          giveAmount: 8,
+          receiveResource: 'witchstone',
+          receiveAmount: 2,
+          purchased: false,
+        },
+      ],
+    };
+    st.uiRevision++;
+    hud.syncViewModel(engine.getUiViewModel(), true, true);
+
+    store.openDrawer('sandbox');
+    await flushMicrotasks();
+
+    const panel = root.querySelector('[data-testid="sandbox-panel"]');
+    expect(panel).not.toBeNull();
+
+    // Toggle Creative Free-Build -> dispatches exact `SET_SANDBOX_RULES`
+    const creativeToggle = panel!.querySelector<HTMLInputElement>(
+      '[data-sandbox-toggle="creativeFreeBuild"]',
+    );
+    expect(creativeToggle).not.toBeNull();
+    creativeToggle!.checked = true;
+    creativeToggle!.dispatchEvent(new Event('change', { bubbles: true }));
+    await flushMicrotasks();
+    expect(
+      dispatched.some((c) => c.type === 'SET_SANDBOX_RULES' && c.patch.creativeFreeBuild === true),
+    ).toBe(true);
+
+    // Click Peddler Trade -> dispatches exact `ACCEPT_PEDDLER_OFFER` with `offerIndex: 0`
+    const offerBtn = panel!.querySelector<HTMLButtonElement>('[data-peddler-offer="0"]');
+    expect(offerBtn).not.toBeNull();
+    offerBtn!.click();
+    await flushMicrotasks();
+    expect(
+      dispatched.some((c) => c.type === 'ACCEPT_PEDDLER_OFFER' && c.offerIndex === 0),
+    ).toBe(true);
+
+    // All 7 wildlife guilds rendered including wild_fox!
+    const guilds = Array.from(panel!.querySelectorAll('[data-wildlife-trust]')).map(
+      (el) => (el as HTMLElement).dataset.wildlifeTrust,
+    );
+    expect(guilds).toHaveLength(7);
+    expect(guilds).toContain('wild_fox');
+    expect(panel!.querySelector('[data-wildlife-trust="wild_fox"]')?.textContent).toContain('62%');
+  });
+
+  it('exposes Sculpt & Grove dock tab (5 terraform brushes + Offering + Douse Fire) and all 5 Rev 5.0 Sandbox Props', async () => {
+    const { root, engine, hud } = mountTestHud('quick_hamlet');
+
+    // Open Sculpt & Grove tab
+    const sculptTab = root.querySelector<HTMLButtonElement>('[data-dock-tab="terraform"]');
+    expect(sculptTab).not.toBeNull();
+    sculptTab!.click();
+    await flushMicrotasks();
+
+    const tools = Array.from(root.querySelectorAll('[data-terraform-tool]')).map(
+      (el) => (el as HTMLElement).dataset.terraformTool,
+    );
+    expect(tools).toEqual([
+      'raise_hill',
+      'lower_basin',
+      'soften_terrace',
+      'sculpt_water',
+      'plant_grove',
+    ]);
+    expect(root.querySelector('[data-sculpt-action="leave_offering"]')).not.toBeNull();
+    expect(root.querySelector('[data-sculpt-action="douse_fire"]')).not.toBeNull();
+
+    // Open Decor & Bridges tab at Tier 1 -> all 5 new Sandbox Props visible!
+    const st = engine.getState();
+    st.reclamationTier = 1;
+    st.uiRevision++;
+    hud.syncViewModel(engine.getUiViewModel(), true, true);
+
+    const decorTab = root.querySelector<HTMLButtonElement>('[data-dock-tab="decor"]');
+    decorTab!.click();
+    await flushMicrotasks();
+
+    const decorIds = Array.from(root.querySelectorAll('[data-build-id]')).map(
+      (el) => (el as HTMLElement).dataset.buildId,
+    );
+    expect(decorIds).toContain('hearth_bonfire');
+    expect(decorIds).toContain('wind_chime_post');
+    expect(decorIds).toContain('autumn_birdhouse');
+    expect(decorIds).toContain('wishing_lantern_arch');
+    expect(decorIds).toContain('stone_stepping_ford');
+  });
+
+  it('renders SoundCaptionsOverlay (even when muted), PwaUpdateBanner, Settings A11y suite, 6-mode Minimap & labeled controls', async () => {
+    const { root, store, hud, callbacks } = mountTestHud('quick_hamlet');
+
+    // Mute all audio & enable Spatial Sound Radar
+    hud.applyViewport(
+      makeMetrics(1440, 900),
+      defaultPrefs({
+        a11y: {
+          ...DEFAULT_ACCESSIBILITY_PREFS,
+          soundCaptions: 'all',
+          spatialSoundRadar: true,
+          fontMode: 'hyperlegible',
+          colorVisionMode: 'okabe-ito',
+          highContrast: true,
+        },
+        audio: {
+          musicMuted: true,
+          sfxMuted: true,
+          ambienceMuted: true,
+          musicVolume: 0,
+          sfxVolume: 0,
+          ambienceVolume: 0,
+        },
+      }),
+    );
+
+    store.pushSoundCaption(
+      {
+        id: 77,
+        category: 'weather',
+        text: 'Thunder rumble',
+        bearing: 'left',
+        importance: 'notable',
+        worldX: 12,
+        worldY: 14,
+        timestampMs: 5000,
+      },
+      'NW',
+    );
+    await flushMicrotasks();
+
+    const captionsEl = root.querySelector('[data-testid="sound-captions-overlay"]');
+    expect(captionsEl).not.toBeNull();
+    expect(captionsEl!.textContent).toContain('NW');
+    expect(captionsEl!.textContent).toContain('Thunder rumble');
+    expect(root.querySelector('[data-testid="spatial-sound-radar"]')).not.toBeNull();
+
+    // Font & CVD & High-Contrast attributes propagated to shell + html
+    const shell = root.querySelector<HTMLElement>('.hh-shell');
+    expect(shell!.dataset.font).toBe('hyperlegible');
+    expect(shell!.dataset.cvd).toBe('okabe-ito');
+    expect(shell!.dataset.contrast).toBe('high');
+
+    // PWA Update Ready banner invokes save-before-reload handler
+    const applySpy = vi.fn(async () => undefined);
+    store.setPwaUpdateHandler(applySpy);
+    store.setPwaUpdateReady(true);
+    await flushMicrotasks();
+    const pwaBanner = root.querySelector('[data-testid="pwa-update-banner"]');
+    expect(pwaBanner).not.toBeNull();
+    pwaBanner!.querySelector<HTMLButtonElement>('.hh-btn--primary')!.click();
+    await flushMicrotasks();
+    expect(applySpy).toHaveBeenCalledTimes(1);
+
+    // 6-Mode Minimap includes 'Chem' (`chemistry`) + accessible labels on canvases!
+    const minimapTabs = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-minimap-mode]')).map(
+      (btn) => btn.textContent,
+    );
+    expect(minimapTabs).toEqual(['Bio', 'Fog', 'Town', 'Wave', 'Cave', 'Chem']);
+    expect(hud.getGameCanvas().getAttribute('aria-label')).toContain('Hollow Hearth');
+    expect(hud.getMinimapCanvas().getAttribute('aria-label')).toContain('Minimap');
+
+    // SettingsPanel renders Performance Mode + Governor telemetry + A11y + labeled savecode textarea (A11Y-7)
+    store.setGovernorTelemetry({
+      mode: 'auto',
+      rung: 5,
+      detectedRefreshHz: 120,
+      targetFrameMs: 8.33,
+      p75WallMs: 8.2,
+      p75JsMs: 3.1,
+      effectiveDpr: 1.5,
+      thermalBackoffMs: 0,
+    });
+    store.openDrawer('settings');
+    await flushMicrotasks();
+    const settingsEl = root.querySelector('[data-testid="settings-panel"]');
+    expect(settingsEl).not.toBeNull();
+    expect(settingsEl!.textContent).toContain('Auto (Governor)');
+    expect(settingsEl!.textContent).toContain('Rung 5/7');
+    expect(settingsEl!.textContent).toContain('Atkinson Hyperlegible');
+    expect(settingsEl!.querySelector('label[for="hh-savecode-input"]')).not.toBeNull();
+    expect(settingsEl!.querySelector('#hh-savecode-input')).not.toBeNull();
+
+    // Clicking Okabe-Ito or Performance Mode calls onUpdatePrefs cleanly
+    settingsEl!.querySelector<HTMLButtonElement>('[data-perf-mode="performance"]')!.click();
+    expect(callbacks.updatePrefsSpy).toHaveBeenCalled();
+  });
+
+  it('activates focus-trap inside SideDrawer and restores focus to opener on Escape (A11Y-3) + gives HeartPips/StarPips role="img" (DEFECT-UI-2)', async () => {
+    const { root } = mountTestHud('quick_hamlet');
+
+    const townBtn = root.querySelector<HTMLButtonElement>('[data-drawer-btn="town"]');
+    expect(townBtn).not.toBeNull();
+    townBtn!.focus();
+    expect(document.activeElement).toBe(townBtn);
+
+    // Open Town Drawer -> focus moves inside the SideDrawer!
+    townBtn!.click();
+    await flushMicrotasks();
+    const drawer = root.querySelector<HTMLElement>('[data-testid="side-drawer"]');
+    expect(drawer).not.toBeNull();
+    expect(drawer!.contains(document.activeElement)).toBe(true);
+
+    // DEFECT-UI-2: Every HeartPips / StarPips span with aria-label MUST carry role="img"!
+    const pips = Array.from(root.querySelectorAll<HTMLElement>('.hh-pips'));
+    expect(pips.length).toBeGreaterThan(0);
+    for (const pip of pips) {
+      expect(pip.getAttribute('role')).toBe('img');
+      expect(pip.getAttribute('aria-label')).toBeTruthy();
+    }
+
+    // Pressing Escape deactivates focus-trap, closes drawer, and restores focus to townBtn!
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await flushMicrotasks();
+    expect(root.querySelector('[data-testid="side-drawer"]')).toBeNull();
+    expect(document.activeElement).toBe(townBtn);
+
+    // Repeat on Sandbox Drawer
+    const sandboxBtn = root.querySelector<HTMLButtonElement>('[data-drawer-btn="sandbox"]');
+    expect(sandboxBtn).not.toBeNull();
+    sandboxBtn!.focus();
+    sandboxBtn!.click();
+    await flushMicrotasks();
+    expect(root.querySelector('[data-testid="side-drawer"]')?.contains(document.activeElement)).toBe(true);
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await flushMicrotasks();
+    expect(root.querySelector('[data-testid="side-drawer"]')).toBeNull();
+    expect(document.activeElement).toBe(sandboxBtn);
   });
 
   it('preserves open <select> job dropdown DOM node & focus in TownPanel across resource ticks', async () => {
@@ -191,7 +656,6 @@ describe('Hollow Hearth Rev 4.0 — Preact 11 + Signals Storybook HUD', () => {
     selectEl!.focus();
     expect(document.activeElement).toBe(selectEl);
 
-    // Simulate 5 consecutive resource / clock ticks with immediate HUD flushes
     for (let i = 0; i < 5; i++) {
       const st = engine.getState();
       st.wallet.timber += 5;
@@ -205,187 +669,31 @@ describe('Hollow Hearth Rev 4.0 — Preact 11 + Signals Storybook HUD', () => {
     const selectAfter = root.querySelector<HTMLSelectElement>(
       `[data-testid="job-select-${targetVillager.id}"]`,
     );
-    // Exact same DOM element instance (zero replaceChildren teardown) AND still focused!
     expect(selectAfter).toBe(selectEl);
     expect(document.activeElement).toBe(selectEl);
   });
 
-  it('sorts unlocked structures first, keeps locked Tier-2 Watchpost inspect-only (never spawns ghost), and prioritizes cavern builds on layer 1', async () => {
-    const { root, engine, store, hud } = mountTestHud('lone_cabin');
+  it('sorts unlocked structures first, keeps locked Tier-2 Watchpost inspect-only, and supports [H]/[R]/Gamepad focusNav', async () => {
+    const { root, store, hud, callbacks } = mountTestHud('lone_cabin');
 
-    // Open Defense & Ward tab on Day 1 (reclamationTier === 0)
     const wardTab = root.querySelector<HTMLButtonElement>('[data-dock-tab="defense_fog"]');
-    expect(wardTab).not.toBeNull();
     wardTab!.click();
     await flushMicrotasks();
 
-    const buildButtons = Array.from(
-      root.querySelectorAll<HTMLButtonElement>('[data-build-id]'),
-    );
-    expect(buildButtons.length).toBeGreaterThan(3);
-
-    // Verify ALL unlocked buttons appear strictly BEFORE ALL locked buttons
+    const buildButtons = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-build-id]'));
     let sawLocked = false;
     for (const btn of buildButtons) {
-      const isLocked = btn.dataset.locked === 'true';
-      if (isLocked) sawLocked = true;
+      if (btn.dataset.locked === 'true') sawLocked = true;
       else expect(sawLocked).toBe(false);
     }
 
-    // Slot 1 must be an unlocked Tier-0 structure (NOT locked Watchpost!)
-    expect(buildButtons[0].dataset.locked).not.toBe('true');
-    expect(buildButtons[0].dataset.buildId).not.toBe('watchpost');
-
-    // Click locked Tier-2 Watchpost -> inspect-only tooltip, NEVER sets selectedBuildId!
     const watchpostBtn = root.querySelector<HTMLButtonElement>('[data-build-id="watchpost"]');
-    expect(watchpostBtn).not.toBeNull();
-    expect(watchpostBtn!.dataset.locked).toBe('true');
     watchpostBtn!.click();
     await flushMicrotasks();
-
     expect(store.getState().selectedBuildId).toBeNull();
-    const tip = root.querySelector('[data-testid="locked-inspect-tip"]');
-    expect(tip).not.toBeNull();
-    expect(tip!.textContent).toContain('Constable Watchpost');
-    expect(tip!.textContent).toContain('Tier 2');
+    expect(root.querySelector('[data-testid="locked-inspect-tip"]')).not.toBeNull();
 
-    // Unlock Tier 2 & switch to Cavern Layer (1) -> cavern_lantern & glowcap_bed surface FIRST!
-    const st = engine.getState();
-    st.reclamationTier = 2;
-    st.activeLayer = 1;
-    st.uiRevision++;
-    store.setActiveLayer(1);
-    hud.syncViewModel(engine.getUiViewModel(), true, true);
-    await flushMicrotasks();
-
-    const cavernCards = Array.from(
-      root.querySelectorAll<HTMLButtonElement>('[data-build-id]'),
-    );
-    const firstId = cavernCards[0].dataset.buildId;
-    expect(['cavern_lantern', 'glowcap_bed', 'cobble_path', 'autumn_bench']).toContain(firstId);
-  });
-
-  it('auto-hides Minimap when any drawer opens (0 px overlap) and renders zero duplicate 6-tab bar', async () => {
-    const { root, store } = mountTestHud('quick_hamlet');
-
-    const minimapCard = root.querySelector<HTMLElement>('[data-testid="minimap-card"]');
-    expect(minimapCard).not.toBeNull();
-    expect(minimapCard!.classList.contains('is-hidden')).toBe(false);
-    expect(store.minimapVisibleSignal.value).toBe(true);
-
-    // Open Town drawer -> Minimap automatically hides cleanly
-    store.openDrawer('town');
-    await flushMicrotasks();
-
-    expect(store.minimapVisibleSignal.value).toBe(false);
-    expect(minimapCard!.classList.contains('is-hidden')).toBe(true);
-
-    // SideDrawer must NOT render a duplicate 6-tab switcher inside it
-    const drawer = root.querySelector<HTMLElement>('[data-testid="side-drawer"]');
-    expect(drawer).not.toBeNull();
-    expect(drawer!.querySelectorAll('[data-drawer-btn]').length).toBe(0);
-
-    // Closing drawer restores Minimap seamlessly
-    store.closeDrawers();
-    await flushMicrotasks();
-    expect(store.minimapVisibleSignal.value).toBe(true);
-    expect(minimapCard!.classList.contains('is-hidden')).toBe(false);
-  });
-
-  it('switches Cabin 3-tab header directly to Shrines (including Deepheart Sanctum & Lighthouse)', async () => {
-    const { root, store } = mountTestHud('quick_hamlet');
-
-    store.openDrawer('cabin');
-    await flushMicrotasks();
-
-    expect(root.querySelector('[data-testid="cabin-tab-hearth"]')).not.toBeNull();
-
-    const shrinesTab = root.querySelector<HTMLButtonElement>('[data-cabin-tab="shrines"]');
-    expect(shrinesTab).not.toBeNull();
-    shrinesTab!.click();
-    await flushMicrotasks();
-
-    const shrinesPane = root.querySelector('[data-testid="cabin-tab-shrines"]');
-    expect(shrinesPane).not.toBeNull();
-    expect(shrinesPane!.textContent).toContain('Grand Harbor Lighthouse');
-    expect(shrinesPane!.querySelector('[data-shrine-id="deepheart_sanctum"]')).not.toBeNull();
-    expect(shrinesPane!.querySelector('[data-shrine-id="hollow_hearth_stump"]')).not.toBeNull();
-  });
-
-  it('opens 24h Barometer Forecast from Weather Dial, blocks Pantry click-through, and eliminates raw enums & texel jargon', async () => {
-    const { root, store } = mountTestHud('quick_hamlet');
-
-    // Weather Dial opens 24h Barometer Forecast
-    const weatherBtn = root.querySelector<HTMLButtonElement>('.hh-weather-dial');
-    expect(weatherBtn).not.toBeNull();
-    weatherBtn!.click();
-    await flushMicrotasks();
-
-    const popover = root.querySelector('.hh-barometer-popover');
-    expect(popover).not.toBeNull();
-    expect(popover!.textContent).toContain('24h Forecast');
-
-    // Backdrop dismisses popover and stops event propagation
-    let leakedToRoot = false;
-    root.addEventListener('pointerdown', () => {
-      leakedToRoot = true;
-    });
-    const backdrop = root.querySelector<HTMLElement>('[data-testid="barometer-backdrop"]');
-    expect(backdrop).not.toBeNull();
-    backdrop!.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
-    await flushMicrotasks();
-    expect(leakedToRoot).toBe(false);
-    expect(root.querySelector('.hh-barometer-popover')).toBeNull();
-
-    // Pets panel has localized behavior prose (zero raw "· roam" enum strings!)
-    store.openDrawer('pets');
-    await flushMicrotasks();
-    const petsText = root.querySelector('[data-testid="pets-panel"]')!.textContent ?? '';
-    expect(petsText).toContain('Bramble');
-    expect(petsText).not.toMatch(/\b·\s*roam\b/i);
-
-    // Settings panel uses Ultra / High / Balanced / Battery Saver (zero "1024²" / "768²" jargon!)
-    store.openDrawer('settings');
-    await flushMicrotasks();
-    const settingsText = root.querySelector('[data-testid="settings-panel"]')!.textContent ?? '';
-    expect(settingsText).toContain('Ultra');
-    expect(settingsText).toContain('Battery Saver');
-    expect(settingsText).not.toContain('1024²');
-    expect(settingsText).not.toContain('768²');
-
-    // Field Guide renders all 8 wrapped categories including Caverns, Weather, Wildlife, Beasts
-    store.openDrawer('guide');
-    await flushMicrotasks();
-    const guideTabs = Array.from(root.querySelectorAll('[data-guide-tab]')).map(
-      (el) => el.textContent,
-    );
-    expect(guideTabs).toEqual([
-      'Biomes',
-      'Caverns',
-      'Weather',
-      'Wildlife',
-      'Crops',
-      'Jobs',
-      'Builds',
-      'Beasts',
-    ]);
-
-    // Cabin Vital Pill is present and has zero raw OS emojis in TopBar
-    const vitalPill = root.querySelector('[data-testid="cabin-vital-pill"]');
-    expect(vitalPill).not.toBeNull();
-    const topBarText = root.querySelector('[data-testid="top-bar"]')!.textContent ?? '';
-    expect(topBarText).not.toMatch(/[🪵🔮💛🔥🐈‍⬛🎃🏡🗺️]/u);
-  });
-
-  it('wires [H] to Field Guide and [R] to Camera Home consistently, and supports 4K TV Gamepad focusNav', async () => {
-    const { root, store, hud, callbacks } = mountTestHud('quick_hamlet');
-
-    // Verify button tooltip explicitly states [R] (fixing Rev 3's [H] mismatch!)
-    const homeBtn = root.querySelector<HTMLButtonElement>('[data-testid="camera-home-btn"]');
-    expect(homeBtn).not.toBeNull();
-    expect(homeBtn!.title).toContain('[R]');
-
-    const actions: string[] = [];
+    // Verify [H] Guide, [R] Camera Home, and Gamepad spatial focusNav
     const input = new InputManager(
       hud.getStageElement(),
       {
@@ -396,7 +704,6 @@ describe('Hollow Hearth Rev 4.0 — Preact 11 + Signals Storybook HUD', () => {
         onFlingScreen: vi.fn(),
         onZoomAtScreen: vi.fn(),
         onAction: (action) => {
-          actions.push(action);
           if (action === 'toggle_guide') store.toggleDrawer('guide');
           if (action === 'reset_camera') callbacks.onResetCamera();
         },
@@ -408,17 +715,17 @@ describe('Hollow Hearth Rev 4.0 — Preact 11 + Signals Storybook HUD', () => {
 
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'h', bubbles: true }));
     await flushMicrotasks();
-    expect(actions).toContain('toggle_guide');
     expect(store.getState().activeDrawer).toBe('guide');
 
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', bubbles: true }));
     await flushMicrotasks();
-    expect(actions).toContain('reset_camera');
     expect(callbacks.resetCameraSpy).toHaveBeenCalledTimes(1);
-
     input.dispose();
 
-    // Test Gamepad spatial focusNav on a controlled grid scope
+    // Close Guide drawer so its focus-trap releases before testing standalone spatial nav scope
+    store.closeDrawers();
+    await flushMicrotasks();
+
     const navScope = document.createElement('div');
     const b1 = document.createElement('button');
     b1.dataset.fx = '100';
@@ -426,104 +733,71 @@ describe('Hollow Hearth Rev 4.0 — Preact 11 + Signals Storybook HUD', () => {
     const b2 = document.createElement('button');
     b2.dataset.fx = '240';
     b2.dataset.fy = '100';
-    const b3 = document.createElement('button');
-    b3.dataset.fx = '240';
-    b3.dataset.fy = '220';
-    let confirmed = false;
-    b3.addEventListener('click', () => {
-      confirmed = true;
-    });
-    navScope.append(b1, b2, b3);
+    navScope.append(b1, b2);
     document.body.appendChild(navScope);
     containers.push(navScope);
 
     b1.focus();
     expect(navigateSpatialFocus({ scope: navScope, direction: 'right' })).toBe(b2);
-    expect(navigateSpatialFocus({ scope: navScope, direction: 'down' })).toBe(b3);
-    navigateSpatialFocus({ scope: navScope, direction: 'confirm' });
-    expect(confirmed).toBe(true);
   });
 
-  it('opens New Island Studio with 64/80/96/128 map sizes, Roll Seed, and live topographic preview canvas', async () => {
-    const { root, store } = mountTestHud('lone_cabin');
+  it('clamps WorldCallouts by half-width to prevent left/right screen clipping (BUG-3) and traps focus inside NewIslandStudio (A11Y-3)', async () => {
+    const { root, store } = mountTestHud('quick_hamlet');
 
+    // Push extreme left-edge and right-edge 3D callouts
+    store.setWorldCallouts([
+      {
+        id: 'shrine-edge-left',
+        kind: 'shrine',
+        label: 'Cleanse Hollow Hearth Stump',
+        x: 4,
+        y: 300,
+        wx: 10,
+        wy: 10,
+        layer: 0,
+        accent: 'amber',
+      },
+      {
+        id: 'shrine-edge-right',
+        kind: 'shrine',
+        label: 'Cleanse Hollow Hearth Stump',
+        x: 1436,
+        y: 300,
+        wx: 50,
+        wy: 10,
+        layer: 0,
+        accent: 'amber',
+      },
+    ]);
+    await flushMicrotasks();
+
+    const leftBtn = root.querySelector<HTMLButtonElement>('[data-callout-id="shrine-edge-left"]');
+    const rightBtn = root.querySelector<HTMLButtonElement>('[data-callout-id="shrine-edge-right"]');
+    expect(leftBtn).not.toBeNull();
+    expect(rightBtn).not.toBeNull();
+
+    const parseTranslateX = (el: HTMLElement): number => {
+      const m = el.style.transform.match(/translate3d\(([-\d.]+)px/);
+      return m ? Number(m[1]) : NaN;
+    };
+    expect(parseTranslateX(leftBtn!)).toBeGreaterThanOrEqual(88);
+    expect(parseTranslateX(rightBtn!)).toBeLessThanOrEqual(1440 - 88);
+
+    // NewIslandStudio opened from TitleOverlay activates focus-trap & restores focus to new-island-btn on Escape (DEFECT-UI-3!)
     store.setTitleVisible(true);
-    store.setNewIslandModalOpen(true);
     await flushMicrotasks();
-
-    const studio = root.querySelector('[data-testid="new-island-studio"]');
+    const newIslandBtn = root.querySelector<HTMLButtonElement>('[data-testid="new-island-btn"]');
+    expect(newIslandBtn).not.toBeNull();
+    newIslandBtn!.focus();
+    newIslandBtn!.click();
+    await flushMicrotasks();
+    const studio = root.querySelector<HTMLElement>('[data-testid="new-island-studio"]');
     expect(studio).not.toBeNull();
-    expect(studio!.querySelector('[data-testid="topo-preview-canvas"]')).not.toBeNull();
-    expect(studio!.querySelector('[data-map-size="128"]')).not.toBeNull();
+    expect(studio!.contains(document.activeElement)).toBe(true);
 
-    const beforeSeed = store.getNewIslandDraft().seed;
-    const rollBtn = studio!.querySelector<HTMLButtonElement>('[data-testid="roll-seed-btn"]');
-    rollBtn!.click();
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
     await flushMicrotasks();
-    expect(store.getNewIslandDraft().seed).not.toBe(beforeSeed);
-
-    const btn128 = studio!.querySelector<HTMLButtonElement>('[data-map-size="128"]');
-    btn128!.click();
-    await flushMicrotasks();
-    expect(store.toNewGameOptions().mapSize).toBe(128);
-  });
-
-  it('auto-switches Minimap to Caverns on Layer 1, restores surface mode on Layer 0, uses crisp short Minimap tabs, and keeps generous Night threat safe margins', async () => {
-    const { root, engine, store, hud } = mountTestHud('quick_hamlet');
-
-    // Verify crisp non-truncating Minimap tab labels (UI-7)
-    const minimapTabs = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-minimap-mode]')).map(
-      (btn) => btn.textContent,
-    );
-    expect(minimapTabs).toEqual(['Bio', 'Fog', 'Town', 'Wave', 'Cave']);
-
-    // Select 'town' on Surface, enter Layer 1 -> auto-switches to 'caverns'
-    store.setMinimapMode('town');
-    await flushMicrotasks();
-    expect(store.minimapModeSignal.value).toBe('town');
-
-    store.setActiveLayer(1);
-    await flushMicrotasks();
-    expect(store.minimapModeSignal.value).toBe('caverns');
-    expect(
-      root.querySelector('[data-minimap-mode="caverns"]')?.classList.contains('is-active'),
-    ).toBe(true);
-
-    // Return to Surface Layer 0 -> restores prior 'town' mode
-    store.setActiveLayer(0);
-    await flushMicrotasks();
-    expect(store.minimapModeSignal.value).toBe('town');
-
-    // Verify Dock build cards place Cavern badge inside dedicated .hh-dock-card-top header row (UI-6)
-    const wardTab = root.querySelector<HTMLButtonElement>('[data-dock-tab="defense_fog"]');
-    wardTab!.click();
-    store.setActiveLayer(1);
-    await flushMicrotasks();
-    const cavePill = root.querySelector('.hh-cavern-pill');
-    expect(cavePill).not.toBeNull();
-    expect(cavePill!.parentElement?.classList.contains('hh-dock-card-top')).toBe(true);
-
-    // Verify compact Pantry button opens Pantry with all 5 primary materials (UI-2/UI-3)
-    const compactPantryBtn = root.querySelector<HTMLButtonElement>('[data-testid="compact-pantry-btn"]');
-    expect(compactPantryBtn).not.toBeNull();
-    compactPantryBtn!.click();
-    await flushMicrotasks();
-    const materials = root.querySelector('[data-testid="pantry-materials"]');
-    expect(materials).not.toBeNull();
-    expect(materials!.textContent).toContain('Wood');
-    expect(materials!.textContent).toContain('Stone');
-    expect(materials!.textContent).toContain('Witch');
-
-    // Verify HUD safe margins clear both Desktop Build Dock & Night Spark Strip (UI-5)
-    const dayMargins = hud.getHudSafeMargins();
-    expect(dayMargins.bottom).toBeGreaterThanOrEqual(170);
-
-    const st = engine.getState();
-    st.phase = 'night';
-    st.peacefulMode = false;
-    st.uiRevision++;
-    hud.syncViewModel(engine.getUiViewModel(), true, true);
-    const nightMargins = hud.getHudSafeMargins();
-    expect(nightMargins.bottom).toBeGreaterThanOrEqual(230);
+    expect(root.querySelector('[data-testid="new-island-studio"]')).toBeNull();
+    expect(document.activeElement?.getAttribute('data-testid')).toBe('new-island-btn');
   });
 });

@@ -1,4 +1,5 @@
 export * from './types.ts';
+export * from './chemistryGrid.ts';
 export * from './noise.ts';
 export * from './autotile.ts';
 export * from './biomes.ts';
@@ -9,4 +10,5 @@ export * from './islandGen.ts';
 export * from './flowField.ts';
 export * from './fogField.ts';
 export * from './pathfinding.ts';
+export * from './terraform.ts';
 export * from './worldState.ts';

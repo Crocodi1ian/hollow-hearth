@@ -22,6 +22,7 @@ import {
   DIRTY_NAV,
   DIRTY_TERRAIN,
   MOVE_COST_IMPASSABLE,
+  TILE_FLAG_FROZEN_ICE,
   TILE_FLAG_PATH,
   TILE_FLAG_TILLED,
   type CavePortal,
@@ -39,6 +40,15 @@ import { craftRecipe, getMoodEfficiencyMultiplier } from './economySystem.ts';
 import { clearObstacle, tendTile, waterCropTile } from './farmingSystem.ts';
 import { markOnboardingFlag } from './onboardingSystem.ts';
 import { hasGoodCompanyAura } from './relationshipSystem.ts';
+import {
+  createDefaultVillagerNeeds,
+  mirrorNeedsToLegacyScalars,
+  syncExternalLegacyScalarsToNeeds,
+} from './socialMemorySystem.ts';
+import {
+  executeUtilityBucketDouse,
+  wasVillagerDrivenByUtilityAi,
+} from './utilityAiSystem.ts';
 
 const BUILDING_RES_OFFSET = 1_000_000;
 const CAVERN_TILE_RES_OFFSET = 2_000_000;
@@ -194,6 +204,15 @@ export function spawnVillagerFromArchetype(
     social: 80,
     mood: 'cozy',
     spookedTimer: 0,
+    needs: createDefaultVillagerNeeds(),
+    currentAction: workplace ? 'work_shift' : 'tinker_personal_project',
+    actionLabel: workplace ? 'Heading to shift' : 'Settling into town',
+    actionCommitUntilTick: 0,
+    carryingWaterBucket: false,
+    moodlets: [],
+    memories: [],
+    rumors: [],
+    activeWish: null,
     playerFriendship: 100,
     chattedToday: false,
     giftedToday: false,
@@ -398,6 +417,15 @@ export function welcomeVisitor(
     social: 85,
     mood: 'cozy',
     spookedTimer: 0,
+    needs: { ...createDefaultVillagerNeeds(), belonging: 85 },
+    currentAction: workplace ? 'work_shift' : 'tinker_personal_project',
+    actionLabel: workplace ? 'Heading to shift' : 'Exploring the island',
+    actionCommitUntilTick: 0,
+    carryingWaterBucket: false,
+    moodlets: [],
+    memories: [],
+    rumors: [],
+    activeWish: null,
     playerFriendship: 100,
     chattedToday: false,
     giftedToday: false,
@@ -1488,8 +1516,11 @@ function runBakerAI(
     for (const other of state.villagers.values()) {
       if (other.id === v.id || other.indoors || other.layer !== 0) continue;
       if ((other.x - v.x) ** 2 + (other.y - v.y) ** 2 <= 36) {
-        other.warmth = Math.min(100, other.warmth + 4);
-        other.social = Math.min(100, other.social + 4);
+        const on = syncExternalLegacyScalarsToNeeds(other);
+        on.warmth = Math.min(100, on.warmth + 4);
+        on.belonging = Math.min(100, on.belonging + 4);
+        on.nourishment = Math.min(100, on.nourishment + 4);
+        mirrorNeedsToLegacyScalars(other);
       }
     }
     v.taskTimer = 5.0;
@@ -1559,7 +1590,13 @@ function stepVillagerMovement(
 
   let speed = 2.4 * getMoodEfficiencyMultiplier(v.mood);
   if (v.jobId !== null && v.jobId === v.preferredJob) speed *= 1.2;
-  if (v.taskKind === 'retreat' || v.scheduleBlock === 'dusk_ritual') speed *= 1.35;
+  if (
+    v.taskKind === 'retreat' ||
+    v.scheduleBlock === 'dusk_ritual' ||
+    v.currentAction === 'douse_brushfire'
+  ) {
+    speed *= 1.35;
+  }
   if (hasGoodCompanyAura(state, v)) speed *= 1.15;
 
   const emberFox = state.pets.get('ember_fox');
@@ -1580,6 +1617,14 @@ function stepVillagerMovement(
     v.layer === 1 ? state.world.cavern.tileFlags[curIdx] : state.world.grid.tileFlags[curIdx];
   if ((pathFlags & TILE_FLAG_PATH) !== 0) {
     speed *= 1.3;
+  }
+  const chem = state.chemistry ?? state.world.chemistry;
+  if (
+    v.layer === 0 &&
+    v.currentAction === 'stroll_frozen_river' &&
+    (chem.iceMask[curIdx] & TILE_FLAG_FROZEN_ICE) !== 0
+  ) {
+    speed *= 1.15;
   }
   if (v.layer === 1) {
     speed *= getCavernLanternSpeedMultAt(state, v.x, v.y);
@@ -1620,12 +1665,18 @@ function stepVillagerMovement(
   const nextTx = Math.floor(nx);
   const nextTy = Math.floor(ny);
 
-  // Layer-aware walkability guard (allows Timber Footbridges on stream tiles!)
+  // Layer-aware walkability guard (allows Timber Footbridges, Stepping Fords & Frozen Ice Bridges!)
+  const nextInBounds = state.world.inBounds(nextTx, nextTy);
+  const nextFrozenIce =
+    v.layer === 0 &&
+    nextInBounds &&
+    (chem.iceMask[state.world.tileIndex(nextTx, nextTy)] & TILE_FLAG_FROZEN_ICE) !== 0;
   const walkable =
     v.layer === 1
       ? state.world.isWalkableOnLayer(nextTx, nextTy, 1)
       : state.world.isWalkableTerrain(nextTx, nextTy) ||
-        (state.world.inBounds(nextTx, nextTy) &&
+        nextFrozenIce ||
+        (nextInBounds &&
           state.world.grid.moveCost[state.world.tileIndex(nextTx, nextTy)] < MOVE_COST_IMPASSABLE);
   if (!walkable) {
     v.activePath = [];
@@ -1663,9 +1714,120 @@ export function stepVillagers(
     // Keep rain/storm cloak synced immediately
     v.wearingCloak = isRainOrStorm && !v.indoors && v.layer === 0;
 
-    // Zero-death Spooked retreat, Night Shelter & Thunderstorm Shelter checks
+    // Rev 5.0 Utility AI integration: when driven by stepUtilityAi, honor its scored action
+    // while reusing full 8-job AIs, cave/storm shelter, and 60 Hz Bucket Brigade execution.
+    const utilityDriven = wasVillagerDrivenByUtilityAi(state, v);
     const home = getHomeAnchor(state, v);
     const isWatch = v.jobId === 'night_watch';
+
+    if (utilityDriven) {
+      if (v.currentAction === 'douse_brushfire') {
+        executeUtilityBucketDouse(state, content, bus, spatialHash, v);
+        continue;
+      }
+
+      if (v.currentAction === 'retreat_spooked' || v.currentAction === 'shelter_from_storm') {
+        v.taskKind = v.currentAction === 'retreat_spooked' ? 'retreat' : 'shelter';
+        if (v.currentAction === 'shelter_from_storm' && v.spookedTimer <= 0) {
+          const shelter = pickStormShelter(state, v);
+          if (shelter.isCave) {
+            if (v.layer === 1) {
+              v.shelteredInCave = true;
+              v.indoors = false;
+              v.activePath = [];
+              v.pendingPath = null;
+            } else if (
+              shelter.portal &&
+              Math.hypot(
+                v.x - (shelter.portal.surfaceExitTx + 0.5),
+                v.y - (shelter.portal.surfaceExitTy + 0.5),
+              ) <= 1.8
+            ) {
+              v.layer = 1;
+              v.x = shelter.portal.cavernTx + 0.5;
+              v.y = shelter.portal.cavernTy + 0.5;
+              v.prevX = v.x;
+              v.prevY = v.y;
+              v.shelteredInCave = true;
+              v.indoors = false;
+              v.activePath = [];
+              v.pendingPath = null;
+            } else if (staggerSlot < 0 || v.id % 10 === staggerSlot) {
+              navigateVillagerTo(state, v, shelter.x, shelter.y, 1);
+            }
+            continue;
+          }
+          if (v.layer === 0 && Math.hypot(v.x - shelter.x, v.y - shelter.y) <= 1.6) {
+            v.indoors = true;
+            v.shelteredInCave = false;
+            v.activePath = [];
+            v.pendingPath = null;
+          } else if (staggerSlot < 0 || v.id % 10 === staggerSlot) {
+            navigateVillagerTo(state, v, shelter.x, shelter.y, 0);
+          }
+          continue;
+        }
+
+        if (v.layer === home.layer && Math.hypot(v.x - home.x, v.y - home.y) <= 1.6) {
+          v.indoors = true;
+          v.shelteredInCave = false;
+          v.activePath = [];
+          v.pendingPath = null;
+        } else if (staggerSlot < 0 || v.id % 10 === staggerSlot) {
+          navigateVillagerTo(state, v, home.x, home.y, home.layer);
+        }
+        continue;
+      }
+
+      // Non-work Utility AI choices (warming by bonfire, cider aroma, skating, admiring scenery, events, etc.)
+      if (v.currentAction !== 'work_shift' && v.currentAction !== 'patrol_watch') {
+        continue;
+      }
+
+      if (v.indoors) v.indoors = false;
+      if (v.shelteredInCave) v.shelteredInCave = false;
+      if (staggerSlot >= 0 && v.id % 10 !== staggerSlot) continue;
+
+      const work = getWorkAnchor(state, v);
+      if (v.currentAction === 'patrol_watch') {
+        runNightWatchAI(state, content, bus, v, work.x, work.y);
+        continue;
+      }
+      if (v.jobId === null) {
+        v.taskKind = 'idle';
+        navigateVillagerTo(state, v, home.x, home.y, home.layer);
+        continue;
+      }
+      switch (v.jobId) {
+        case 'woodcutter':
+          runWoodcutterAI(state, content, bus, v, work.x, work.y, work.building, spatialHash);
+          break;
+        case 'pumpkin_farmer':
+          runPumpkinFarmerAI(state, content, bus, v, work.x, work.y);
+          break;
+        case 'stone_mason':
+          runStoneMasonAI(state, content, bus, v, work.x, work.y, spatialHash);
+          break;
+        case 'tinker_carpenter':
+          runTinkerAI(state, content, bus, v, work.x, work.y);
+          break;
+        case 'apothecary':
+          runApothecaryAI(state, content, bus, v, work.x, work.y, work.layer, spatialHash);
+          break;
+        case 'lanternsmith':
+          runLanternsmithAI(state, content, bus, v, work.x, work.y);
+          break;
+        case 'night_watch':
+          runNightWatchAI(state, content, bus, v, work.x, work.y);
+          break;
+        case 'baker_innkeeper':
+          runBakerAI(state, content, bus, v, work.x, work.y);
+          break;
+      }
+      continue;
+    }
+
+    // Standalone legacy Rev 4 schedule-guided execution (when stepVillagers runs without stepUtilityAi)
     const stormShelter = isThunderstorm && !isWatch;
     const mustShelter =
       (v.spookedTimer > 0 && !isWatch) ||
@@ -1798,6 +1960,8 @@ export function resetVillagersForDawn(state: SimState): void {
     v.indoors = false;
     v.shelteredInCave = false;
     v.wearingCloak = false;
+    v.carryingWaterBucket = false;
+    v.actionCommitUntilTick = 0;
     if (v.layer === 1) {
       const home = getHomeAnchor(state, v);
       v.layer = 0;
@@ -1815,5 +1979,8 @@ export function resetVillagersForDawn(state: SimState): void {
     if (v.mood === 'spooked') {
       v.mood = 'content';
     }
+    const n = syncExternalLegacyScalarsToNeeds(v);
+    n.nourishment = Math.min(100, n.nourishment + 15);
+    mirrorNeedsToLegacyScalars(v);
   }
 }

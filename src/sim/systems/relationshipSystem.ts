@@ -10,6 +10,18 @@ import type {
   WorldLayer,
 } from '../../core/types.ts';
 import type { CozyFavor, SimState, VillagerEntity } from '../types.ts';
+import {
+  ensureVillagerSocialArrays,
+  generateVillagerWish,
+  grantMoodlet,
+  learnRumorFromVillager,
+  mirrorNeedsToLegacyScalars,
+  propagateRumorsBetweenVillagers,
+  recordVillagerMemory,
+  removeMoodlet,
+  syncExternalLegacyScalarsToNeeds,
+  syncFavorFromWish,
+} from './socialMemorySystem.ts';
 
 const NEARBY_BUFFER = new Int32Array(32);
 
@@ -144,6 +156,7 @@ export function addPlayerFriendship(
   // 5-Heart Hearthkin grants permanent Spooked immunity
   if (hearts >= 5 && villager.spookedTimer > 0) {
     villager.spookedTimer = 0;
+    removeMoodlet(state, villager, 'spooked_by_mist');
     if (villager.mood === 'spooked') villager.mood = 'cozy';
   }
 
@@ -201,9 +214,22 @@ export function advanceCozyFavor(
 ): void {
   for (const v of state.villagers.values()) {
     const f = v.activeFavor;
-    if (!f || f.kind !== kind || f.targetId !== targetId) continue;
-    if (f.progress < f.requiredCount) {
+    if (f && f.kind === kind && f.targetId === targetId && f.progress < f.requiredCount) {
       f.progress = Math.min(f.requiredCount, f.progress + amount);
+      state.uiRevision++;
+    }
+
+    const w = v.activeWish;
+    if (!w || w.progress >= w.requiredCount || w.targetId !== targetId) continue;
+    const wishMatches =
+      (kind === 'harvest_crop' && w.kind === 'harvest_crop') ||
+      (kind === 'gift_item' && w.kind === 'gift_item') ||
+      (kind === 'place_building' && w.kind === 'place_building');
+    if (wishMatches) {
+      w.progress = Math.min(w.requiredCount, w.progress + amount);
+      if (v.activeFavor && v.activeFavor.id === w.id) {
+        v.activeFavor.progress = w.progress;
+      }
       state.uiRevision++;
     }
   }
@@ -226,19 +252,38 @@ export function chatVillager(
     return { ok: false, reason: 'already_done_today' };
   }
 
+  ensureVillagerSocialArrays(v);
+  const n = syncExternalLegacyScalarsToNeeds(v);
+
   v.chattedToday = true;
   // Friendly chat soothes Spooked state
   if (v.spookedTimer > 0) {
     v.spookedTimer = 0;
+    removeMoodlet(state, v, 'spooked_by_mist');
     if (v.mood === 'spooked') v.mood = 'content';
   }
-  v.social = Math.min(100, v.social + 15);
+  n.belonging = Math.min(100, n.belonging + 15);
+  mirrorNeedsToLegacyScalars(v);
+
   v.speechTopic = 'cider';
   v.speechTimer = 3.5;
 
+  grantMoodlet(state, content, bus, v, 'cozy_neighbor_chat', 'player_chat');
+
   const { hearts, heartUp } = addPlayerFriendship(state, content, v, 8);
-  if (!v.activeFavor) {
-    v.activeFavor = generateCozyFavor(state, v);
+
+  // World-aware Villager Wish generation (permanently resolves QA BUG-2!)
+  if (!v.activeWish) {
+    const wish = generateVillagerWish(state, content, v);
+    v.activeWish = wish;
+    v.activeFavor = syncFavorFromWish(wish);
+  } else if (!v.activeFavor) {
+    v.activeFavor = syncFavorFromWish(v.activeWish);
+  }
+
+  // Talking with a villager teaches their freshest unshared rumor to the player!
+  if (v.rumors.some((r) => !r.sharedWithPlayer)) {
+    learnRumorFromVillager(state, bus, v.id);
   }
 
   state.cozinessDirty = true;
@@ -279,6 +324,9 @@ export function giftVillager(
     return { ok: false, reason: 'insufficient_resources' };
   }
 
+  ensureVillagerSocialArrays(v);
+  const n = syncExternalLegacyScalarsToNeeds(v);
+
   state.wallet[resourceId] -= 1;
   v.giftedToday = true;
 
@@ -290,21 +338,48 @@ export function giftVillager(
   let pts = favorite ? 25 : Math.max(12, resDef.giftBasePoints);
   if (isTea) {
     pts = Math.max(pts, isStormOrFrost ? 24 : 20);
-    v.warmth = Math.min(100, v.warmth + 20);
-    v.rest = Math.min(100, v.rest + 10);
+    n.warmth = Math.min(100, n.warmth + 20);
+    n.rest = Math.min(100, n.rest + 10);
+    removeMoodlet(state, v, 'chilly_draft');
+    removeMoodlet(state, v, 'damp_cloak');
+    grantMoodlet(state, content, bus, v, 'toasty_hearthside', 'frostward_tea');
+  }
+  if (resDef.category === 'crop' || resDef.category === 'crafted') {
+    n.nourishment = Math.min(100, n.nourishment + 18);
   }
 
   if (favorite || resourceId === 'ghostberry_jam' || isTea) {
     v.spookedTimer = 0;
+    removeMoodlet(state, v, 'spooked_by_mist');
     if (v.mood === 'spooked') v.mood = 'cozy';
   }
-  v.social = Math.min(100, v.social + (favorite || isTea ? 20 : 12));
+  n.belonging = Math.min(100, n.belonging + (favorite || isTea ? 20 : 12));
+  mirrorNeedsToLegacyScalars(v);
+
   v.speechTopic = favorite || isTea ? 'bond_up' : 'cider';
   v.speechTimer = 4.0;
 
   if (v.activeFavor && v.activeFavor.kind === 'gift_item' && v.activeFavor.targetId === resourceId) {
     v.activeFavor.progress = Math.min(v.activeFavor.requiredCount, v.activeFavor.progress + 1);
   }
+  if (v.activeWish && v.activeWish.kind === 'gift_item' && v.activeWish.targetId === resourceId) {
+    v.activeWish.progress = Math.min(v.activeWish.requiredCount, v.activeWish.progress + 1);
+    if (v.activeFavor && v.activeFavor.id === v.activeWish.id) {
+      v.activeFavor.progress = v.activeWish.progress;
+    }
+  }
+
+  recordVillagerMemory(state, v, {
+    kind: 'received_gift',
+    summary: favorite
+      ? `Received beloved ${resDef.label} from the Keeper!`
+      : `Received a thoughtful gift of ${resDef.label}`,
+    tx: Math.floor(v.x),
+    ty: Math.floor(v.y),
+    layer: v.layer,
+    day: state.day,
+    valence: favorite ? 14 : 8,
+  });
 
   const { hearts, heartUp } = addPlayerFriendship(state, content, v, pts);
   state.cozinessDirty = true;
@@ -332,24 +407,57 @@ export function completeFavor(
     return { ok: false, reason: 'dawn_summary_active' };
   }
   const v = state.villagers.get(villagerId);
-  if (!v || !v.activeFavor) {
+  if (!v || (!v.activeFavor && !v.activeWish)) {
     return { ok: false, reason: 'not_found' };
   }
-  if (v.activeFavor.progress < v.activeFavor.requiredCount) {
+
+  const wish = v.activeWish;
+  const favor = v.activeFavor;
+  const wishReady = wish !== null && wish.progress >= wish.requiredCount;
+  const favorReady = favor !== null && favor.progress >= favor.requiredCount;
+
+  if (!wishReady && !favorReady) {
     return { ok: false, reason: 'insufficient_resources' };
   }
 
-  const rewardEmbers = v.activeFavor.rewardEmbers;
-  const rewardFriendship = v.activeFavor.rewardFriendship;
+  const rewardEmbers = wish ? wish.rewardEmbers : favor!.rewardEmbers;
+  const rewardFriendship = wish ? wish.rewardFriendship : favor!.rewardFriendship;
   state.wallet.embers += rewardEmbers;
+
+  const n = syncExternalLegacyScalarsToNeeds(v);
+  n.belonging = Math.min(100, n.belonging + 15);
+  n.wonder = Math.min(100, n.wonder + 18);
+  mirrorNeedsToLegacyScalars(v);
+
   v.activeFavor = null;
+  v.activeWish = null;
   v.speechTopic = 'bond_up';
   v.speechTimer = 4.0;
-  v.social = Math.min(100, v.social + 15);
+
+  grantMoodlet(state, content, bus, v, 'fulfilled_hearts_wish', wish?.id ?? favor?.id);
+  recordVillagerMemory(state, v, {
+    kind: 'wish_granted',
+    summary: wish ? `Had their wish "${wish.title}" fulfilled!` : 'Had a cozy town favor fulfilled!',
+    tx: Math.floor(v.x),
+    ty: Math.floor(v.y),
+    layer: v.layer,
+    day: state.day,
+    valence: 20,
+  });
 
   addPlayerFriendship(state, content, v, rewardFriendship);
   state.cozinessDirty = true;
   state.uiRevision++;
+
+  if (wish) {
+    bus.emit('villager:wishFulfilled', {
+      villagerId: v.id,
+      wishId: wish.id,
+      title: wish.title,
+      wx: v.x,
+      wy: v.y,
+    });
+  }
 
   bus.emit('villager:favorCompleted', {
     villagerId: v.id,
@@ -419,6 +527,11 @@ export function stepRelationships1Hz(
     state.weather.current === 'thunderstorm' ||
     state.weather.rainIntensity >= 0.3;
 
+  const activeEvDef = state.activeEvent
+    ? content.emergentEvents.tryGet(state.activeEvent.id)
+    : undefined;
+  const eventBondMult = activeEvDef ? activeEvDef.bondMultiplier : 1.0;
+
   for (const v of state.villagers.values()) {
     if (v.speechTimer > 0) {
       v.speechTimer = Math.max(0, v.speechTimer - 1);
@@ -428,8 +541,10 @@ export function stepRelationships1Hz(
     }
     // Cozy hearth-gathering lift for villagers sheltering indoors or inside caves during rain/storms
     if (isRainOrStorm && (v.indoors || v.shelteredInCave)) {
-      v.social = Math.min(100, v.social + 0.5);
-      v.warmth = Math.min(100, v.warmth + 0.5);
+      const n = syncExternalLegacyScalarsToNeeds(v);
+      n.belonging = Math.min(100, n.belonging + 0.5);
+      n.warmth = Math.min(100, n.warmth + 0.5);
+      mirrorNeedsToLegacyScalars(v);
     }
   }
 
@@ -448,15 +563,25 @@ export function stepRelationships1Hz(
           (a.shelteredInCave && b.shelteredInCave) ||
           (a.indoors && b.indoors && a.homeId === b.homeId);
         if (!sameShelter) continue;
-        a.social = Math.min(100, a.social + 1.0);
-        b.social = Math.min(100, b.social + 1.0);
+
+        const na = syncExternalLegacyScalarsToNeeds(a);
+        const nb = syncExternalLegacyScalarsToNeeds(b);
+        na.belonging = Math.min(100, na.belonging + 1.0);
+        nb.belonging = Math.min(100, nb.belonging + 1.0);
+        mirrorNeedsToLegacyScalars(a);
+        mirrorNeedsToLegacyScalars(b);
+
         if (a.speechTimer === 0 && b.speechTimer === 0 && state.rngSim.chance(0.25)) {
-          const bondGain = state.buffs.frostwardDaysLeft > 0 ? 2 : 1;
+          const bondGain = Math.max(
+            1,
+            Math.round((state.buffs.frostwardDaysLeft > 0 ? 2 : 1) * eventBondMult),
+          );
           const { newTier } = adjustVillagerBond(a, b, bondGain);
           a.speechTopic = 'cider';
           b.speechTopic = newTier ? 'bond_up' : 'cider';
           a.speechTimer = 4;
           b.speechTimer = 4;
+          propagateRumorsBetweenVillagers(state, bus, a, b);
           if (newTier === 'hearthmate') state.cozinessDirty = true;
           state.uiRevision++;
           bus.emit('villager:socialized', {
@@ -500,12 +625,18 @@ export function stepRelationships1Hz(
       // Friends cheer up spooked neighbors
       if (a.spookedTimer > 0 && b.spookedTimer <= 0 && (a.bonds[b.id] ?? 0) >= 25) {
         a.spookedTimer = Math.max(0, a.spookedTimer - 15);
-        if (a.spookedTimer === 0 && a.mood === 'spooked') a.mood = 'content';
+        if (a.spookedTimer === 0) {
+          removeMoodlet(state, a, 'spooked_by_mist');
+          if (a.mood === 'spooked') a.mood = 'content';
+        }
         b.speechTopic = 'bond_up';
         b.speechTimer = 3;
       } else if (b.spookedTimer > 0 && a.spookedTimer <= 0 && (b.bonds[a.id] ?? 0) >= 25) {
         b.spookedTimer = Math.max(0, b.spookedTimer - 15);
-        if (b.spookedTimer === 0 && b.mood === 'spooked') b.mood = 'content';
+        if (b.spookedTimer === 0) {
+          removeMoodlet(state, b, 'spooked_by_mist');
+          if (b.mood === 'spooked') b.mood = 'content';
+        }
         a.speechTopic = 'bond_up';
         a.speechTimer = 3;
       }
@@ -518,8 +649,13 @@ export function stepRelationships1Hz(
       const isSocialBlock =
         a.scheduleBlock === 'midday_social' ||
         b.scheduleBlock === 'midday_social' ||
+        a.currentAction === 'socialize_neighbor' ||
+        b.currentAction === 'socialize_neighbor' ||
+        a.currentAction === 'attend_town_event' ||
+        b.currentAction === 'attend_town_event' ||
         state.isLanternNight ||
-        state.buffs.festivalActiveTonight;
+        state.buffs.festivalActiveTonight ||
+        state.activeEvent !== null;
       const sharedWorkplace = a.workplaceId !== null && a.workplaceId === b.workplaceId;
 
       if (!isSocialBlock && !sharedWorkplace && !state.rngSim.chance(0.35)) {
@@ -532,12 +668,20 @@ export function stepRelationships1Hz(
       let delta = isSocialBlock ? 4 : sharedWorkplace ? 3 : 2;
       if (state.isLanternNight || state.buffs.festivalActiveTonight) {
         delta *= 2;
+      } else if (eventBondMult > 1.0) {
+        delta *= eventBondMult;
       }
       if (state.buffs.frostwardDaysLeft > 0) {
         delta *= 1.2;
       }
       if (hasPropNear(state, midX, midY, a.layer, 9, (id) => id === 'autumn_bench')) {
         delta *= 1.25;
+      }
+      if (a.layer === 0 && hasPropNear(state, midX, midY, 0, 49, (id) => id === 'hearth_bonfire')) {
+        delta *= 1.3;
+      }
+      if (a.layer === 0 && hasPropNear(state, midX, midY, 0, 36, (id) => id === 'wishing_lantern_arch')) {
+        delta *= 1.15;
       }
       if (
         a.layer === 0 &&
@@ -564,7 +708,7 @@ export function stepRelationships1Hz(
           ? 'grumble'
           : newTier
             ? 'bond_up'
-            : state.isLanternNight
+            : state.isLanternNight || state.activeEvent?.id === 'bonfire_music_night'
               ? 'music'
               : state.rngSim.pick(SOCIAL_TOPICS);
 
@@ -572,8 +716,20 @@ export function stepRelationships1Hz(
       b.speechTopic = newTier ? 'bond_up' : topic;
       a.speechTimer = 4;
       b.speechTimer = 4;
-      a.social = Math.min(100, a.social + 4);
-      b.social = Math.min(100, b.social + 4);
+
+      const na = syncExternalLegacyScalarsToNeeds(a);
+      const nb = syncExternalLegacyScalarsToNeeds(b);
+      na.belonging = Math.min(100, na.belonging + 4);
+      nb.belonging = Math.min(100, nb.belonging + 4);
+      mirrorNeedsToLegacyScalars(a);
+      mirrorNeedsToLegacyScalars(b);
+
+      if (finalDelta > 0) {
+        grantMoodlet(state, content, bus, a, 'cozy_neighbor_chat', `chat_${b.id}`);
+        grantMoodlet(state, content, bus, b, 'cozy_neighbor_chat', `chat_${a.id}`);
+      }
+      // Trade rumors naturally along the social graph!
+      propagateRumorsBetweenVillagers(state, bus, a, b);
 
       if (newTier === 'hearthmate') {
         state.cozinessDirty = true;
@@ -612,6 +768,7 @@ export function runDawnRelationshipUpdates(
   const villagers = Array.from(state.villagers.values());
 
   for (const v of villagers) {
+    ensureVillagerSocialArrays(v);
     v.chattedToday = false;
     v.giftedToday = false;
 
@@ -631,11 +788,21 @@ export function runDawnRelationshipUpdates(
     // Friends cheer Spooked neighbors at Dawn, and sunlight eases fright
     if (v.spookedTimer > 0) {
       v.spookedTimer = 0;
+      removeMoodlet(state, v, 'spooked_by_mist');
       if (v.mood === 'spooked') v.mood = 'content';
     }
 
-    if (!v.activeFavor && state.rngSim.chance(0.45)) {
-      v.activeFavor = generateCozyFavor(state, v);
+    // Prune expired rumors cleanly at Dawn
+    for (let i = v.rumors.length - 1; i >= 0; i--) {
+      if (v.rumors[i].expiresDay < state.day) {
+        v.rumors.splice(i, 1);
+      }
+    }
+
+    if (!v.activeWish && !v.activeFavor && state.rngSim.chance(0.45)) {
+      const wish = generateVillagerWish(state, content, v);
+      v.activeWish = wish;
+      v.activeFavor = syncFavorFromWish(wish);
     }
   }
 

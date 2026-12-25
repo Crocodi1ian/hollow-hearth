@@ -11,8 +11,19 @@ import {
   AGENT_FLAG_VILLAGER,
   AGENT_FLAG_WILDLIFE,
   SpatialHashGrid,
+  TRAIT_AROMA_SOURCE,
+  TRAIT_BIRD_HABITAT,
+  TRAIT_FLAMMABLE,
+  TRAIT_FOOD_OFFERING,
+  TRAIT_LIGHT_SOURCE,
+  TRAIT_NONE,
+  TRAIT_SCENIC,
+  TRAIT_SHELTER,
+  TRAIT_WARMTH,
+  TRAIT_WATER_SOURCE,
+  TRAIT_WIND_CHIME,
 } from '../core/spatialHash.ts';
-import type { CommandResult } from '../core/types.ts';
+import type { BuildingId, CommandResult, ObstacleKind } from '../core/types.ts';
 import {
   buildUiViewModel,
   computeStateChecksum,
@@ -37,8 +48,56 @@ const WEATHER_2HZ_INTERVAL_TICKS = 30; // Strict 2 Hz (dtWeather = 0.5s)
 const MACRO_1HZ_INTERVAL_TICKS = 60; // Strict 1 Hz
 const ASTAR_TICK_NODE_BUDGET = 250;
 
+function buildingTraitMask(defId: BuildingId): number {
+  switch (defId) {
+    case 'cabin_hearth':
+      return TRAIT_WARMTH | TRAIT_LIGHT_SOURCE | TRAIT_SHELTER | TRAIT_WATER_SOURCE;
+    case 'hearth_bonfire':
+      return TRAIT_WARMTH | TRAIT_LIGHT_SOURCE | TRAIT_AROMA_SOURCE | TRAIT_SCENIC;
+    case 'hearth_bakery':
+      return TRAIT_WARMTH | TRAIT_AROMA_SOURCE | TRAIT_SHELTER | TRAIT_LIGHT_SOURCE;
+    case 'cozy_cottage':
+    case 'autumn_townhouse':
+      return TRAIT_SHELTER | TRAIT_WARMTH | TRAIT_LIGHT_SOURCE;
+    case 'hearth_beacon':
+    case 'lantern_spire':
+      return TRAIT_WARMTH | TRAIT_LIGHT_SOURCE;
+    case 'pumpkin_lamp':
+    case 'cavern_lantern':
+    case 'grand_lighthouse':
+      return TRAIT_LIGHT_SOURCE;
+    case 'wind_chime_post':
+      return TRAIT_WIND_CHIME | TRAIT_SCENIC;
+    case 'autumn_birdhouse':
+      return TRAIT_BIRD_HABITAT | TRAIT_SCENIC;
+    case 'wishing_lantern_arch':
+      return TRAIT_LIGHT_SOURCE | TRAIT_SCENIC;
+    case 'autumn_bench':
+    case 'festival_banner':
+      return TRAIT_SCENIC;
+    case 'stone_stepping_ford':
+    case 'timber_bridge':
+      return TRAIT_WATER_SOURCE | TRAIT_SCENIC;
+    default:
+      return TRAIT_NONE;
+  }
+}
+
+function obstacleTraitMask(kind: ObstacleKind): number {
+  switch (kind) {
+    case 'pine_tree':
+    case 'autumn_maple':
+      return TRAIT_FLAMMABLE | TRAIT_BIRD_HABITAT;
+    case 'bramble_patch':
+    case 'driftwood_pile':
+      return TRAIT_FLAMMABLE;
+    default:
+      return TRAIT_NONE;
+  }
+}
+
 /**
- * Headless deterministic Rev 4.0 SimulationEngine (60 Hz fixed-timestep).
+ * Headless deterministic Rev 5.0 SimulationEngine (60 Hz fixed-timestep).
  * Sole phase-transition orchestrator (`day -> dusk -> night -> dawn_summary -> day`),
  * command dispatcher, layer-aware SpatialHashGrid owner, zero-alloc WorldSnapshot pooler,
  * and multi-cadence scheduler (60 Hz / 10 Hz / 6 Hz / 4 Hz / 2 Hz / 1 Hz).
@@ -188,6 +247,59 @@ export class SimulationEngine {
       case 'SET_WEATHER_OVERRIDE':
         return systems.setWeatherOverride(state, content, bus, cmd.weatherId);
 
+      case 'TERRAFORM_TILE': {
+        const res = systems.terraformTile(
+          state,
+          content,
+          bus,
+          cmd.tool,
+          cmd.tx,
+          cmd.ty,
+          cmd.groveKind,
+        );
+        if (res.ok) {
+          state.flowFieldDirty = true;
+          state.lightsDirty = true;
+          systems.spookWildlifeNear(state, bus, cmd.tx + 0.5, cmd.ty + 0.5, 4.0, 0);
+        }
+        return res;
+      }
+
+      case 'SET_SANDBOX_RULES': {
+        const res = systems.setSandboxRules(state, bus, cmd.patch);
+        if (res.ok) {
+          if (state.peacefulMode && state.phase === 'night') {
+            this.transitionToDawn(true);
+          } else if (state.phase === 'day' || state.phase === 'dusk') {
+            systems.buildWaveForecast(state, content, bus);
+          }
+          state.wardFieldDirty = true;
+        }
+        return res;
+      }
+
+      case 'LEAVE_WILDLIFE_OFFERING':
+        return systems.leaveWildlifeOffering(
+          state,
+          content,
+          bus,
+          cmd.tx,
+          cmd.ty,
+          cmd.resourceId,
+        );
+
+      case 'DOUSE_FIRE':
+        return systems.douseFire(state, bus, cmd.tx, cmd.ty, 'player');
+
+      case 'ACCEPT_PEDDLER_OFFER':
+        return systems.acceptPeddlerOffer(state, content, bus, cmd.offerIndex);
+
+      case 'LEARN_RUMOR':
+        return systems.learnRumorFromVillager(state, bus, cmd.villagerId, cmd.rumorId);
+
+      case 'SET_ACTIVE_EVENT_DEBUG':
+        return systems.setActiveEventDebug(state, content, bus, cmd.eventId);
+
       case 'STOKE_HEARTH': {
         const res = systems.stokeHearth(state, content, bus);
         if (res.ok) {
@@ -328,6 +440,10 @@ export class SimulationEngine {
 
       case 'SET_PEACEFUL_MODE': {
         state.peacefulMode = cmd.enabled;
+        state.sandboxRules = {
+          ...state.sandboxRules,
+          frontierMode: cmd.enabled ? 'cozy_peaceful' : 'mist_frontier',
+        };
         if (cmd.enabled) {
           state.moonModifier = 'peaceful_autumn';
           if (state.phase === 'night') {
@@ -441,13 +557,22 @@ export class SimulationEngine {
       state.tick % WILDLIFE_STAGGER_SLOTS,
     );
 
-    // 7. 60 Hz Smooth Interpolation + 6 Hz Staggered Villager AI (tick % 10, spatialHash accelerated)
+    // 7. 60 Hz Smooth Interpolation + 6 Hz Staggered Utility AI & Villager Execution (tick % 10)
+    const villagerSlot = state.tick % VILLAGER_STAGGER_SLOTS;
+    systems.stepUtilityAi(
+      state,
+      content,
+      bus,
+      this.spatialHash,
+      FIXED_DT,
+      villagerSlot,
+    );
     systems.stepVillagers(
       state,
       content,
       bus,
       FIXED_DT,
-      state.tick % VILLAGER_STAGGER_SLOTS,
+      villagerSlot,
       this.spatialHash,
     );
 
@@ -456,13 +581,18 @@ export class SimulationEngine {
       systems.stepFog(state, content, bus, 0.25, true);
     }
 
-    // 9. Strict 2 Hz Atmospheric Weather Simulation (tick % 30 === 0)
+    // 9. Strict 2 Hz Atmospheric Weather & Systemic Chemistry Engine (tick % 30 === 0)
     if (state.tick % WEATHER_2HZ_INTERVAL_TICKS === 0) {
       systems.stepWeather2Hz(state, content, bus, 0.5);
+      systems.stepChemistry2Hz(state, content, bus, this.spatialHash, 0.5);
     }
 
-    // 10. Strict 1 Hz Macro Life-Sim, Cavern & Flora Systems (tick % 60 === 0)
+    // 10. Strict 1 Hz Macro Chemistry, Social Memory, Emergent Events, Cavern & Flora (tick % 60 === 0)
     if (state.tick % MACRO_1HZ_INTERVAL_TICKS === 0) {
+      systems.stepChemistry1Hz(state, content, bus, this.spatialHash);
+      systems.stepEmergentEvents1Hz(state, content, bus);
+      systems.stepSocialMemory1Hz(state, content, bus, this.spatialHash);
+      systems.checkVillagerWishes(state, content, bus);
       systems.stepSchedules(state, content, bus);
       systems.stepEconomy1Hz(state, content, bus);
       systems.stepRelationships1Hz(state, content, bus, this.spatialHash);
@@ -509,18 +639,33 @@ export class SimulationEngine {
     spatialHash.clear();
 
     for (const enemy of state.enemies.values()) {
-      spatialHash.insert(enemy.id, enemy.x, enemy.y, AGENT_FLAG_ENEMY, enemy.layer);
+      spatialHash.insert(enemy.id, enemy.x, enemy.y, AGENT_FLAG_ENEMY, enemy.layer, TRAIT_NONE);
     }
     for (const villager of state.villagers.values()) {
-      spatialHash.insert(villager.id, villager.x, villager.y, AGENT_FLAG_VILLAGER, villager.layer);
+      spatialHash.insert(
+        villager.id,
+        villager.x,
+        villager.y,
+        AGENT_FLAG_VILLAGER,
+        villager.layer,
+        TRAIT_NONE,
+      );
     }
     for (const pet of state.pets.values()) {
       if (pet.adopted) {
-        spatialHash.insert(pet.id, pet.x, pet.y, AGENT_FLAG_PET, pet.layer);
+        const petTraits =
+          pet.petId === 'ember_fox'
+            ? TRAIT_WARMTH
+            : pet.petId === 'pip_toad'
+              ? TRAIT_WATER_SOURCE
+              : TRAIT_NONE;
+        spatialHash.insert(pet.id, pet.x, pet.y, AGENT_FLAG_PET, pet.layer, petTraits);
       }
     }
     for (const wl of state.wildlife.values()) {
-      spatialHash.insert(wl.id, wl.x, wl.y, AGENT_FLAG_WILDLIFE, wl.layer);
+      const wlTraits =
+        wl.kind === 'autumn_deer' || wl.kind === 'wild_fox' ? TRAIT_SCENIC : TRAIT_NONE;
+      spatialHash.insert(wl.id, wl.x, wl.y, AGENT_FLAG_WILDLIFE, wl.layer, wlTraits);
     }
     for (const b of state.buildings.values()) {
       if (b.ruined) continue;
@@ -529,10 +674,37 @@ export class SimulationEngine {
         b.constructionProgress >= 1 && def.isFogAnchor
           ? AGENT_FLAG_BUILDING | AGENT_FLAG_BEACON
           : AGENT_FLAG_BUILDING;
-      spatialHash.insert(b.id, b.tx + b.width * 0.5, b.ty + b.height * 0.5, flags, b.layer);
+      const traits = b.constructionProgress >= 1 ? buildingTraitMask(b.defId) : TRAIT_NONE;
+      spatialHash.insert(
+        b.id,
+        b.tx + b.width * 0.5,
+        b.ty + b.height * 0.5,
+        flags,
+        b.layer,
+        traits,
+      );
     }
     for (const obs of state.obstacles.values()) {
-      spatialHash.insert(obs.id, obs.tx + 0.5, obs.ty + 0.5, AGENT_FLAG_OBSTACLE, obs.layer);
+      spatialHash.insert(
+        obs.id,
+        obs.tx + 0.5,
+        obs.ty + 0.5,
+        AGENT_FLAG_OBSTACLE,
+        obs.layer,
+        obstacleTraitMask(obs.kind),
+      );
+    }
+    for (let i = 0; i < state.wildlifeOfferings.length; i++) {
+      const off = state.wildlifeOfferings[i];
+      if (off.remainingCharges <= 0) continue;
+      spatialHash.insert(
+        off.id,
+        off.tx + 0.5,
+        off.ty + 0.5,
+        0,
+        0,
+        TRAIT_FOOD_OFFERING | TRAIT_AROMA_SOURCE,
+      );
     }
   }
 
@@ -613,6 +785,7 @@ export class SimulationEngine {
     // Peaceful Eternal Autumn & All Hallows' Festival skip combat straight to Sunrise!
     if (
       state.peacefulMode ||
+      state.sandboxRules.frontierMode === 'cozy_peaceful' ||
       state.buffs.festivalActiveTonight ||
       state.moonModifier === 'peaceful_autumn' ||
       state.moonModifier === 'all_hallows'

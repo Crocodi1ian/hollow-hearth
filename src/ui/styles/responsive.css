@@ -1,545 +1,455 @@
 @layer responsive {
-  /* ── 1. SUPER-ULTRAWIDE 32:9 OLED (1920px CENTERED ERGONOMIC SAFE RAIL) ─ */
-  .hh-shell.tier-ultrawide-32-9 {
-    --hud-inset-x: max(12px, calc((100vw - 1920px) / 2));
-  }
+  /* ============================================================================
+   * Hollow Hearth Rev 5.0 — Zero-Hardcoded-Tiers Continuous Fluid & Foldable CSS
+   *
+   * Driven strictly by CSS Size Container Queries (`shell`, `topbar`, `drawer`),
+   * `clamp()`, `100dvw`/`100dvh`, `env(safe-area-inset-*)`, capability media
+   * queries, and Foldable Viewport Segments (`horizontal/vertical-viewport-segments`).
+   * Zero `.tier-*` cliffs!
+   * ============================================================================ */
 
-  /* ── 2. 4K OLED TV 10-FOOT MODE (160% SCALE + 3400px OVERSCAN RAIL) ───── */
-  .hh-shell.tier-tv-4k-10ft {
-    --ui-scale: 1.6;
-    --hud-inset-x: max(36px, calc((100vw - 3400px) / 2));
-    --drawer-width: 480px;
-    --min-touch-target: 48px;
-  }
+  /* ── 1. PROGRESSIVE TOP-BAR CONDENSATION (0 PX OVERLAP ACROSS 320px..3840px!) ─ */
 
-  .hh-shell.tier-tv-4k-10ft .hh-unified-bar,
-  .hh-shell.tier-tv-4k-10ft .hh-res-bar,
-  .hh-shell.tier-tv-4k-10ft .hh-util-rail {
-    height: 56px;
-  }
-
-  /* ── 3. TOUCHSCREEN LAPTOP HYBRID (>= 48px HIT TARGETS) ───────────────── */
-  .hh-shell.tier-touch-laptop,
-  .hh-shell.is-touch-input {
-    --min-touch-target: 44px;
-  }
-
-  .hh-shell.tier-touch-laptop .hh-ctrl-btn,
-  .hh-shell.tier-touch-laptop .hh-util-btn,
-  .hh-shell.tier-touch-laptop .hh-dock-tab {
-    min-width: 48px;
-    min-height: 48px;
-  }
-
-  /* ── DESKTOP NARROW GUARD (1180–1360px: guarantee 0 px top-bar overlap!) ─ */
-  @media (max-width: 1360px) and (min-width: 900px) {
-    .hh-shell.tier-desktop-standard .hh-weather-meta,
-    .hh-shell.tier-desktop-standard .hh-vital-hp-track,
-    .hh-shell.tier-desktop-standard .hh-dusk-label {
+  /* 1221px–1520px (e.g. 1440×900, 1280×720): Hide secondary verbose meta & extra camera buttons
+     so all 3 top-bar pods keep lush daylight with ZERO overlap! */
+  @container topbar (inline-size <= 1520px) {
+    .hh-weather-meta,
+    .hh-vital-hp-track,
+    .hh-dusk-label,
+    .hh-util-btn--camera-extra {
       display: none;
     }
   }
 
-  /* ── 4. MOBILE PORTRAIT (<= 24% HUD, 0 px OVERLAP, >= 44×44 TARGETS, CABIN HP ALWAYS VISIBLE!) ─ */
-  .hh-shell.tier-mobile-portrait {
-    --hud-inset-x: 6px;
-    --min-touch-target: 44px;
-  }
+  /* 760px–1220px (e.g. 1100×768, 1024×768, 960×560, 900×900, 884×1104): Switch to single Compact
+     Pantry pill & crisp compact labels — permanently eliminates 3-pod pileups! */
+  @container topbar (inline-size <= 1220px) {
+    .hh-res-pill--desktop,
+    .hh-weather-label,
+    .hh-layer-label,
+    .hh-clock-day-word,
+    .hh-vital-hp-max,
+    .hh-util-btn--desktop-only,
+    .hh-bar-divider {
+      display: none;
+    }
 
-  .hh-shell.tier-mobile-portrait .hh-topbar {
-    display: grid;
-    grid-template-columns: minmax(0, auto) minmax(0, 1fr);
-    align-items: center;
-    gap: 4px;
-    top: max(6px, var(--safe-top));
-    left: max(6px, var(--safe-left));
-    right: max(6px, var(--safe-right));
-  }
+    .hh-clock-day-short {
+      display: inline;
+    }
 
-  .hh-shell.tier-mobile-portrait .hh-top-left {
-    grid-column: 1 / -1;
-    width: 100%;
-    gap: 0;
-  }
-
-  .hh-shell.tier-mobile-portrait .hh-unified-bar {
-    width: 100%;
-    height: 46px;
-    min-height: 46px;
-    padding: 1px 4px;
-    gap: 2px;
-    border-radius: var(--radius-md);
-    justify-content: space-between;
-    overflow: hidden;
-  }
-
-  .hh-shell.tier-mobile-portrait .hh-clock-readout {
-    padding: 0 3px;
-    gap: 3px;
-    font-size: var(--text-xs);
-  }
-
-  .hh-shell.tier-mobile-portrait .hh-clock-day-short {
-    display: inline;
-  }
-
-  /* Keep Cabin HP/Warmth PERMANENTLY visible, crisp & >= 44px wide/tall on Mobile Portrait! */
-  .hh-shell.tier-mobile-portrait .hh-hearth-vital {
-    display: inline-flex !important;
-    min-width: 92px;
-    min-height: 44px;
-    padding: 2px 6px;
-    gap: 5px;
-    flex-shrink: 0;
-  }
-
-  .hh-shell.tier-mobile-portrait .hh-clock-day-word,
-  .hh-shell.tier-mobile-portrait .hh-clock-sep,
-  .hh-shell.tier-mobile-portrait .hh-paused-badge,
-  .hh-shell.tier-mobile-portrait .hh-wind-dial-wrap,
-  .hh-shell.tier-mobile-portrait .hh-weather-meta,
-  .hh-shell.tier-mobile-portrait .hh-weather-label,
-  .hh-shell.tier-mobile-portrait .hh-ctrl-btn--speed,
-  .hh-shell.tier-mobile-portrait .hh-dusk-label,
-  .hh-shell.tier-mobile-portrait .hh-vital-hp-max,
-  .hh-shell.tier-mobile-portrait .hh-vital-hp-track,
-  .hh-shell.tier-mobile-portrait .hh-layer-label,
-  .hh-shell.tier-mobile-portrait .hh-layer-count,
-  .hh-shell.tier-mobile-portrait .hh-bar-divider,
-  .hh-shell.tier-mobile-portrait .hh-status-row,
-  .hh-shell.tier-mobile-portrait .hh-onboarding-pill,
-  .hh-shell.tier-mobile-portrait .hh-res-pill--desktop,
-  .hh-shell.tier-mobile-portrait .hh-res-compact-pair--wide,
-  .hh-shell.tier-mobile-portrait .hh-util-btn--desktop-only,
-  .hh-shell.tier-mobile-portrait .hh-util-btn--hide-compact,
-  .hh-shell.tier-mobile-portrait .hh-util-btn--hide-portrait {
-    display: none;
-  }
-
-  .hh-shell.tier-mobile-portrait .hh-time-controls {
-    gap: 2px;
-  }
-
-  .hh-shell.tier-mobile-portrait .hh-ctrl-btn,
-  .hh-shell.tier-mobile-portrait .hh-dusk-btn,
-  .hh-shell.tier-mobile-portrait .hh-weather-dial,
-  .hh-shell.tier-mobile-portrait .hh-layer-btn,
-  .hh-shell.tier-mobile-portrait .hh-util-btn,
-  .hh-shell.tier-mobile-portrait .hh-icon-btn {
-    min-width: 44px;
-    min-height: 44px;
-    width: 44px;
-    padding: 0;
-    flex-shrink: 0;
-  }
-
-  /* Row 2 on Mobile Portrait: Compact Pantry/Resources Button + 5 Utility Buttons side-by-side (0 overlap!) */
-  .hh-shell.tier-mobile-portrait .hh-top-center {
-    align-items: flex-start;
-  }
-
-  .hh-shell.tier-mobile-portrait .hh-res-bar {
-    height: 46px;
-    border-radius: var(--radius-md);
-    padding: 1px 2px;
-  }
-
-  .hh-shell.tier-mobile-portrait .hh-res-pill--compact {
-    display: inline-flex;
-    min-width: 44px;
-    min-height: 44px;
-    padding: 2px 6px;
-    gap: 4px;
-    font-size: var(--text-xs);
-    white-space: nowrap;
-  }
-
-  .hh-shell.tier-mobile-portrait .hh-barometer-popover {
-    position: fixed;
-    top: calc(max(6px, var(--safe-top)) + 54px);
-    left: 8px;
-    right: 8px;
-    width: auto;
-  }
-
-  .hh-shell.tier-mobile-portrait .hh-pantry-popover {
-    position: fixed;
-    top: calc(max(6px, var(--safe-top)) + 104px);
-    left: 8px;
-    right: 8px;
-    width: auto;
-    transform: none;
-    max-height: calc(100dvh - 130px);
-    overflow-y: auto;
-  }
-
-  .hh-shell.tier-mobile-portrait .hh-top-right {
-    width: 100%;
-    align-items: stretch;
-  }
-
-  .hh-shell.tier-mobile-portrait .hh-util-rail {
-    width: 100%;
-    height: 46px;
-    justify-content: space-between;
-    border-radius: var(--radius-md);
-    padding: 1px 2px;
-    gap: 1px;
-  }
-
-  .hh-shell.tier-mobile-portrait .hh-dock-wrap {
-    left: 6px;
-    right: 6px;
-    transform: none;
-    max-width: none;
-    bottom: max(6px, var(--safe-bottom));
-  }
-
-  .hh-shell.tier-mobile-portrait .hh-dock {
-    padding: 3px 5px 4px;
-    gap: 3px;
-  }
-
-  .hh-shell.tier-mobile-portrait .hh-dock-tabs {
-    gap: 3px;
-    width: 100%;
-    justify-content: space-between;
-  }
-
-  .hh-shell.tier-mobile-portrait .hh-dock-tab {
-    flex: 1;
-    min-width: 44px;
-    min-height: 44px;
-    padding: 2px 4px;
-    justify-content: center;
-  }
-
-  .hh-shell.tier-mobile-portrait .hh-dock-tab .hh-svg-icon,
-  .hh-shell.tier-mobile-portrait .hh-dock-tab-label {
-    display: none;
-  }
-
-  .hh-shell.tier-mobile-portrait .hh-dock-tab-short {
-    display: inline;
-  }
-
-  .hh-shell.tier-mobile-portrait .hh-dock-card--seed {
-    flex-direction: row;
-    align-items: center;
-    min-width: auto;
-    min-height: 48px;
-    padding: 2px 3px;
-    gap: 3px;
-  }
-
-  .hh-shell.tier-mobile-portrait .hh-dock-card--seed .hh-dock-card-main {
-    flex-direction: row;
-    align-items: center;
-    min-width: 44px;
-    min-height: 44px;
-    padding: 0 5px;
-    gap: 5px;
-    width: auto;
-  }
-
-  .hh-shell.tier-mobile-portrait .hh-dock-card--seed .hh-dock-card-top {
-    display: none;
-  }
-
-  .hh-shell.tier-mobile-portrait .hh-dock-card--seed .hh-dock-card-body {
-    flex-direction: row;
-    align-items: center;
-    gap: 4px;
-  }
-
-  .hh-shell.tier-mobile-portrait .hh-dock-card--seed .hh-dock-seed-foot {
-    width: auto;
-    margin-top: 0;
-    gap: 4px;
-  }
-
-  .hh-shell.tier-mobile-portrait .hh-dock-card--seed .hh-dock-buy-btn {
-    min-width: 44px;
-    min-height: 44px;
-    padding: 0 6px;
-  }
-
-  .hh-shell.tier-mobile-portrait .hh-dock-card--build {
-    flex-direction: row;
-    align-items: center;
-    min-width: auto;
-    min-height: 48px;
-    padding: 3px 8px;
-    gap: 6px;
-  }
-
-  .hh-shell.tier-mobile-portrait .hh-dock-card--build .hh-dock-card-top {
-    width: auto;
-    min-height: 0;
-  }
-
-  .hh-shell.tier-mobile-portrait .hh-dock-card--build .hh-dock-card-top:not(.has-badge),
-  .hh-shell.tier-mobile-portrait .hh-dock-card--build .hh-dock-slot-num {
-    display: none;
-  }
-
-  .hh-shell.tier-mobile-portrait .hh-toast-close {
-    min-width: 44px;
-    min-height: 44px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-  }
-
-  /* Bottom-Sheet Drawers on Mobile Portrait */
-  .hh-shell.tier-mobile-portrait .hh-drawer {
-    top: auto;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    width: 100%;
-    max-height: 74dvh;
-    border-radius: 18px 18px 0 0;
-    border-bottom: none;
-  }
-
-  .hh-shell.tier-mobile-portrait .hh-drawer-handle {
-    display: block;
-  }
-
-  .hh-shell.tier-mobile-portrait .hh-toast-rail {
-    left: 8px;
-    right: 8px;
-    bottom: calc(max(6px, var(--safe-bottom)) + 114px);
-    max-width: none;
-  }
-
-  .hh-shell.tier-mobile-portrait .hh-studio-grid {
-    grid-template-columns: 1fr;
-  }
-
-  /* ── 5. MOBILE COMPACT LANDSCAPE (max-height: 559px) ─────────────────── */
-  /* Non-overlapping single flex row, >= 44×44 px touch targets, Cabin HP/Warmth ALWAYS visible! */
-  .hh-shell.tier-mobile-compact-landscape {
-    --hud-inset-x: 8px;
-    --min-touch-target: 44px;
-  }
-
-  @media (max-height: 559px) and (min-width: 560px) {
-    .hh-shell {
-      --hud-inset-x: 8px;
-      --min-touch-target: 44px;
+    .hh-res-pill--compact {
+      display: inline-flex;
+      gap: 5px;
+      white-space: nowrap;
     }
   }
 
-  .hh-shell.tier-mobile-compact-landscape .hh-topbar {
-    top: max(4px, var(--safe-top));
-    left: max(8px, var(--safe-left));
-    right: max(8px, var(--safe-right));
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 6px;
+  /* ── 2. NARROW / PORTRAIT FLUID LAYOUT (< 760px inline & >= 540px block) ── */
+  @container shell (inline-size < 760px) and (block-size >= 540px) {
+    .hh-topbar {
+      display: grid;
+      grid-template-columns: minmax(0, auto) minmax(0, 1fr);
+      align-items: center;
+      gap: 4px;
+    }
+
+    .hh-top-left {
+      grid-column: 1 / -1;
+      width: 100%;
+      gap: 0;
+    }
+
+    .hh-unified-bar {
+      width: 100%;
+      justify-content: space-between;
+      border-radius: var(--radius-md);
+      gap: 2px;
+      padding: 2px 4px;
+      overflow: hidden;
+    }
+
+    .hh-clock-day-word,
+    .hh-clock-sep,
+    .hh-paused-badge,
+    .hh-wind-dial-wrap,
+    .hh-weather-meta,
+    .hh-weather-label,
+    .hh-ctrl-btn--speed,
+    .hh-dusk-label,
+    .hh-vital-hp-max,
+    .hh-vital-hp-track,
+    .hh-layer-label,
+    .hh-layer-count,
+    .hh-bar-divider,
+    .hh-status-row,
+    .hh-onboarding-pill,
+    .hh-res-pill--desktop,
+    .hh-res-compact-pair--wide,
+    .hh-util-btn--desktop-only,
+    .hh-util-btn--camera-extra,
+    .hh-util-btn--hide-compact,
+    .hh-util-btn--hide-portrait {
+      display: none;
+    }
+
+    .hh-clock-day-short {
+      display: inline;
+    }
+
+    .hh-hearth-vital {
+      display: inline-flex !important;
+      padding: 2px 6px;
+      gap: 5px;
+      flex-shrink: 0;
+    }
+
+    .hh-top-center {
+      align-items: flex-start;
+    }
+
+    .hh-res-bar {
+      border-radius: var(--radius-md);
+      padding: 2px 3px;
+    }
+
+    .hh-res-pill--compact {
+      display: inline-flex;
+      padding: 2px 6px;
+      gap: 4px;
+      white-space: nowrap;
+    }
+
+    .hh-top-right {
+      width: 100%;
+      align-items: stretch;
+    }
+
+    .hh-util-rail {
+      width: 100%;
+      justify-content: space-between;
+      border-radius: var(--radius-md);
+      padding: 2px 3px;
+      gap: 1px;
+    }
+
+    /* Compact Dock Cards on Narrow Portrait */
+    .hh-dock {
+      padding: 4px 5px 5px;
+      gap: 4px;
+    }
+
+    .hh-dock-tabs {
+      justify-content: space-between;
+      gap: 3px;
+    }
+
+    .hh-dock-tab {
+      flex: 1;
+      justify-content: center;
+      padding: 3px 5px;
+    }
+
+    .hh-dock-tab .hh-svg-icon,
+    .hh-dock-tab-label {
+      display: none;
+    }
+
+    .hh-dock-tab-short {
+      display: inline;
+    }
+
+    .hh-dock-card--seed {
+      flex-direction: row;
+      align-items: center;
+      min-width: auto;
+      padding: 3px 4px;
+      gap: 4px;
+    }
+
+    .hh-dock-card--seed .hh-dock-card-main {
+      flex-direction: row;
+      align-items: center;
+      width: auto;
+      padding: 0 5px;
+      gap: 5px;
+    }
+
+    .hh-dock-card--seed .hh-dock-card-top {
+      display: none;
+    }
+
+    .hh-dock-card--seed .hh-dock-card-body {
+      flex-direction: row;
+      gap: 4px;
+    }
+
+    .hh-dock-card--seed .hh-dock-seed-foot {
+      width: auto;
+      margin-top: 0;
+      gap: 4px;
+    }
+
+    .hh-dock-card--build {
+      flex-direction: row;
+      align-items: center;
+      min-width: auto;
+      padding: 4px 8px;
+      gap: 6px;
+    }
+
+    .hh-dock-card--build .hh-dock-card-top {
+      width: auto;
+      min-height: 0;
+    }
+
+    .hh-dock-card--build .hh-dock-card-top:not(.has-badge),
+    .hh-dock-card--build .hh-dock-slot-num {
+      display: none;
+    }
+
+    /* Bottom-Sheet Drawer on Narrow Portrait (never overlaps Dock — hides Dock while open!) */
+    .hh-drawer {
+      top: auto;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      width: 100%;
+      max-height: min(74dvh, 580px);
+      border-radius: 18px 18px 0 0;
+      border-bottom: none;
+    }
+
+    .hh-drawer-handle {
+      display: block;
+    }
+
+    .hh-shell.has-open-drawer .hh-dock-wrap {
+      visibility: hidden;
+      pointer-events: none;
+    }
+
+    .hh-toast-rail,
+    .hh-captions-layer {
+      left: var(--hud-inset-left);
+      right: var(--hud-inset-right);
+      max-width: none;
+    }
+
+    .hh-studio-grid {
+      grid-template-columns: 1fr;
+    }
   }
 
-  .hh-shell.tier-mobile-compact-landscape .hh-unified-bar,
-  .hh-shell.tier-mobile-compact-landscape .hh-res-bar,
-  .hh-shell.tier-mobile-compact-landscape .hh-util-rail {
-    height: 46px;
-    padding: 1px 4px;
-    gap: 2px;
+  /* ── 3. SHORT-HEIGHT LANDSCAPE (block-size < 540px, e.g. Pixel 11 Pro 915×412 & 960×540) ── */
+  @container shell (block-size < 540px) {
+    .hh-topbar {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .hh-unified-bar,
+    .hh-res-bar,
+    .hh-util-rail {
+      padding: 2px 5px;
+      gap: 2px;
+    }
+
+    .hh-clock-day-word,
+    .hh-clock-sep,
+    .hh-paused-badge,
+    .hh-wind-dial-wrap,
+    .hh-weather-label,
+    .hh-weather-meta,
+    .hh-ctrl-btn--speed,
+    .hh-dusk-label,
+    .hh-vital-hp-max,
+    .hh-vital-hp-track,
+    .hh-layer-label,
+    .hh-layer-count,
+    .hh-status-row,
+    .hh-onboarding-pill,
+    .hh-res-pill--desktop,
+    .hh-res-compact-pair--wide,
+    .hh-util-btn--desktop-only,
+    .hh-util-btn--camera-extra,
+    .hh-util-btn--hide-compact,
+    .hh-bar-divider {
+      display: none;
+    }
+
+    .hh-clock-day-short {
+      display: inline;
+    }
+
+    .hh-res-pill--compact {
+      display: inline-flex;
+      gap: 5px;
+      white-space: nowrap;
+    }
+
+    /* Compact single-row horizontal dock strip */
+    .hh-dock {
+      flex-direction: row;
+      align-items: center;
+      padding: 3px 6px;
+      gap: 6px;
+    }
+
+    .hh-dock-tabs {
+      flex-shrink: 0;
+      gap: 3px;
+    }
+
+    .hh-dock-tab {
+      padding: 3px 8px;
+    }
+
+    .hh-dock-tab .hh-svg-icon,
+    .hh-dock-tab-label {
+      display: none;
+    }
+
+    .hh-dock-tab-short {
+      display: inline;
+    }
+
+    .hh-dock-card--seed {
+      flex-direction: row;
+      align-items: center;
+      min-width: auto;
+      padding: 2px 4px;
+      gap: 4px;
+    }
+
+    .hh-dock-card--seed .hh-dock-card-main {
+      flex-direction: row;
+      align-items: center;
+      width: auto;
+      padding: 0 5px;
+      gap: 4px;
+    }
+
+    .hh-dock-card--seed .hh-dock-card-top {
+      display: none;
+    }
+
+    .hh-dock-card--seed .hh-dock-card-body {
+      flex-direction: row;
+      gap: 4px;
+    }
+
+    .hh-dock-card--seed .hh-dock-seed-foot {
+      width: auto;
+      margin-top: 0;
+      gap: 4px;
+    }
+
+    .hh-dock-card--build {
+      flex-direction: row;
+      align-items: center;
+      min-width: auto;
+      padding: 3px 7px;
+      gap: 5px;
+    }
+
+    .hh-dock-card--build .hh-dock-card-top {
+      width: auto;
+      min-height: 0;
+    }
+
+    .hh-dock-card--build .hh-dock-card-top:not(.has-badge),
+    .hh-dock-card--build .hh-dock-slot-num {
+      display: none;
+    }
+
+    /* Side-Rail Drawer on Short Landscape + Hide Dock while open -> ZERO overlap & ZERO off-screen! */
+    .hh-drawer {
+      top: calc(var(--hud-inset-top) + var(--bar-height) + 6px);
+      right: var(--hud-inset-right);
+      bottom: var(--hud-inset-bottom);
+      width: clamp(280px, 44cqi, 380px);
+    }
+
+    .hh-shell.has-open-drawer .hh-dock-wrap {
+      display: none;
+    }
+
+    .hh-toast-rail {
+      top: calc(var(--hud-inset-top) + var(--bar-height) + 6px);
+      bottom: auto;
+      left: var(--hud-inset-left);
+      max-width: min(260px, 42cqi);
+    }
+
+    .hh-captions-layer {
+      bottom: calc(var(--hud-inset-bottom) + var(--dock-height, 64px) + 6px);
+    }
   }
 
-  .hh-shell.tier-mobile-compact-landscape .hh-clock-readout {
-    padding: 0 3px;
-    gap: 3px;
-    font-size: var(--text-xs);
+  /* ── 4. FOLDABLE BOOK POSTURE (HORIZONTAL DUAL-SEGMENT — ZERO HINGE STRADDLING!) ── */
+  @media (horizontal-viewport-segments: 2) {
+    .hh-drawer {
+      top: calc(var(--hud-inset-top) + var(--bar-height) + 8px);
+      left: calc(env(viewport-segment-left 1 0) + 10px);
+      right: max(10px, env(safe-area-inset-right, 0px));
+      width: auto;
+      bottom: var(--hud-inset-bottom);
+    }
+
+    .hh-shell.has-open-drawer .hh-dock-wrap {
+      left: calc(env(viewport-segment-left 0 0) + 10px);
+      right: calc(100dvw - env(viewport-segment-right 0 0) + 10px);
+      align-items: center;
+    }
   }
 
-  .hh-shell.tier-mobile-compact-landscape .hh-clock-day-short {
-    display: inline;
-  }
-
-  .hh-shell.tier-mobile-compact-landscape .hh-hearth-vital {
-    display: inline-flex !important;
-    min-width: 92px;
-    min-height: 44px;
-    padding: 2px 6px;
-    gap: 5px;
-    flex-shrink: 0;
-  }
-
-  .hh-shell.tier-mobile-compact-landscape .hh-res-pill--compact {
-    display: inline-flex;
-    min-width: 44px;
-    min-height: 44px;
-    padding: 2px 7px;
-    gap: 5px;
-    font-size: var(--text-xs);
-    white-space: nowrap;
-  }
-
-  .hh-shell.tier-mobile-compact-landscape .hh-ctrl-btn,
-  .hh-shell.tier-mobile-compact-landscape .hh-dusk-btn,
-  .hh-shell.tier-mobile-compact-landscape .hh-weather-dial,
-  .hh-shell.tier-mobile-compact-landscape .hh-layer-btn,
-  .hh-shell.tier-mobile-compact-landscape .hh-util-btn,
-  .hh-shell.tier-mobile-compact-landscape .hh-icon-btn {
-    min-width: 44px;
-    min-height: 44px;
-    width: 44px;
-    padding: 0;
-    flex-shrink: 0;
-  }
-
-  .hh-shell.tier-mobile-compact-landscape .hh-clock-day-word,
-  .hh-shell.tier-mobile-compact-landscape .hh-clock-sep,
-  .hh-shell.tier-mobile-compact-landscape .hh-paused-badge,
-  .hh-shell.tier-mobile-compact-landscape .hh-wind-dial-wrap,
-  .hh-shell.tier-mobile-compact-landscape .hh-weather-label,
-  .hh-shell.tier-mobile-compact-landscape .hh-weather-meta,
-  .hh-shell.tier-mobile-compact-landscape .hh-ctrl-btn--speed,
-  .hh-shell.tier-mobile-compact-landscape .hh-dusk-label,
-  .hh-shell.tier-mobile-compact-landscape .hh-vital-hp-max,
-  .hh-shell.tier-mobile-compact-landscape .hh-vital-hp-track,
-  .hh-shell.tier-mobile-compact-landscape .hh-layer-label,
-  .hh-shell.tier-mobile-compact-landscape .hh-layer-count,
-  .hh-shell.tier-mobile-compact-landscape .hh-status-row,
-  .hh-shell.tier-mobile-compact-landscape .hh-onboarding-pill,
-  .hh-shell.tier-mobile-compact-landscape .hh-res-pill--desktop,
-  .hh-shell.tier-mobile-compact-landscape .hh-res-compact-pair--wide,
-  .hh-shell.tier-mobile-compact-landscape .hh-util-btn--desktop-only,
-  .hh-shell.tier-mobile-compact-landscape .hh-util-btn--hide-compact,
-  .hh-shell.tier-mobile-compact-landscape .hh-bar-divider {
-    display: none;
-  }
-
-  .hh-shell.tier-mobile-compact-landscape .hh-barometer-popover,
-  .hh-shell.tier-mobile-compact-landscape .hh-pantry-popover {
-    position: fixed;
-    top: 54px;
-    left: 50%;
-    transform: translateX(-50%);
-    width: min(360px, 90vw);
-    max-height: calc(100dvh - 64px);
-    overflow-y: auto;
-  }
-
-  .hh-shell.tier-mobile-compact-landscape .hh-dock-wrap {
-    bottom: max(4px, var(--safe-bottom));
-    max-width: min(796px, calc(100vw - 16px));
-  }
-
-  .hh-shell.tier-mobile-compact-landscape .hh-dock {
-    flex-direction: row;
-    align-items: center;
-    padding: 3px 6px;
-    gap: 6px;
-  }
-
-  .hh-shell.tier-mobile-compact-landscape .hh-dock-tabs {
-    gap: 3px;
-    flex-shrink: 0;
-  }
-
-  .hh-shell.tier-mobile-compact-landscape .hh-dock-tab {
-    min-width: 44px;
-    min-height: 44px;
-    padding: 2px 8px;
-  }
-
-  .hh-shell.tier-mobile-compact-landscape .hh-dock-tab .hh-svg-icon,
-  .hh-shell.tier-mobile-compact-landscape .hh-dock-tab-label {
-    display: none;
-  }
-
-  .hh-shell.tier-mobile-compact-landscape .hh-dock-tab-short {
-    display: inline;
-  }
-
-  .hh-shell.tier-mobile-compact-landscape .hh-dock-card--seed {
-    flex-direction: row;
-    align-items: center;
-    min-width: auto;
-    min-height: 46px;
-    padding: 1px 3px;
-    gap: 3px;
-  }
-
-  .hh-shell.tier-mobile-compact-landscape .hh-dock-card--seed .hh-dock-card-main {
-    flex-direction: row;
-    align-items: center;
-    min-width: 44px;
-    min-height: 44px;
-    padding: 0 5px;
-    gap: 4px;
+  .hh-shell[data-fold-posture='book'] .hh-drawer {
+    left: calc(var(--seg1-left, 50dvw) + 10px);
+    right: var(--hud-inset-right);
     width: auto;
   }
 
-  .hh-shell.tier-mobile-compact-landscape .hh-dock-card--seed .hh-dock-card-top {
-    display: none;
-  }
-
-  .hh-shell.tier-mobile-compact-landscape .hh-dock-card--seed .hh-dock-card-body {
-    flex-direction: row;
+  .hh-shell[data-fold-posture='book'].has-open-drawer .hh-dock-wrap {
+    left: calc(var(--seg0-left, 0px) + 10px);
+    right: calc(100dvw - var(--seg0-width, 50dvw) + 10px);
     align-items: center;
-    gap: 4px;
   }
 
-  .hh-shell.tier-mobile-compact-landscape .hh-dock-card--seed .hh-dock-seed-foot {
-    width: auto;
-    margin-top: 0;
-    gap: 4px;
+  /* ── 5. FOLDABLE TABLETOP POSTURE (VERTICAL DUAL-SEGMENT — 3D TOP, CONTROLS BOTTOM!) ── */
+  @media (vertical-viewport-segments: 2) {
+    .hh-dock-wrap {
+      top: calc(env(viewport-segment-top 0 1) + 12px);
+      bottom: auto;
+      left: var(--hud-inset-left);
+      right: var(--hud-inset-right);
+    }
+
+    .hh-drawer {
+      top: calc(env(viewport-segment-top 0 1) + 10px);
+      bottom: var(--hud-inset-bottom);
+      left: 12px;
+      right: 12px;
+      width: auto;
+    }
   }
 
-  .hh-shell.tier-mobile-compact-landscape .hh-dock-card--seed .hh-dock-buy-btn {
-    min-width: 44px;
-    min-height: 44px;
-    padding: 0 6px;
-  }
-
-  .hh-shell.tier-mobile-compact-landscape .hh-dock-card--build {
-    flex-direction: row;
-    align-items: center;
-    min-width: auto;
-    min-height: 46px;
-    padding: 2px 7px;
-    gap: 5px;
-  }
-
-  .hh-shell.tier-mobile-compact-landscape .hh-dock-card--build .hh-dock-card-top {
-    width: auto;
-    min-height: 0;
-  }
-
-  .hh-shell.tier-mobile-compact-landscape .hh-dock-card--build .hh-dock-card-top:not(.has-badge),
-  .hh-shell.tier-mobile-compact-landscape .hh-dock-card--build .hh-dock-slot-num {
-    display: none;
-  }
-
-  .hh-shell.tier-mobile-compact-landscape .hh-toast-close {
-    min-width: 44px;
-    min-height: 44px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-  }
-
-  .hh-shell.tier-mobile-compact-landscape .hh-drawer {
-    top: 54px;
-    right: max(8px, var(--safe-right));
-    bottom: max(4px, var(--safe-bottom));
-    width: min(360px, 52vw);
-  }
-
-  .hh-shell.tier-mobile-compact-landscape .hh-toast-rail {
-    top: 54px;
+  .hh-shell[data-fold-posture='tabletop'] .hh-dock-wrap {
+    top: calc(var(--seg1-top, 50dvh) + 12px);
     bottom: auto;
-    left: max(8px, var(--safe-left));
-    max-width: 240px;
   }
 
-  /* ── REDUCED MOTION ───────────────────────────────────────────────────── */
+  .hh-shell[data-fold-posture='tabletop'] .hh-drawer {
+    top: calc(var(--seg1-top, 50dvh) + 10px);
+    bottom: var(--hud-inset-bottom);
+    left: 12px;
+    right: 12px;
+    width: auto;
+  }
+
+  /* ── 6. REDUCED MOTION (REACTIVE OS + USER TOGGLE) ───────────────────── */
   .hh-shell.is-reduced-motion * {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;

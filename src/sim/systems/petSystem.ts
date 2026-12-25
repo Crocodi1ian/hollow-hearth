@@ -7,6 +7,7 @@ import {
 } from '../../core/spatialHash.ts';
 import type { CommandResult, CropId, PetId, ResourceId } from '../../core/types.ts';
 import type { EnemyEntity, PetEntity, SimState } from '../types.ts';
+import { douseFire } from './chemistrySystem.ts';
 import { getPetScaledValue, getPetStars } from './economySystem.ts';
 import { isNearFreshwater, waterCropTile } from './farmingSystem.ts';
 import { getPoeScoutBonus, SHRINE_DISCOVERY_BASE_RADIUS } from './fogSystem.ts';
@@ -410,6 +411,47 @@ function stepPetRealtimePerk(
     }
 
     case 'pip_toad': {
+      // Rev 5.0 Systemic Chemistry: Pip autonomously bounds toward nearby brushfires (r <= 12) and splashes them out!
+      const chem = state.chemistry;
+      if (chem.activeFireCount > 0 && pet.layer === 0) {
+        const w = state.world.grid.width;
+        let nearestTx = -1;
+        let nearestTy = -1;
+        let bestDistSq = 12 * 12;
+        for (let i = 0; i < chem.activeFireCount; i++) {
+          const idx = chem.activeFireIndices[i];
+          if (chem.fire[idx] <= 0) continue;
+          const fx = idx % w;
+          const fy = (idx / w) | 0;
+          const dx = fx + 0.5 - pet.x;
+          const dy = fy + 0.5 - pet.y;
+          const dSq = dx * dx + dy * dy;
+          if (dSq <= bestDistSq) {
+            bestDistSq = dSq;
+            nearestTx = fx;
+            nearestTy = fy;
+          }
+        }
+        if (nearestTx >= 0) {
+          if (bestDistSq <= 2.8 * 2.8) {
+            const res = douseFire(state, bus, nearestTx, nearestTy, 'pip');
+            if (res.ok) {
+              pet.behaviorState = 'perk';
+              pet.behaviorTimer = 2.0;
+              pet.perkCooldown = 1.6;
+              break;
+            }
+          } else {
+            pet.homeX = nearestTx + 0.5;
+            pet.homeY = nearestTy + 0.5;
+            pet.behaviorState = 'follow';
+            pet.behaviorTimer = 2.0;
+            pet.perkCooldown = 0.4;
+            break;
+          }
+        }
+      }
+
       // Opportunistically waters a nearby dry crop during daytime (faster in Drizzle or near streams!)
       if (state.phase === 'day') {
         const drizzleOrStream =
@@ -449,6 +491,7 @@ function stepPetRealtimePerk(
           const v = state.villagers.get(PET_QUERY_BUF[i]);
           if (v && !v.indoors && v.layer === pet.layer) {
             v.warmth = Math.min(100, v.warmth + warmthGain);
+            v.needs.warmth = Math.min(100, v.needs.warmth + warmthGain);
           }
         }
       } else {
@@ -457,6 +500,7 @@ function stepPetRealtimePerk(
           const dSq = (v.x - pet.x) * (v.x - pet.x) + (v.y - pet.y) * (v.y - pet.y);
           if (dSq <= auraRadius * auraRadius) {
             v.warmth = Math.min(100, v.warmth + warmthGain);
+            v.needs.warmth = Math.min(100, v.needs.warmth + warmthGain);
           }
         }
       }
@@ -591,7 +635,9 @@ export function stepPets(
       const dy = pet.homeY - pet.y;
       const dist = Math.hypot(dx, dy);
       if (dist > 0.2) {
-        const speed = state.buffs.petZoomies ? 2.4 : 1.45;
+        const pipFireSprint =
+          pet.petId === 'pip_toad' && state.chemistry.activeFireCount > 0 ? 2.8 : 0;
+        const speed = Math.max(pipFireSprint, state.buffs.petZoomies ? 2.4 : 1.45);
         const step = Math.min(dist, speed * dt);
         const nx = pet.x + (dx / dist) * step;
         const ny = pet.y + (dy / dist) * step;

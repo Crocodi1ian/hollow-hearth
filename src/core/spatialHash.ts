@@ -1,4 +1,34 @@
-import type { EntityId, WorldLayer } from './types.ts';
+import {
+  TRAIT_AROMA_SOURCE,
+  TRAIT_BIRD_HABITAT,
+  TRAIT_FLAMMABLE,
+  TRAIT_FOOD_OFFERING,
+  TRAIT_LIGHT_SOURCE,
+  TRAIT_NONE,
+  TRAIT_SCENIC,
+  TRAIT_SHELTER,
+  TRAIT_WARMTH,
+  TRAIT_WATER_SOURCE,
+  TRAIT_WIND_CHIME,
+  TraitMask,
+  type EntityId,
+  type WorldLayer,
+} from './types.ts';
+
+export {
+  TRAIT_AROMA_SOURCE,
+  TRAIT_BIRD_HABITAT,
+  TRAIT_FLAMMABLE,
+  TRAIT_FOOD_OFFERING,
+  TRAIT_LIGHT_SOURCE,
+  TRAIT_NONE,
+  TRAIT_SCENIC,
+  TRAIT_SHELTER,
+  TRAIT_WARMTH,
+  TRAIT_WATER_SOURCE,
+  TRAIT_WIND_CHIME,
+  TraitMask,
+};
 
 export const AGENT_FLAG_ENEMY = 1 << 0;
 export const AGENT_FLAG_VILLAGER = 1 << 1;
@@ -19,6 +49,7 @@ export class SpatialHashGrid {
   private entityIds: Int32Array;
   private flags: Uint8Array;
   private layers: Uint8Array;
+  private traits: Uint32Array;
   private seenEpoch: Uint32Array;
   private queryEpoch = 1;
   private capacity: number;
@@ -39,6 +70,7 @@ export class SpatialHashGrid {
     this.entityIds = new Int32Array(safeCapacity);
     this.flags = new Uint8Array(safeCapacity);
     this.layers = new Uint8Array(safeCapacity);
+    this.traits = new Uint32Array(safeCapacity);
     this.seenEpoch = new Uint32Array(safeCapacity);
   }
 
@@ -85,6 +117,7 @@ export class SpatialHashGrid {
     this.entityIds = growI32(this.entityIds);
     this.flags = growU8(this.flags);
     this.layers = growU8(this.layers);
+    this.traits = growU32(this.traits);
     this.seenEpoch = growU32(this.seenEpoch);
     this.capacity = nextCap;
   }
@@ -100,6 +133,7 @@ export class SpatialHashGrid {
     y: number,
     agentFlags: number,
     layerId: WorldLayer = 0,
+    traitMask: TraitMask = TRAIT_NONE,
   ): void {
     if (this.agentCount >= this.capacity) {
       this.grow();
@@ -110,6 +144,7 @@ export class SpatialHashGrid {
     this.posY[slot] = y;
     this.flags[slot] = agentFlags;
     this.layers[slot] = layerId;
+    this.traits[slot] = traitMask >>> 0;
     this.seenEpoch[slot] = 0;
 
     const h = this.hash(
@@ -119,6 +154,16 @@ export class SpatialHashGrid {
     );
     this.next[slot] = this.head[h];
     this.head[h] = slot;
+  }
+
+  private nextEpoch(): number {
+    let epoch = ++this.queryEpoch;
+    if (epoch >= 0xffff_fffe) {
+      this.seenEpoch.fill(0);
+      this.queryEpoch = 1;
+      epoch = 1;
+    }
+    return epoch;
   }
 
   /**
@@ -136,13 +181,7 @@ export class SpatialHashGrid {
     const maxOut = outIds.length;
     if (radius < 0 || maxOut <= 0 || this.agentCount === 0) return 0;
 
-    let epoch = ++this.queryEpoch;
-    if (epoch >= 0xffff_fffe) {
-      this.seenEpoch.fill(0);
-      this.queryEpoch = 1;
-      epoch = 1;
-    }
-
+    const epoch = this.nextEpoch();
     const minCx = Math.floor((qx - radius) * this.invCellSize);
     const maxCx = Math.floor((qx + radius) * this.invCellSize);
     const minCy = Math.floor((qy - radius) * this.invCellSize);
@@ -159,6 +198,57 @@ export class SpatialHashGrid {
             if (
               this.layers[slot] === layerId &&
               (this.flags[slot] & requiredMask) === requiredMask
+            ) {
+              const dx = this.posX[slot] - qx;
+              const dy = this.posY[slot] - qy;
+              if (dx * dx + dy * dy <= rSq) {
+                outIds[found++] = this.entityIds[slot];
+                if (found >= maxOut) return found;
+              }
+            }
+          }
+          slot = this.next[slot];
+        }
+      }
+    }
+    return found;
+  }
+
+  /**
+   * Zero-alloc radius query matching entities carrying all bits in `requiredTraitMask`
+   * (and optionally `requiredAgentMask` when non-zero), isolated to `layerId`.
+   */
+  queryByTrait(
+    qx: number,
+    qy: number,
+    radius: number,
+    requiredTraitMask: TraitMask,
+    outIds: Int32Array,
+    layerId: WorldLayer = 0,
+    requiredAgentMask = 0,
+  ): number {
+    const maxOut = outIds.length;
+    if (radius < 0 || maxOut <= 0 || this.agentCount === 0) return 0;
+
+    const epoch = this.nextEpoch();
+    const reqTraits = requiredTraitMask >>> 0;
+    const minCx = Math.floor((qx - radius) * this.invCellSize);
+    const maxCx = Math.floor((qx + radius) * this.invCellSize);
+    const minCy = Math.floor((qy - radius) * this.invCellSize);
+    const maxCy = Math.floor((qy + radius) * this.invCellSize);
+    const rSq = radius * radius;
+    let found = 0;
+
+    for (let cy = minCy; cy <= maxCy; cy++) {
+      for (let cx = minCx; cx <= maxCx; cx++) {
+        let slot = this.head[this.hash(cx, cy, layerId)];
+        while (slot !== -1) {
+          if (this.seenEpoch[slot] !== epoch) {
+            this.seenEpoch[slot] = epoch;
+            if (
+              this.layers[slot] === layerId &&
+              ((this.traits[slot] & reqTraits) >>> 0) === reqTraits &&
+              (requiredAgentMask === 0 || (this.flags[slot] & requiredAgentMask) === requiredAgentMask)
             ) {
               const dx = this.posX[slot] - qx;
               const dy = this.posY[slot] - qy;

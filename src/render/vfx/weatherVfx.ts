@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import type { SimEvent } from '../../core/events.ts';
-import type { RenderQualityPreset, WorldLayer } from '../../core/types.ts';
-import type { QualityTier } from '../../platform/types.ts';
+import type { RenderQualityPreset, TerraformToolId, WorldLayer } from '../../core/types.ts';
+import type { QualityBudget, QualityTier } from '../../platform/types.ts';
 import type { WorldSnapshot } from '../../sim/types.ts';
 import { TerrainId } from '../../world/types.ts';
 import type { SceneContext3D } from '../types.ts';
@@ -71,6 +71,12 @@ interface ChimneyAnchor {
   readonly rate: number;
 }
 
+interface WorldPropAnchor {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+}
+
 interface MistAnchor {
   readonly x: number;
   readonly y: number;
@@ -88,27 +94,48 @@ const MAX_LEAVES = 280;
 const MAX_FIREFLIES = 240;
 const MAX_CAVERN_SPORES = 140;
 const MAX_SMOKE_PUFFS = 220;
-const MAX_BURST_PARTICLES = 320;
+const MAX_BURST_PARTICLES = 360;
 const MAX_RIPPLES = 48;
-const MAX_SKY_LANTERNS = 48;
+const MAX_SKY_LANTERNS = 56;
+const MAX_FIRE_TONGUES = 192; // Up to 64 active brushfire tiles x 3 stylized flame tongues
 const MAX_LIGHTNING_VERTS = 160;
 
 /**
- * GPU Weather & Atmospheric Particle VFX Layer (`src/render/vfx/weatherVfx.ts`):
+ * Stylized low-poly tapered flame tongue geometry (base at y = 0, pointed tip at y = 1.0)
+ * for zero-GC instanced brushfire flames!
+ */
+function buildFlameTongueGeometry(): THREE.BufferGeometry {
+  const b = new GeometryBuilder();
+  // Crossed tapered flame cones/blades so flames look full from every 360-degree camera orbit
+  b.addCone(0, 0.5, 0, 0.24, 1.0, 5, STORY_COLORS.fireCoreGold);
+  b.addBlade(0, 0, 0, 0.42, 0.96, 0.08, 0.0, STORY_COLORS.hearthAmber, STORY_COLORS.fireCoreGold, 0);
+  b.addBlade(0, 0, 0, 0.42, 0.96, 0.08, Math.PI * 0.5, STORY_COLORS.emberOrange, STORY_COLORS.hearthAmber, 0);
+  return b.build();
+}
+
+/**
+ * GPU Weather, Systemic Chemistry & Emergent Event Particle VFX Layer (`src/render/vfx/weatherVfx.ts`):
  * - Slanted GPU Rain Streaks (`InstancedBufferGeometry`, 0 CPU per-particle updates, scales by `rainIntensity` + `windDir`)
  * - Drifting & Swirling GPU Autumn Maple Leaves (`InstancedBufferGeometry`, surges in `leaf_gale`)
- * - Pulsing HDR Fireflies & Lantern Moths (`THREE.Points` around ponds/shrines/lanterns at Dusk/Night) + Cavern Spores
- * - Rising Cabin/Bakery/Cottage Chimney Curl-Smoke + Waterfall Base Spray Mist + Cavern Thermal Steam (`InstancedMesh`)
- * - Jagged 3D HDR Lightning Bolts triggered on `'weather:lightning'`!
- * - All Hallows' Floating Sky Lanterns ascending warmly on Festival/Lantern nights!
- * - Pooled Harvest/Water/Chop/Build/Pet/Combat/Spark Burst Sparks + Expanding Ground/Water Ripple Rings!
+ * - Active Brushfire Stylized Flame Tongues (`InstancedMesh` driven directly by `snapshot.chemistry.activeFireIndices`,
+ *   respecting `uReduceFlashes` & `uReducedMotion`!) + Rising Sparks + Curling Ash Motes!
+ * - Wishing Sky Lanterns ascending warmly from `wishing_lantern_arch` at Dusk and during
+ *   `bonfire_music_night`, `frozen_river_lantern_walk`, and All Hallows' Festival!
+ * - Pulsing HDR Fireflies & Lantern Moths (`THREE.Points` boosting during `firefly_migration` + pollination sparkles)
+ *   + Cavern Spores + Bonfire Music Motes!
+ * - Rising Cabin/Bakery/Cottage/Bonfire Smoke + Waterfall Base Spray Mist + Cavern Thermal Steam
+ * - Jagged 3D HDR Lightning Bolts (automatically flash-guarded under `uReduceFlashes`!)
+ * - Celebratory Event Sparkles (`villager:wishFulfilled`, `wildlife:trinketDropped`, `wildlife:befriended`,
+ *   `sandbox:terraformed`, `chemistry:windChime`, `chemistry:iceChanged`, `chemistry:fireExtinguished`)
+ * - O(1) `applyQualityBudget(budget)` scaling without GPU buffer reallocation!
  *
- * Peak active draw calls: <= 8 Surface (4 typical daytime), <= 3 Cavern!
+ * Peak active draw calls: <= 9 Surface (4 typical daytime), <= 3 Cavern!
  */
 export class WeatherAndEventVfx {
   private ctx: SceneContext3D | null = null;
   private qualityTier: QualityTier = 'desktop-rich';
   private renderQuality: RenderQualityPreset = 'high';
+  private governorParticleScale: number | null = null;
   private vfxPrngSeed = 1337;
 
   // GPU Rain Streaks
@@ -149,10 +176,17 @@ export class WeatherAndEventVfx {
   private lightningLife = 0;
   private lightningMaxLife = 0.28;
 
-  // All Hallows' Floating Sky Lanterns
+  // All Hallows' & Wishing Arch Floating Sky Lanterns
   private skyLanternGeo: THREE.BufferGeometry | null = null;
   private skyLanternMat: THREE.MeshBasicMaterial | null = null;
   private skyLanternMesh: THREE.InstancedMesh | null = null;
+
+  // Instanced Stylized Brushfire Flames (driven by snapshot.chemistry.activeFireIndices!)
+  private fireGeo: THREE.BufferGeometry | null = null;
+  private fireMat: THREE.ShaderMaterial | null = null;
+  private fireMesh: THREE.InstancedMesh | null = null;
+  private fireEmitAccum = 0;
+  private ambientMoteAccum = 0;
 
   // Pooled Gameplay Event Burst Sparks
   private burstGeo: THREE.BufferGeometry | null = null;
@@ -171,9 +205,14 @@ export class WeatherAndEventVfx {
 
   // Cached world emitter anchors
   private chimneys: ChimneyAnchor[] = [];
+  private bonfireAnchors: WorldPropAnchor[] = [];
+  private archAnchors: WorldPropAnchor[] = [];
+  private birdhouseAnchors: WorldPropAnchor[] = [];
   private mistAnchors: MistAnchor[] = [];
   private waterTiles: Array<[number, number, number]> = [];
   private lastBuildingCount = -1;
+  private lastTerrainVersion = -1;
+  private lastWaterVersion = -1;
 
   private nextRand(): number {
     this.vfxPrngSeed = (this.vfxPrngSeed * 1664525 + 1013904223) >>> 0;
@@ -189,10 +228,106 @@ export class WeatherAndEventVfx {
     this.initLeaves(ctx);
     this.initFirefliesAndSpores(ctx);
     this.initSmokePool(ctx);
+    this.initBrushfireFlames(ctx);
     this.initLightning(ctx);
     this.initSkyLanterns(ctx);
     this.initBurstPool(ctx);
     this.initRipplePool(ctx);
+  }
+
+  private initBrushfireFlames(ctx: SceneContext3D): void {
+    this.fireGeo = buildFlameTongueGeometry();
+    this.fireMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+      uniforms: {
+        uTime: ctx.uniforms.uTime,
+        uWindDir: ctx.uniforms.uWindDir,
+        uWindSpeed: ctx.uniforms.uWindSpeed,
+        uReduceFlashes: ctx.uniforms.uReduceFlashes,
+        uReducedMotion: ctx.uniforms.uReducedMotion,
+      },
+      vertexShader: `
+        uniform float uTime;
+        uniform vec2 uWindDir;
+        uniform float uWindSpeed;
+        uniform float uReduceFlashes;
+        uniform float uReducedMotion;
+        varying float vHeight;
+        varying vec3 vColorInst;
+        varying float vFlicker;
+
+        void main() {
+          vHeight = clamp(position.y, 0.0, 1.0);
+          #ifdef USE_INSTANCING_COLOR
+            vColorInst = instanceColor;
+          #else
+            vColorInst = vec3(1.0, 0.72, 0.25);
+          #endif
+
+          vec4 instOrigin = vec4(0.0, 0.0, 0.0, 1.0);
+          #ifdef USE_INSTANCING
+            instOrigin = instanceMatrix * instOrigin;
+          #endif
+          float seed = instOrigin.x * 2.13 + instOrigin.z * 3.71;
+
+          float motionScale = mix(1.0, 0.3, clamp(uReducedMotion, 0.0, 1.0));
+          float flashGuard = clamp(uReduceFlashes, 0.0, 1.0);
+
+          // Organic flicker speed slows and calms cleanly under uReduceFlashes & uReducedMotion!
+          float freq = mix(9.5, 2.2, max(flashGuard, clamp(uReducedMotion, 0.0, 1.0)));
+          float wave = sin(uTime * freq + seed) * 0.5 + sin(uTime * (freq * 1.63) + seed * 1.9) * 0.5;
+          vFlicker = mix(0.82 + 0.24 * wave, 0.94 + 0.06 * wave, flashGuard);
+
+          vec3 localPos = position;
+          float h2 = vHeight * vHeight;
+          localPos.y *= mix(0.86 + 0.22 * wave, 0.96 + 0.04 * wave, max(flashGuard, clamp(uReducedMotion, 0.0, 1.0)));
+          localPos.xz *= 1.0 + sin(uTime * freq * 0.7 + seed + vHeight * 4.0) * 0.14 * h2 * motionScale;
+
+          vec4 worldPos = vec4(localPos, 1.0);
+          #ifdef USE_INSTANCING
+            worldPos = instanceMatrix * worldPos;
+          #endif
+          worldPos = modelMatrix * worldPos;
+
+          // Downwind flame lean matching live WindDir & WindSpeed!
+          vec2 wDir = length(uWindDir) > 0.001 ? normalize(uWindDir) : vec2(0.8, 0.6);
+          float lean = (0.14 + uWindSpeed * 0.68) * h2 * motionScale;
+          worldPos.xz += wDir * lean;
+          worldPos.x += sin(uTime * 6.5 * motionScale + seed + vHeight * 5.0) * 0.08 * h2 * motionScale;
+
+          gl_Position = projectionMatrix * viewMatrix * worldPos;
+        }
+      `,
+      fragmentShader: `
+        varying float vHeight;
+        varying vec3 vColorInst;
+        varying float vFlicker;
+
+        void main() {
+          // Hot golden-white base transitioning to glowing amber-orange tips
+          vec3 coreCol = vec3(2.9, 2.35, 1.05);
+          vec3 midCol = vec3(2.5, 1.15, 0.25);
+          vec3 tipCol = vec3(1.9, 0.42, 0.08);
+          vec3 grad = vHeight < 0.45
+            ? mix(coreCol, midCol, vHeight / 0.45)
+            : mix(midCol, tipCol, (vHeight - 0.45) / 0.55);
+          float alpha = smoothstep(0.0, 0.12, vHeight) * pow(max(0.0001, 1.0 - vHeight), 1.35) * 0.92;
+          if (alpha < 0.02) discard;
+          gl_FragColor = vec4(grad * vColorInst * vFlicker, alpha);
+        }
+      `,
+    });
+
+    this.fireMesh = new THREE.InstancedMesh(this.fireGeo, this.fireMat, MAX_FIRE_TONGUES);
+    this.fireMesh.name = 'VFX_BrushfireFlames';
+    this.fireMesh.count = 0;
+    this.fireMesh.visible = false;
+    this.fireMesh.frustumCulled = false;
+    ctx.surfaceGroup.add(this.fireMesh);
   }
 
   private initRain(ctx: SceneContext3D): void {
@@ -224,6 +359,7 @@ export class WeatherAndEventVfx {
         uWindSpeed: ctx.uniforms.uWindSpeed,
         uRainIntensity: ctx.uniforms.uRainIntensity,
         uLightningFlash: ctx.uniforms.uLightningFlash,
+        uReduceFlashes: ctx.uniforms.uReduceFlashes,
         uNightFactor: ctx.uniforms.uNightFactor,
         uAnchor: { value: this.rainAnchor },
       },
@@ -262,6 +398,7 @@ export class WeatherAndEventVfx {
       fragmentShader: `
         uniform float uRainIntensity;
         uniform float uLightningFlash;
+        uniform float uReduceFlashes;
         uniform float uNightFactor;
         varying vec2 vUv;
         varying float vAlpha;
@@ -272,7 +409,7 @@ export class WeatherAndEventVfx {
           float alpha = edgeX * edgeY * vAlpha * clamp(uRainIntensity * 0.62, 0.0, 0.55);
           if (alpha < 0.01) discard;
           vec3 baseCol = mix(vec3(0.68, 0.80, 0.94), vec3(0.45, 0.62, 0.88), uNightFactor);
-          baseCol += vec3(0.6, 0.75, 1.0) * uLightningFlash;
+          baseCol += vec3(0.6, 0.75, 1.0) * uLightningFlash * (1.0 - clamp(uReduceFlashes, 0.0, 1.0));
           gl_FragColor = vec4(baseCol, alpha);
         }
       `,
@@ -323,6 +460,7 @@ export class WeatherAndEventVfx {
         uTime: ctx.uniforms.uTime,
         uWindDir: ctx.uniforms.uWindDir,
         uWindSpeed: ctx.uniforms.uWindSpeed,
+        uReducedMotion: ctx.uniforms.uReducedMotion,
         uNightFactor: ctx.uniforms.uNightFactor,
         uAnchor: { value: this.rainAnchor },
       },
@@ -332,6 +470,7 @@ export class WeatherAndEventVfx {
         uniform float uTime;
         uniform vec2 uWindDir;
         uniform float uWindSpeed;
+        uniform float uReducedMotion;
         uniform vec3 uAnchor;
         varying vec2 vUv;
         varying vec3 vColor;
@@ -342,22 +481,24 @@ export class WeatherAndEventVfx {
           vColor = aColor;
           float volW = 38.0;
           float volH = 8.2;
+          float motionScale = mix(1.0, 0.35, clamp(uReducedMotion, 0.0, 1.0));
+          float tEff = uTime * motionScale;
           vec2 wDir = length(uWindDir) > 0.001 ? normalize(uWindDir) : vec2(0.8, 0.6);
           float driftSpd = 1.0 + uWindSpeed * 6.8;
 
-          float yCycle = fract(aSeed.y - (uTime * (0.55 + uWindSpeed * 0.7) * aSeed.w) / volH);
-          float swirl = sin(uTime * (2.1 + uWindSpeed * 2.8) + aSeed.x * 24.0) * (0.4 + uWindSpeed * 0.85);
-          float px = uAnchor.x + (fract(aSeed.x + (uTime * wDir.x * driftSpd) / volW) - 0.5) * volW + swirl * -wDir.y;
-          float pz = uAnchor.z + (fract(aSeed.z + (uTime * wDir.y * driftSpd) / volW) - 0.5) * volW + swirl * wDir.x;
-          float py = uAnchor.y + 0.35 + yCycle * volH + sin(uTime * 2.8 + aSeed.z * 18.0) * 0.28;
+          float yCycle = fract(aSeed.y - (tEff * (0.55 + uWindSpeed * 0.7) * aSeed.w) / volH);
+          float swirl = sin(tEff * (2.1 + uWindSpeed * 2.8) + aSeed.x * 24.0) * (0.4 + uWindSpeed * 0.85) * motionScale;
+          float px = uAnchor.x + (fract(aSeed.x + (tEff * wDir.x * driftSpd) / volW) - 0.5) * volW + swirl * -wDir.y;
+          float pz = uAnchor.z + (fract(aSeed.z + (tEff * wDir.y * driftSpd) / volW) - 0.5) * volW + swirl * wDir.x;
+          float py = uAnchor.y + 0.35 + yCycle * volH + sin(tEff * 2.8 + aSeed.z * 18.0) * 0.28 * motionScale;
 
           vec3 center = vec3(px, py, pz);
           // Strict camera near-plane safety fade so leaves NEVER clip huge across the lens!
           float camDist = length(cameraPosition - center);
           float nearSafe = smoothstep(5.5, 11.5, camDist);
 
-          float spin = uTime * (2.8 + uWindSpeed * 5.2) * aSeed.w + aSeed.x * 6.28;
-          float tilt = uTime * 2.3 + aSeed.z * 6.28;
+          float spin = tEff * (2.8 + uWindSpeed * 5.2) * aSeed.w + aSeed.x * 6.28;
+          float tilt = tEff * 2.3 + aSeed.z * 6.28;
           float cs = cos(spin), ss = sin(spin);
           float ct = cos(tilt), st = sin(tilt);
           vec3 p = position * (0.72 + aSeed.w * 0.44) * nearSafe;
@@ -424,6 +565,7 @@ export class WeatherAndEventVfx {
         uTime: ctx.uniforms.uTime,
         uNightFactor: ctx.uniforms.uNightFactor,
         uRainIntensity: ctx.uniforms.uRainIntensity,
+        uFireflyBoost: { value: 0 },
       },
       vertexShader: `
         attribute vec3 aPhase;
@@ -431,6 +573,7 @@ export class WeatherAndEventVfx {
         uniform float uTime;
         uniform float uNightFactor;
         uniform float uRainIntensity;
+        uniform float uFireflyBoost;
         varying vec3 vColor;
         varying float vGlow;
 
@@ -445,7 +588,7 @@ export class WeatherAndEventVfx {
           vec4 mvPos = modelViewMatrix * vec4(position + offset, 1.0);
           float pulseWave = max(0.0001, 0.5 + 0.5 * sin(uTime * (2.6 + aPhase.z * 2.2) + aPhase.x * 19.0));
           float pulse = 0.35 + 0.65 * (pulseWave * pulseWave);
-          float duskVis = smoothstep(0.16, 0.68, uNightFactor) * (1.0 - smoothstep(0.28, 0.78, uRainIntensity));
+          float duskVis = max(smoothstep(0.16, 0.68, uNightFactor), uFireflyBoost) * (1.0 - smoothstep(0.28, 0.78, uRainIntensity));
           vGlow = pulse * duskVis;
           gl_PointSize = clamp((135.0 * (0.75 + aPhase.z * 0.5)) / max(-mvPos.z, 1.0), 2.0, 14.0) * step(0.01, vGlow);
           gl_Position = projectionMatrix * mvPos;
@@ -754,6 +897,13 @@ export class WeatherAndEventVfx {
     this.renderQuality = renderQuality;
   }
 
+  /**
+   * O(1) AdaptivePerfGovernor particle budget scaling with zero GPU buffer reallocation!
+   */
+  applyQualityBudget(budget: QualityBudget): void {
+    this.governorParticleScale = Math.max(0.15, Math.min(1.0, budget.particleBudget));
+  }
+
   private spawnBurst(
     x: number,
     y: number,
@@ -855,7 +1005,14 @@ export class WeatherAndEventVfx {
   }
 
   private triggerLightningBolt(wx: number, groundY: number, wz: number): void {
-    if (!this.lightningGeo || !this.lightningPosArr || !this.lightningMesh) return;
+    if (!this.ctx || !this.lightningGeo || !this.lightningPosArr || !this.lightningMesh) return;
+    // WCAG 2.3.1 photosensitivity guard: suppress harsh flashing lightning bolt under uReduceFlashes!
+    if (this.ctx.uniforms.uReduceFlashes.value > 0.5) {
+      this.lightningLife = 0;
+      this.lightningMesh.visible = false;
+      this.spawnRipple(wx, groundY + 0.14, wz, 0, 0.35, 3.0, 1.1, 1.5, 2.2, 0.65);
+      return;
+    }
     const arr = this.lightningPosArr;
     let vIdx = 0;
 
@@ -938,6 +1095,9 @@ export class WeatherAndEventVfx {
   private refreshChimneys(snapshot: WorldSnapshot): void {
     if (!this.ctx) return;
     this.chimneys = [];
+    this.bonfireAnchors = [];
+    this.archAnchors = [];
+    this.birdhouseAnchors = [];
     const sampler = this.ctx.heightSampler;
     for (const b of snapshot.buildings.values()) {
       if (b.layer !== 0 || b.ruined || b.constructionProgress < 0.99) continue;
@@ -952,9 +1112,108 @@ export class WeatherAndEventVfx {
         this.chimneys.push({ x: cx - 0.46, y: y + 2.25, z: cz - 0.42, rate: 0.7 });
       } else if (b.defId === 'autumn_townhouse') {
         this.chimneys.push({ x: cx - 0.55, y: y + 3.05, z: cz - 0.85, rate: 0.7 });
+      } else if (b.defId === 'hearth_bonfire') {
+        this.bonfireAnchors.push({ x: cx, y: y + 0.85, z: cz });
+      } else if (b.defId === 'wishing_lantern_arch') {
+        this.archAnchors.push({ x: cx, y: y + 2.0, z: cz });
+      } else if (b.defId === 'autumn_birdhouse') {
+        this.birdhouseAnchors.push({ x: cx, y: y + 1.5, z: cz });
       }
     }
     this.lastBuildingCount = snapshot.buildings.size;
+  }
+
+  private rebuildFireflyPositions(snapshot: WorldSnapshot): void {
+    if (!this.ctx || !this.fireflyGeo) return;
+    const sampler = this.ctx.heightSampler;
+    const { grid } = snapshot;
+
+    const ffPos = (this.fireflyGeo.getAttribute('position') as THREE.BufferAttribute).array as Float32Array;
+    const ffPhase = (this.fireflyGeo.getAttribute('aPhase') as THREE.BufferAttribute).array as Float32Array;
+    const ffCol = (this.fireflyGeo.getAttribute('aColor') as THREE.BufferAttribute).array as Float32Array;
+
+    const anchors: Array<[number, number, number, number]> = [];
+    anchors.push([
+      snapshot.cabinCenterX,
+      sampler.sampleSurfaceHeight(snapshot.cabinCenterX, snapshot.cabinCenterY),
+      snapshot.cabinCenterY,
+      0,
+    ]);
+    for (const s of snapshot.shrines.values()) {
+      if (s.layer === 0) {
+        anchors.push([s.tx + 0.5, sampler.sampleSurfaceHeight(s.tx + 0.5, s.ty + 0.5), s.ty + 0.5, 1]);
+      }
+    }
+    for (let i = 0; i < this.birdhouseAnchors.length; i++) {
+      const bh = this.birdhouseAnchors[i];
+      anchors.push([bh.x, bh.y, bh.z, 2]);
+    }
+    for (let i = 0; i < this.archAnchors.length; i++) {
+      const ar = this.archAnchors[i];
+      anchors.push([ar.x, ar.y, ar.z, 0]);
+    }
+    for (let i = 0; i < this.bonfireAnchors.length; i++) {
+      const bf = this.bonfireAnchors[i];
+      anchors.push([bf.x, bf.y, bf.z, 0]);
+    }
+    for (let i = 0; i < this.waterTiles.length; i += Math.max(1, Math.floor(this.waterTiles.length / 28))) {
+      const wt = this.waterTiles[i];
+      anchors.push([wt[0], wt[1], wt[2], 2]);
+    }
+
+    for (let i = 0; i < MAX_FIREFLIES; i++) {
+      const anchor =
+        anchors[i % Math.max(1, anchors.length)] ?? [snapshot.cabinCenterX, 2.2, snapshot.cabinCenterY, 0];
+      const r1 = detHash(i * 31 + 1);
+      const r2 = detHash(i * 31 + 2);
+      const r3 = detHash(i * 31 + 3);
+      const radius = 0.8 + r1 * 5.8;
+      const angle = r2 * Math.PI * 2;
+      const fx = Math.max(3, Math.min(grid.width - 3, anchor[0] + Math.cos(angle) * radius));
+      const fz = Math.max(3, Math.min(grid.height - 3, anchor[2] + Math.sin(angle) * radius));
+      const fy = sampler.sampleSurfaceHeight(fx, fz) + 0.55 + r3 * 1.4;
+
+      ffPos[i * 3] = fx;
+      ffPos[i * 3 + 1] = fy;
+      ffPos[i * 3 + 2] = fz;
+      ffPhase[i * 3] = r1;
+      ffPhase[i * 3 + 1] = r2;
+      ffPhase[i * 3 + 2] = r3;
+
+      // Warm amber-gold fireflies near cabin/shrines/bonfires, mint-teal lantern moths near ponds/birdhouses
+      if (anchor[3] === 2 || r3 > 0.65) {
+        ffCol[i * 3] = 0.45;
+        ffCol[i * 3 + 1] = 1.0;
+        ffCol[i * 3 + 2] = 0.88;
+      } else {
+        ffCol[i * 3] = 1.0;
+        ffCol[i * 3 + 1] = 0.82;
+        ffCol[i * 3 + 2] = 0.36;
+      }
+    }
+
+    (this.fireflyGeo.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
+    (this.fireflyGeo.getAttribute('aPhase') as THREE.BufferAttribute).needsUpdate = true;
+    (this.fireflyGeo.getAttribute('aColor') as THREE.BufferAttribute).needsUpdate = true;
+  }
+
+  private refreshSurfaceWaterTiles(snapshot: WorldSnapshot): void {
+    if (!this.ctx) return;
+    const sampler = this.ctx.heightSampler;
+    const { grid } = snapshot;
+    this.waterTiles = [];
+    for (let ty = 2; ty < grid.height - 2; ty++) {
+      for (let tx = 2; tx < grid.width - 2; tx++) {
+        const idx = ty * grid.width + tx;
+        if (
+          grid.waterDepth[idx] > 0.08 &&
+          (grid.terrainId[idx] === TerrainId.FRESHWATER_STREAM ||
+            grid.terrainId[idx] === TerrainId.FRESHWATER_POND)
+        ) {
+          this.waterTiles.push([tx + 0.5, sampler.sampleSurfaceHeight(tx + 0.5, ty + 0.5), ty + 0.5]);
+        }
+      }
+    }
   }
 
   syncWorldStatic(snapshot: WorldSnapshot): void {
@@ -976,19 +1235,7 @@ export class WeatherAndEventVfx {
     }
 
     // Collect freshwater tiles for fireflies & rain puddle ripples
-    this.waterTiles = [];
-    for (let ty = 2; ty < grid.height - 2; ty++) {
-      for (let tx = 2; tx < grid.width - 2; tx++) {
-        const idx = ty * grid.width + tx;
-        if (
-          grid.waterDepth[idx] > 0.08 &&
-          (grid.terrainId[idx] === TerrainId.FRESHWATER_STREAM ||
-            grid.terrainId[idx] === TerrainId.FRESHWATER_POND)
-        ) {
-          this.waterTiles.push([tx + 0.5, sampler.sampleSurfaceHeight(tx + 0.5, ty + 0.5), ty + 0.5]);
-        }
-      }
-    }
+    this.refreshSurfaceWaterTiles(snapshot);
 
     // Collect cavern thermal spring & mycelium hollow tiles for spores & steam
     const cavernSporeTiles: Array<[number, number, number, number]> = [];
@@ -1007,58 +1254,10 @@ export class WeatherAndEventVfx {
       }
     }
 
-    // 2. Populate Surface Fireflies around ponds, shrines, Saltmarsh & Cabin clearing!
-    if (this.fireflyGeo) {
-      const ffPos = (this.fireflyGeo.getAttribute('position') as THREE.BufferAttribute).array as Float32Array;
-      const ffPhase = (this.fireflyGeo.getAttribute('aPhase') as THREE.BufferAttribute).array as Float32Array;
-      const ffCol = (this.fireflyGeo.getAttribute('aColor') as THREE.BufferAttribute).array as Float32Array;
+    this.refreshChimneys(snapshot);
 
-      const anchors: Array<[number, number, number, number]> = [];
-      anchors.push([snapshot.cabinCenterX, sampler.sampleSurfaceHeight(snapshot.cabinCenterX, snapshot.cabinCenterY), snapshot.cabinCenterY, 0]);
-      for (const s of snapshot.shrines.values()) {
-        if (s.layer === 0) {
-          anchors.push([s.tx + 0.5, sampler.sampleSurfaceHeight(s.tx + 0.5, s.ty + 0.5), s.ty + 0.5, 1]);
-        }
-      }
-      for (let i = 0; i < this.waterTiles.length; i += Math.max(1, Math.floor(this.waterTiles.length / 28))) {
-        const wt = this.waterTiles[i];
-        anchors.push([wt[0], wt[1], wt[2], 2]);
-      }
-
-      for (let i = 0; i < MAX_FIREFLIES; i++) {
-        const anchor = anchors[i % Math.max(1, anchors.length)] ?? [snapshot.cabinCenterX, 2.2, snapshot.cabinCenterY, 0];
-        const r1 = detHash(i * 31 + 1);
-        const r2 = detHash(i * 31 + 2);
-        const r3 = detHash(i * 31 + 3);
-        const radius = 0.8 + r1 * 5.8;
-        const angle = r2 * Math.PI * 2;
-        const fx = Math.max(3, Math.min(grid.width - 3, anchor[0] + Math.cos(angle) * radius));
-        const fz = Math.max(3, Math.min(grid.height - 3, anchor[2] + Math.sin(angle) * radius));
-        const fy = sampler.sampleSurfaceHeight(fx, fz) + 0.55 + r3 * 1.4;
-
-        ffPos[i * 3] = fx;
-        ffPos[i * 3 + 1] = fy;
-        ffPos[i * 3 + 2] = fz;
-        ffPhase[i * 3] = r1;
-        ffPhase[i * 3 + 1] = r2;
-        ffPhase[i * 3 + 2] = r3;
-
-        // Warm amber-gold fireflies near cabin/shrines, mint-teal lantern moths near ponds/marsh
-        if (anchor[3] === 2 || r3 > 0.65) {
-          ffCol[i * 3] = 0.45;
-          ffCol[i * 3 + 1] = 1.0;
-          ffCol[i * 3 + 2] = 0.88;
-        } else {
-          ffCol[i * 3] = 1.0;
-          ffCol[i * 3 + 1] = 0.82;
-          ffCol[i * 3 + 2] = 0.36;
-        }
-      }
-
-      (this.fireflyGeo.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
-      (this.fireflyGeo.getAttribute('aPhase') as THREE.BufferAttribute).needsUpdate = true;
-      (this.fireflyGeo.getAttribute('aColor') as THREE.BufferAttribute).needsUpdate = true;
-    }
+    // 2. Populate Surface Fireflies around ponds, shrines, birdhouses, arches & Cabin clearing!
+    this.rebuildFireflyPositions(snapshot);
 
     // 3. Populate Cavern Bioluminescent Spores
     if (this.sporeGeo && cavernSporeTiles.length > 0) {
@@ -1094,7 +1293,8 @@ export class WeatherAndEventVfx {
       (this.sporeGeo.getAttribute('aColor') as THREE.BufferAttribute).needsUpdate = true;
     }
 
-    this.refreshChimneys(snapshot);
+    this.lastTerrainVersion = grid.terrainVersion;
+    this.lastWaterVersion = grid.waterVersion;
   }
 
   consumeEvents(events: readonly SimEvent[], snapshot: WorldSnapshot): void {
@@ -1226,6 +1426,130 @@ export class WeatherAndEventVfx {
           this.spawnBurst(p.wx, y + 0.45, p.wy, snapshot.activeLayer, 6, 2.5, 1.95, 0.65, 1.4, 2.8, 1.6, 0.8, 0.5);
           break;
         }
+        // ── Rev 5.0 Systemic Chemistry, Sandbox & Emergent Event VFX ──
+        case 'chemistry:fireIgnited': {
+          const p = ev.payload as { tx: number; ty: number };
+          const x = p.tx + 0.5;
+          const z = p.ty + 0.5;
+          const y = sampler.sampleSurfaceHeight(x, z);
+          const reduceFlashes = this.ctx.uniforms.uReduceFlashes.value > 0.5;
+          this.spawnBurst(x, y + 0.35, z, 0, reduceFlashes ? 6 : 12, 2.6, 1.35, 0.3, 2.1, 3.2, -0.8, 0.95, 0.72);
+          if (!reduceFlashes) {
+            this.spawnRipple(x, y + 0.14, z, 0, 0.2, 1.65, 2.5, 1.2, 0.25, 0.55);
+          }
+          break;
+        }
+        case 'chemistry:fireExtinguished': {
+          const p = ev.payload as {
+            tx: number;
+            ty: number;
+            by: 'rain' | 'stream' | 'pip' | 'villager' | 'player' | 'burnout';
+          };
+          const x = p.tx + 0.5;
+          const z = p.ty + 0.5;
+          const y = sampler.sampleSurfaceHeight(x, z);
+          if (p.by !== 'burnout') {
+            // Crisp bucket/Pip/rain water splash + cozy rising steam puffs!
+            this.spawnBurst(x, y + 0.35, z, 0, 12, 0.72, 1.95, 2.6, 2.5, 2.9, 5.2, 0.85, 0.55);
+            this.spawnRipple(x, y + 0.14, z, 0, 0.25, 1.85, 0.7, 2.1, 2.5, 0.55);
+            for (let s = 0; s < 3; s++) {
+              this.spawnSmokePuff(
+                x + (this.nextRand() - 0.5) * 0.4,
+                y + 0.35,
+                z + (this.nextRand() - 0.5) * 0.4,
+                0,
+                (this.nextRand() - 0.5) * 0.4,
+                1.1 + this.nextRand() * 0.4,
+                (this.nextRand() - 0.5) * 0.4,
+                0.45,
+                1.55,
+                1.7 + this.nextRand() * 0.5,
+                0.84,
+                0.92,
+                0.96,
+              );
+            }
+          } else {
+            // Gentle curling ash puffs on natural burnout
+            this.spawnSmokePuff(x, y + 0.3, z, 0, 0.1, 0.8, 0.1, 0.4, 1.35, 2.0, 0.52, 0.46, 0.5);
+          }
+          break;
+        }
+        case 'chemistry:iceChanged': {
+          const p = ev.payload as { tx: number; ty: number; frozen: boolean };
+          const x = p.tx + 0.5;
+          const z = p.ty + 0.5;
+          const y = sampler.sampleSurfaceHeight(x, z);
+          if (p.frozen) {
+            this.spawnBurst(x, y + 0.18, z, 0, 8, 1.1, 2.1, 2.8, 1.5, 2.0, 2.8, 0.75, 0.62);
+            this.spawnRipple(x, y + 0.14, z, 0, 0.2, 1.15, 1.0, 2.0, 2.7, 0.52);
+          } else {
+            this.spawnRipple(x, y + 0.12, z, 0, 0.15, 0.95, 0.7, 1.5, 2.2, 0.5);
+          }
+          break;
+        }
+        case 'chemistry:volunteerSprouted': {
+          const p = ev.payload as { tx: number; ty: number; layer: WorldLayer };
+          const x = p.tx + 0.5;
+          const z = p.ty + 0.5;
+          const y = sampler.sampleHeight(x, z, p.layer);
+          this.spawnBurst(x, y + 0.25, z, p.layer, 8, 1.2, 2.35, 1.0, 1.5, 2.4, 2.6, 0.82, 0.65);
+          break;
+        }
+        case 'chemistry:windChime': {
+          const p = ev.payload as { wx: number; wy: number };
+          const y = sampler.sampleSurfaceHeight(p.wx, p.wy);
+          this.spawnBurst(p.wx, y + 1.4, p.wy, 0, 5, 2.5, 2.05, 0.85, 1.3, 1.4, -0.35, 0.65, 0.85);
+          break;
+        }
+        case 'sandbox:terraformed': {
+          const p = ev.payload as { tx: number; ty: number; tool: TerraformToolId; waterChanged: boolean };
+          const x = p.tx + 0.5;
+          const z = p.ty + 0.5;
+          const y = sampler.sampleSurfaceHeight(x, z);
+          if (p.tool === 'sculpt_water' || p.waterChanged) {
+            this.spawnBurst(x, y + 0.25, z, 0, 14, 0.65, 1.9, 2.5, 2.4, 2.7, 4.8, 0.9, 0.58);
+            this.spawnRipple(x, y + 0.15, z, 0, 0.3, 2.2, 0.7, 2.0, 2.6, 0.65);
+          } else if (p.tool === 'plant_grove') {
+            this.spawnBurst(x, y + 0.45, z, 0, 14, 1.9, 1.55, 0.45, 2.2, 3.1, 2.6, 0.95, 0.75);
+            this.spawnRipple(x, y + 0.14, z, 0, 0.25, 1.65, 1.1, 2.2, 1.0, 0.58);
+          } else {
+            this.spawnBurst(x, y + 0.25, z, 0, 10, 1.6, 1.2, 0.75, 2.1, 2.4, 5.2, 0.85, 0.5);
+            this.spawnRipple(x, y + 0.14, z, 0, 0.3, 2.1, 1.8, 1.45, 0.85, 0.52);
+          }
+          break;
+        }
+        case 'villager:wishFulfilled': {
+          // Radiant celebratory wishing starburst + rising warm sparkles!
+          const p = ev.payload as { wx: number; wy: number };
+          const y = sampler.sampleHeight(p.wx, p.wy, snapshot.activeLayer);
+          this.spawnBurst(p.wx, y + 1.0, p.wy, snapshot.activeLayer, 20, 2.7, 2.05, 0.75, 2.8, 4.4, 1.4, 1.15, 0.95);
+          this.spawnBurst(p.wx, y + 1.1, p.wy, snapshot.activeLayer, 10, 2.5, 1.1, 1.65, 2.0, 3.6, 0.9, 0.95, 0.9);
+          this.spawnRipple(p.wx, y + 0.16, p.wy, snapshot.activeLayer, 0.35, 3.4, 2.6, 2.0, 0.85, 0.85);
+          break;
+        }
+        case 'wildlife:trinketDropped': {
+          // Gleaming violet-gold crow trinket twinkle burst!
+          const p = ev.payload as { wx: number; wy: number };
+          const y = sampler.sampleSurfaceHeight(p.wx, p.wy);
+          this.spawnBurst(p.wx, y + 0.65, p.wy, 0, 14, 2.2, 1.35, 2.75, 2.2, 3.4, 2.4, 0.95, 0.8);
+          this.spawnBurst(p.wx, y + 0.7, p.wy, 0, 8, 2.6, 2.1, 0.75, 1.8, 3.1, 2.0, 0.85, 0.75);
+          this.spawnRipple(p.wx, y + 0.15, p.wy, 0, 0.2, 2.0, 2.1, 1.4, 2.7, 0.65);
+          break;
+        }
+        case 'wildlife:befriended': {
+          const p = ev.payload as { wx: number; wy: number };
+          const y = sampler.sampleSurfaceHeight(p.wx, p.wy);
+          this.spawnBurst(p.wx, y + 0.7, p.wy, 0, 12, 2.6, 1.15, 1.55, 1.7, 2.8, 1.2, 0.9, 0.8);
+          break;
+        }
+        case 'event:started': {
+          const p = ev.payload as { focusX: number; focusY: number };
+          const y = sampler.sampleSurfaceHeight(p.focusX, p.focusY);
+          this.spawnBurst(p.focusX, y + 0.9, p.focusY, 0, 22, 2.6, 2.0, 0.75, 3.2, 4.5, 1.8, 1.2, 1.0);
+          this.spawnRipple(p.focusX, y + 0.16, p.focusY, 0, 0.4, 4.6, 2.5, 1.95, 0.8, 0.9);
+          break;
+        }
         default:
           break;
       }
@@ -1240,8 +1564,17 @@ export class WeatherAndEventVfx {
     const cavernBlend = this.ctx.uniforms.uCavernBlend.value;
     const onSurface = cavernBlend < 0.72 && activeLayer === 0;
 
-    if (snapshot.buildings.size !== this.lastBuildingCount) {
+    const buildingChanged = snapshot.buildings.size !== this.lastBuildingCount;
+    const terrainChanged = snapshot.grid.terrainVersion !== this.lastTerrainVersion;
+    const waterChanged = snapshot.grid.waterVersion !== this.lastWaterVersion;
+    if (buildingChanged || terrainChanged || waterChanged) {
+      if (waterChanged || terrainChanged) {
+        this.refreshSurfaceWaterTiles(snapshot);
+      }
       this.refreshChimneys(snapshot);
+      this.rebuildFireflyPositions(snapshot);
+      this.lastTerrainVersion = snapshot.grid.terrainVersion;
+      this.lastWaterVersion = snapshot.grid.waterVersion;
     }
 
     // Center rain & leaf volumes smoothly on camera look-at ground intersection (works at ANY 360° orbital yaw!)
@@ -1256,12 +1589,15 @@ export class WeatherAndEventVfx {
       anchorZ,
     );
 
-    const densityScale =
+    const fallbackDensity =
       this.renderQuality === 'battery'
         ? 0.35
         : this.renderQuality === 'balanced' || this.qualityTier === 'mobile-crisp'
           ? 0.62
           : 1.0;
+    const densityScale = this.governorParticleScale ?? fallbackDensity;
+    const reducedMotion = this.ctx.uniforms.uReducedMotion.value > 0.5;
+    const activeEventId = snapshot.activeEvent?.id ?? null;
 
     // 1. Slanted GPU Rain Streaks
     if (this.rainMesh && this.rainGeo) {
@@ -1291,12 +1627,188 @@ export class WeatherAndEventVfx {
       }
     }
 
-    // 3. Fireflies visibility & count cap
-    if (this.fireflyPoints && this.fireflyGeo) {
-      const ffActive = onSurface && this.ctx.uniforms.uNightFactor.value > 0.14 && snapshot.weather.rainIntensity < 0.78;
+    // 3. Fireflies & Cavern Spores visibility + O(1) Governor budget scaling
+    if (this.fireflyPoints && this.fireflyGeo && this.fireflyMat) {
+      const isFireflyEvent = activeEventId === 'firefly_migration';
+      const fireflyBoost = isFireflyEvent ? 1.0 : this.birdhouseAnchors.length > 0 && snapshot.phase === 'dusk' ? 0.5 : 0.0;
+      this.fireflyMat.uniforms.uFireflyBoost.value = fireflyBoost;
+      const ffActive =
+        onSurface &&
+        (this.ctx.uniforms.uNightFactor.value > 0.14 || fireflyBoost > 0.1) &&
+        snapshot.weather.rainIntensity < 0.78;
       this.fireflyPoints.visible = ffActive;
       if (ffActive) {
-        this.fireflyGeo.setDrawRange(0, Math.floor(MAX_FIREFLIES * densityScale));
+        const ffCap = isFireflyEvent ? MAX_FIREFLIES : Math.floor(MAX_FIREFLIES * 0.85);
+        this.fireflyGeo.setDrawRange(0, Math.max(16, Math.floor(ffCap * densityScale)));
+      }
+    }
+    if (this.sporePoints && this.sporeGeo) {
+      this.sporeGeo.setDrawRange(0, Math.max(24, Math.floor(MAX_CAVERN_SPORES * densityScale)));
+    }
+
+    // 3b. Active Brushfire Stylized Flame Tongues + Rising Sparks + Ash Motes (Zero-GC!)
+    const chem = snapshot.chemistry;
+    const activeFires = onSurface ? Math.min(chem.activeFireCount, 64) : 0;
+    if (this.fireMesh) {
+      if (activeFires <= 0) {
+        this.fireMesh.count = 0;
+        this.fireMesh.visible = false;
+      } else {
+        const tonguesPerFire = densityScale < 0.5 ? 2 : 3;
+        const chemW = chem.width;
+        const sampler = this.ctx.heightSampler;
+        let fCount = 0;
+        for (let i = 0; i < activeFires && fCount + tonguesPerFire <= MAX_FIRE_TONGUES; i++) {
+          const tileIdx = chem.activeFireIndices[i];
+          if (tileIdx < 0 || tileIdx >= chem.fire.length) continue;
+          const intensity = chem.fire[tileIdx] / 255;
+          if (intensity <= 0.01) continue;
+          const tx = tileIdx % chemW;
+          const ty = (tileIdx - tx) / chemW;
+          const baseX = tx + 0.5;
+          const baseZ = ty + 0.5;
+          const baseY = sampler.sampleSurfaceHeight(baseX, baseZ);
+          const heightScale = 0.55 + intensity * 1.05;
+
+          for (let k = 0; k < tonguesPerFire; k++) {
+            const h1 = detHash(tileIdx * 7 + k * 13 + 1);
+            const h2 = detHash(tileIdx * 7 + k * 13 + 2);
+            const h3 = detHash(tileIdx * 7 + k * 13 + 3);
+            const ox = k === 0 ? 0 : (h1 - 0.5) * 0.52;
+            const oz = k === 0 ? 0 : (h2 - 0.5) * 0.52;
+            const sXz = (k === 0 ? 1.05 : 0.72 + h3 * 0.35) * (0.75 + intensity * 0.35);
+            const sY = heightScale * (k === 0 ? 1.15 : 0.78 + h3 * 0.42);
+            DUMMY.position.set(baseX + ox, baseY - 0.02, baseZ + oz);
+            DUMMY.rotation.set(0, h1 * Math.PI * 2, 0);
+            DUMMY.scale.set(sXz, sY, sXz);
+            DUMMY.updateMatrix();
+            this.fireMesh.setMatrixAt(fCount, DUMMY.matrix);
+            SCRATCH_COLOR.setRGB(1.0, 0.72 + h3 * 0.25, 0.35 + h2 * 0.2);
+            this.fireMesh.setColorAt(fCount, SCRATCH_COLOR);
+            fCount++;
+          }
+        }
+        this.fireMesh.count = fCount;
+        this.fireMesh.visible = fCount > 0;
+        if (fCount > 0) {
+          this.fireMesh.instanceMatrix.needsUpdate = true;
+          if (this.fireMesh.instanceColor) this.fireMesh.instanceColor.needsUpdate = true;
+        }
+
+        // Emit rising glowing ember sparks + curling charcoal ash motes from active brushfires!
+        this.fireEmitAccum += dt;
+        const fireEmitInterval = reducedMotion ? 0.28 : 0.14;
+        if (this.fireEmitAccum >= fireEmitInterval) {
+          this.fireEmitAccum = 0;
+          const windX = snapshot.weather.windX * (0.5 + snapshot.weather.windSpeed * 2.6);
+          const windZ = snapshot.weather.windZ * (0.5 + snapshot.weather.windSpeed * 2.6);
+          const stepStride = Math.max(1, Math.ceil(activeFires / Math.max(2, Math.floor(8 * densityScale))));
+          for (let i = 0; i < activeFires; i += stepStride) {
+            const tileIdx = chem.activeFireIndices[i];
+            if (tileIdx < 0 || tileIdx >= chem.fire.length || chem.fire[tileIdx] === 0) continue;
+            const tx = tileIdx % chemW;
+            const ty = (tileIdx - tx) / chemW;
+            const fx = tx + 0.5;
+            const fz = ty + 0.5;
+            const fy = sampler.sampleSurfaceHeight(fx, fz);
+            // Rising golden-orange ember sparks (buoyant negative gravity!)
+            this.spawnBurst(fx, fy + 0.55, fz, 0, 2, 2.7, 1.45, 0.35, 0.85, 2.4, -1.1, 0.58, 0.95);
+            // Curling warm charcoal-ash smoke mote
+            if (this.nextRand() < 0.65 * densityScale) {
+              this.spawnSmokePuff(
+                fx + (this.nextRand() - 0.5) * 0.35,
+                fy + 0.75,
+                fz + (this.nextRand() - 0.5) * 0.35,
+                0,
+                windX + (this.nextRand() - 0.5) * 0.3,
+                1.3 + this.nextRand() * 0.45,
+                windZ + (this.nextRand() - 0.5) * 0.3,
+                0.42,
+                1.65,
+                2.2 + this.nextRand() * 0.8,
+                0.42,
+                0.34,
+                0.38,
+              );
+            }
+          }
+        }
+      }
+    }
+
+    // 3c. Ambient Bonfire Sparks, Bonfire Music Night Motes & Firefly Pollination Sparkles!
+    this.ambientMoteAccum += dt;
+    if (onSurface && this.ambientMoteAccum >= (reducedMotion ? 0.36 : 0.2)) {
+      this.ambientMoteAccum = 0;
+      const windX = snapshot.weather.windX * (0.35 + snapshot.weather.windSpeed * 1.8);
+      const windZ = snapshot.weather.windZ * (0.35 + snapshot.weather.windSpeed * 1.8);
+
+      // Lit Hearth Bonfire cozy rising embers + gentle smoke
+      for (let i = 0; i < this.bonfireAnchors.length; i++) {
+        const bf = this.bonfireAnchors[i];
+        if (this.nextRand() < 0.68 * densityScale) {
+          this.spawnBurst(bf.x, bf.y, bf.z, 0, 2, 2.7, 1.75, 0.45, 0.55, 1.9, -0.75, 0.5, 1.05);
+        }
+        if (this.nextRand() < 0.32 * densityScale) {
+          this.spawnSmokePuff(
+            bf.x + (this.nextRand() - 0.5) * 0.22,
+            bf.y + 0.35,
+            bf.z + (this.nextRand() - 0.5) * 0.22,
+            0,
+            windX,
+            1.15,
+            windZ,
+            0.38,
+            1.5,
+            2.4,
+            0.88,
+            0.82,
+            0.86,
+          );
+        }
+        // Extra warm musical gold-rose sparkles during Spontaneous Bonfire Music Night!
+        if (activeEventId === 'bonfire_music_night' && this.nextRand() < 0.85 * densityScale) {
+          const isGold = this.nextRand() > 0.4;
+          this.spawnBurst(
+            bf.x + (this.nextRand() - 0.5) * 1.8,
+            bf.y + 0.35,
+            bf.z + (this.nextRand() - 0.5) * 1.8,
+            0,
+            2,
+            isGold ? 2.6 : 2.3,
+            isGold ? 2.0 : 1.05,
+            isGold ? 0.65 : 1.95,
+            0.65,
+            1.8,
+            -0.55,
+            0.62,
+            1.15,
+          );
+        }
+      }
+
+      // Bonfire Music Night event focus fallback sparkles
+      if (activeEventId === 'bonfire_music_night' && snapshot.activeEvent && this.bonfireAnchors.length === 0) {
+        const ev = snapshot.activeEvent;
+        const ey = this.ctx.heightSampler.sampleSurfaceHeight(ev.focusX, ev.focusY);
+        this.spawnBurst(ev.focusX, ey + 0.9, ev.focusY, 0, 2, 2.6, 1.9, 0.7, 1.0, 2.0, -0.6, 0.65, 1.1);
+      }
+
+      // Firefly Pollination Sparkles over pollinated outdoor crops!
+      if (snapshot.crops.size > 0 && (activeEventId === 'firefly_migration' || this.birdhouseAnchors.length > 0)) {
+        let emitted = 0;
+        const maxCropSparkles = activeEventId === 'firefly_migration' ? 3 : 1;
+        for (const crop of snapshot.crops.values()) {
+          if (crop.layer !== 0) continue;
+          if (this.nextRand() < (activeEventId === 'firefly_migration' ? 0.14 : 0.04) * densityScale) {
+            const cx = crop.tx + 0.5;
+            const cz = crop.ty + 0.5;
+            const cy = this.ctx.heightSampler.sampleSurfaceHeight(cx, cz);
+            this.spawnBurst(cx, cy + 0.45, cz, 0, 2, 1.4, 2.55, 1.55, 0.45, 1.25, -0.35, 0.52, 0.95);
+            emitted++;
+            if (emitted >= maxCropSparkles) break;
+          }
+        }
       }
     }
 
@@ -1408,31 +1920,71 @@ export class WeatherAndEventVfx {
       this.lightningMesh.visible = this.lightningLife > 0.005 && onSurface;
     }
 
-    // 6. All Hallows' Floating Sky Lanterns
+    // 6. Wishing Sky Lanterns (floating gently upward from `wishing_lantern_arch` at Dusk,
+    //    `bonfire_music_night`, `frozen_river_lantern_walk`, and All Hallows' Festival!)
     if (this.skyLanternMesh) {
-      const showLanterns =
-        onSurface &&
-        (snapshot.moonModifier === 'all_hallows' ||
-          (snapshot.phase === 'night' && snapshot.day % 4 === 0));
+      const isEventLanterns =
+        activeEventId === 'bonfire_music_night' || activeEventId === 'frozen_river_lantern_walk';
+      const isFestivalLanterns =
+        snapshot.moonModifier === 'all_hallows' ||
+        (snapshot.phase === 'night' && snapshot.day % 4 === 0);
+      const isArchDuskLanterns =
+        this.archAnchors.length > 0 && (snapshot.phase === 'dusk' || snapshot.phase === 'night');
+      const showLanterns = onSurface && (isEventLanterns || isFestivalLanterns || isArchDuskLanterns);
       this.skyLanternMesh.visible = showLanterns;
       if (showLanterns) {
-        const count = Math.floor(MAX_SKY_LANTERNS * densityScale);
+        const baseCount =
+          isFestivalLanterns || isEventLanterns
+            ? MAX_SKY_LANTERNS
+            : Math.min(MAX_SKY_LANTERNS, this.archAnchors.length * 10);
+        const count = Math.max(4, Math.floor(baseCount * densityScale));
         this.skyLanternMesh.count = count;
-        const cx = snapshot.cabinCenterX;
-        const cz = snapshot.cabinCenterY;
-        const baseH = this.ctx.heightSampler.sampleSurfaceHeight(cx, cz);
+        const speedScale = reducedMotion ? 0.35 : 1.0;
+        const focusX = snapshot.activeEvent ? snapshot.activeEvent.focusX : snapshot.cabinCenterX;
+        const focusZ = snapshot.activeEvent ? snapshot.activeEvent.focusY : snapshot.cabinCenterY;
+        const focusH = this.ctx.heightSampler.sampleSurfaceHeight(focusX, focusZ);
+        const wDriftX = snapshot.weather.windX * (0.6 + snapshot.weather.windSpeed * 2.2);
+        const wDriftZ = snapshot.weather.windZ * (0.6 + snapshot.weather.windSpeed * 2.2);
+
         for (let i = 0; i < count; i++) {
           const r1 = detHash(i * 53 + 1);
           const r2 = detHash(i * 53 + 2);
           const r3 = detHash(i * 53 + 3);
-          const rise = ((time * (0.045 + r3 * 0.03) + r1) % 1.0);
-          const ang = r2 * Math.PI * 2 + time * 0.06;
-          const dist = 2.5 + r3 * 16.0;
-          const lx = cx + Math.cos(ang) * dist + Math.sin(time * 0.8 + i) * 0.45;
-          const lz = cz + Math.sin(ang) * dist + Math.cos(time * 0.7 + i) * 0.45;
-          const ly = baseH + 1.8 + rise * 18.0;
+          const rise = ((time * speedScale * (0.042 + r3 * 0.028) + r1) % 1.0);
+
+          let ox = focusX;
+          let oz = focusZ;
+          let oy = focusH;
+          let spread = 2.5 + r3 * 14.5;
+
+          // Release wishing lanterns directly upward from `wishing_lantern_arch` gates!
+          if (this.archAnchors.length > 0 && (!isFestivalLanterns || i % 2 === 0)) {
+            const arch = this.archAnchors[i % this.archAnchors.length];
+            ox = arch.x;
+            oz = arch.z;
+            oy = arch.y;
+            spread = 0.45 + r3 * 2.2;
+          } else if (activeEventId === 'bonfire_music_night' && this.bonfireAnchors.length > 0) {
+            const bf = this.bonfireAnchors[i % this.bonfireAnchors.length];
+            ox = bf.x;
+            oz = bf.z;
+            oy = bf.y;
+            spread = 1.4 + r3 * 6.5;
+          }
+
+          const ang = r2 * Math.PI * 2 + time * 0.05 * speedScale;
+          const swayX = Math.sin(time * 0.8 * speedScale + i) * (reducedMotion ? 0.14 : 0.42);
+          const swayZ = Math.cos(time * 0.7 * speedScale + i) * (reducedMotion ? 0.14 : 0.42);
+          const lx = ox + Math.cos(ang) * spread + swayX + wDriftX * rise * 3.5;
+          const lz = oz + Math.sin(ang) * spread + swayZ + wDriftZ * rise * 3.5;
+          const ly = oy + 0.6 + rise * 16.5;
+
           DUMMY.position.set(lx, ly, lz);
-          DUMMY.rotation.set(Math.sin(time + i) * 0.08, time * 0.4 + i, 0);
+          DUMMY.rotation.set(
+            Math.sin(time * speedScale + i) * (reducedMotion ? 0.02 : 0.08),
+            time * 0.35 * speedScale + i,
+            0,
+          );
           const fade = Math.min(1, rise * 5) * Math.min(1, (1 - rise) * 4);
           DUMMY.scale.setScalar(0.85 * fade);
           DUMMY.updateMatrix();
@@ -1542,6 +2094,7 @@ export class WeatherAndEventVfx {
     rm(this.fireflyPoints);
     rm(this.sporePoints);
     rm(this.smokeMesh);
+    rm(this.fireMesh);
     rm(this.lightningMesh);
     rm(this.skyLanternMesh);
     rm(this.burstMesh);
@@ -1557,6 +2110,9 @@ export class WeatherAndEventVfx {
     this.sporeMat?.dispose();
     this.smokeGeo?.dispose();
     this.smokeMat?.dispose();
+    this.fireMesh?.dispose();
+    this.fireGeo?.dispose();
+    this.fireMat?.dispose();
     this.lightningGeo?.dispose();
     this.lightningMat?.dispose();
     this.skyLanternMesh?.dispose();

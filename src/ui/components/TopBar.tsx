@@ -4,6 +4,8 @@ import { formatClockHour } from '../../core/clock.ts';
 import type { RecipeId, ResourceId, SimSpeed } from '../../core/types.ts';
 import type { DrawerKind, MinimapMode } from '../../platform/types.ts';
 import { useHud } from '../context.ts';
+import { useFloatingPopover } from '../hooks/useFloatingPopover.ts';
+import { useFocusTrap } from '../hooks/useFocusTrap.ts';
 import {
   Bell,
   BookOpen,
@@ -19,6 +21,7 @@ import {
   MapIcon,
   Moon,
   MoonModifierIcon,
+  Music,
   Pause,
   PawPrint,
   Play,
@@ -26,6 +29,7 @@ import {
   RotateCcw,
   RotateCw,
   Settings,
+  Sliders,
   Sparkles,
   StarPips,
   Sun,
@@ -55,6 +59,7 @@ const MINIMAP_MODES: readonly { id: MinimapMode; label: string; title: string }[
   { id: 'town', label: 'Town', title: 'Town Structures Overlay' },
   { id: 'waves', label: 'Wave', title: 'Night Wave Sectors Overlay' },
   { id: 'caverns', label: 'Cave', title: 'Subterranean Caverns Overlay' },
+  { id: 'chemistry', label: 'Chem', title: 'World Chemistry (Fire, Ice, Ash & Aroma) Overlay' },
 ];
 
 export interface TopBarProps {
@@ -62,14 +67,36 @@ export interface TopBarProps {
 }
 
 /**
- * Isolated Resource Bar reading ONLY `walletSignal`, `pantryOpenSignal`, and `timeSignal.day` —
- * never re-renders on pointer hover or 60 Hz clock fractions!
+ * Isolated Resource Bar with `@floating-ui/dom` + `focus-trap` Pantry Popover.
+ * Never re-renders on pointer hover or 60 Hz clock fractions!
  */
 function ResourceBar(): JSX.Element {
   const { content, store, callbacks } = useHud();
   const wallet = store.walletSignal.value;
   const pantryOpen = store.pantryOpenSignal.value;
+  const metrics = store.viewportMetricsSignal.value;
   const primaryResources = content.resources.all().filter((r) => r.hudPrimary);
+
+  const resBarRef = useRef<HTMLDivElement>(null);
+  const pantryPopoverRef = useRef<HTMLDivElement>(null);
+
+  useFloatingPopover({
+    open: pantryOpen,
+    anchorRef: resBarRef,
+    floatingRef: pantryPopoverRef,
+    placement: 'bottom',
+    offsetPx: 8,
+    segments: metrics.segments,
+  });
+
+  useFocusTrap({
+    active: pantryOpen,
+    containerRef: pantryPopoverRef,
+    onDeactivate: () => store.setPantryOpen(false),
+    allowOutsideClick: true,
+    escapeDeactivates: true,
+    returnFocusOnDeactivate: true,
+  });
 
   const stopBackdrop = (ev: Event): void => {
     ev.stopPropagation();
@@ -84,7 +111,12 @@ function ResourceBar(): JSX.Element {
 
   return (
     <div class="hh-top-center">
-      <div class="hh-res-bar hh-pod hh-interactive" role="region" aria-label="Town Resources">
+      <div
+        ref={resBarRef}
+        class="hh-res-bar hh-pod hh-interactive"
+        role="region"
+        aria-label="Town Resources"
+      >
         {primaryResources.map((rDef) => {
           const val = Math.floor(wallet[rDef.id as ResourceId] ?? 0);
           const isProvisions = rDef.id === 'provisions';
@@ -117,6 +149,7 @@ function ResourceBar(): JSX.Element {
             <div
               key={rDef.id}
               class="hh-res-pill hh-res-pill--desktop"
+              role="group"
               title={`${rDef.label}: ${rDef.description}`}
               aria-label={`${rDef.label}: ${val}`}
             >
@@ -126,7 +159,7 @@ function ResourceBar(): JSX.Element {
           );
         })}
 
-        {/* Compact Mobile Portrait & Landscape Single Pantry/Resources Button (>= 44px touch target) */}
+        {/* Compact Pantry Pill (used smoothly across 320px–1080px container widths!) */}
         <button
           type="button"
           class={
@@ -170,6 +203,8 @@ function ResourceBar(): JSX.Element {
             onClick={stopBackdrop}
           />
           <div
+            ref={pantryPopoverRef}
+            tabIndex={-1}
             class="hh-popover hh-pantry-popover hh-interactive"
             role="dialog"
             aria-label="Town Pantry & Crafted Goods"
@@ -265,8 +300,7 @@ function ResourceBar(): JSX.Element {
 }
 
 /**
- * Unified Top-Left Storybook Pod (<= 46px tall on Desktop) + compact secondary town-status strip.
- * Eliminates Rev 3's 4-row pileup, duplicate Pause button, and hidden Mobile Cabin HP/Warmth!
+ * Unified Top-Left Storybook Pod + Secondary Town Status Strip (including Active Emergent Event & Brushfire Alert!).
  */
 function TopLeftCluster(): JSX.Element {
   const { content, store, callbacks } = useHud();
@@ -277,6 +311,8 @@ function TopLeftCluster(): JSX.Element {
   const onboarding = store.onboardingSignal.value;
   const wavePinned = store.wavePreviewPinnedSignal.value;
   const mobileExpanded = store.mobileStatusExpandedSignal.value;
+  const activeEvent = store.activeEventSignal.value;
+  const chem = store.chemistryStatsSignal.value;
 
   const duskUi = getDuskBellUiState({
     phase: time.phase,
@@ -322,9 +358,11 @@ function TopLeftCluster(): JSX.Element {
 
   return (
     <div class="hh-top-left">
-      {/* Row 1: Single Sleek Unified Storybook Bar (<= 46px tall on Desktop) */}
-      <div class="hh-unified-bar hh-pod hh-topbar-glass hh-interactive" role="region" aria-label="Time, Weather, Hearth & Layer">
-        {/* Day & Clock readout (non-duplicate: Pause is the single dedicated button next to it) */}
+      <div
+        class="hh-unified-bar hh-pod hh-topbar-glass hh-interactive"
+        role="region"
+        aria-label="Time, Weather, Hearth and Layer"
+      >
         <div
           class={time.paused ? 'hh-clock-readout is-paused' : 'hh-clock-readout'}
           title={`Day ${time.day} · ${formatClockHour(time.clockHour)} (${time.phase})`}
@@ -334,19 +372,17 @@ function TopLeftCluster(): JSX.Element {
             <span class="hh-clock-day-short">D</span>
             {time.day}
           </span>
-          <span class="hh-clock-sep">·</span>
+          <span class="hh-clock-sep" aria-hidden="true">·</span>
           <span class="hh-clock-time hh-num">{formatClockHour(time.clockHour)}</span>
           {time.paused && <span class="hh-paused-badge">PAUSED</span>}
         </div>
 
         <div class="hh-bar-divider" aria-hidden="true" />
 
-        {/* Live Weather & Wind Compass Dial + 24h Forecast Popover */}
         <WeatherDial />
 
         <div class="hh-bar-divider" aria-hidden="true" />
 
-        {/* Single Pause/Play Toggle + Speed + Dusk Bell */}
         <div class="hh-time-controls">
           <button
             type="button"
@@ -372,6 +408,7 @@ function TopLeftCluster(): JSX.Element {
             type="button"
             class={duskUi.pulsing ? 'hh-dusk-btn is-pulsing' : 'hh-dusk-btn'}
             disabled={!duskUi.enabled}
+            aria-label={`Ring Dusk Lantern Bell (${duskUi.label})`}
             title="Ring Dusk Lantern Bell [N]"
             onClick={() => {
               callbacks.onUiClick();
@@ -391,7 +428,6 @@ function TopLeftCluster(): JSX.Element {
 
         <div class="hh-bar-divider" aria-hidden="true" />
 
-        {/* Cabin HP & Hearth Flame Warmth — ALWAYS VISIBLE on Desktop, Mobile Portrait & Mobile Landscape! */}
         <button
           type="button"
           class={`hh-hearth-vital is-warmth-${cabin.warmthTier}`}
@@ -424,11 +460,15 @@ function TopLeftCluster(): JSX.Element {
 
         <div class="hh-bar-divider" aria-hidden="true" />
 
-        {/* Surface <-> Cavern Layer Toggle ([V]) */}
         <button
           type="button"
           class={layerWorld.activeLayer === 1 ? 'hh-layer-btn is-cavern' : 'hh-layer-btn'}
           data-testid="layer-toggle-btn"
+          aria-label={
+            layerWorld.activeLayer === 1
+              ? 'Return to Surface Island'
+              : 'Enter Subterranean Caverns'
+          }
           title={
             layerWorld.activeLayer === 1
               ? 'Return to Surface Island [V]'
@@ -444,7 +484,7 @@ function TopLeftCluster(): JSX.Element {
         </button>
       </div>
 
-      {/* Compact Secondary Town Status Strip (collapsible into 1 pill on Mobile Portrait) */}
+      {/* Compact Secondary Town Status Strip */}
       <div class={mobileExpanded ? 'hh-status-row is-expanded' : 'hh-status-row'}>
         <button
           type="button"
@@ -494,7 +534,11 @@ function TopLeftCluster(): JSX.Element {
           {showWaveChip && status.waveForecast && (
             <button
               type="button"
-              class={wavePinned ? 'hh-status-pill hh-status-pill--wave is-active hh-pod hh-interactive' : 'hh-status-pill hh-status-pill--wave hh-pod hh-interactive'}
+              class={
+                wavePinned
+                  ? 'hh-status-pill hh-status-pill--wave is-active hh-pod hh-interactive'
+                  : 'hh-status-pill hh-status-pill--wave hh-pod hh-interactive'
+              }
               title={`Night ${status.waveForecast.nightNumber} Forecast: ${content.moonModifiers[status.waveForecast.moonModifier].label}. Click to toggle coast overlay`}
               onClick={() => {
                 callbacks.onUiClick();
@@ -508,10 +552,48 @@ function TopLeftCluster(): JSX.Element {
               </span>
             </button>
           )}
+
+          {/* Rev 5.0 Active Emergent Town Event Alert Pill */}
+          {activeEvent && (
+            <button
+              type="button"
+              class="hh-status-pill hh-status-pill--event hh-pod hh-interactive"
+              data-testid="active-event-pill"
+              title={`${activeEvent.label}: ${activeEvent.description}`}
+              onClick={() => {
+                callbacks.onUiClick();
+                callbacks.onFocusWorld(activeEvent.focusX, activeEvent.focusY, false);
+                if (activeEvent.id === 'wandering_peddler') {
+                  store.openDrawer('sandbox');
+                }
+              }}
+            >
+              <Music size={14} color="#ffd166" />
+              <span>{activeEvent.label}</span>
+            </button>
+          )}
+
+          {/* Rev 5.0 Active Brushfire Alert Pill */}
+          {chem.activeFireCount > 0 && (
+            <button
+              type="button"
+              class="hh-status-pill hh-status-pill--fire hh-pod hh-interactive"
+              data-testid="brushfire-alert-pill"
+              title="Active brushfire — select Douse Fire or let Rain & Bucket Brigades extinguish it!"
+              onClick={() => {
+                callbacks.onUiClick();
+                store.setDouseToolActive(true);
+              }}
+            >
+              <Flame size={14} color="#ff8e42" />
+              <span class="hh-num">
+                {chem.activeFireCount} Brushfire{chem.activeFireCount === 1 ? '' : 's'}
+              </span>
+            </button>
+          )}
         </div>
       </div>
 
-      {/* Active Boss Bar (only during Blood Moon boss fights) */}
       {status.activeBoss && (
         <div class="hh-boss-bar hh-pod" role="status" aria-live="polite">
           <div class="hh-boss-head">
@@ -531,24 +613,21 @@ function TopLeftCluster(): JSX.Element {
         </div>
       )}
 
-      {/* Compact Optional Onboarding Quest Pill */}
       <OnboardingPill />
     </div>
   );
 }
 
 /**
- * Top-Right Compact Utility Rail + Auto-Hiding Minimap Card.
- * Opening ANY drawer automatically collapses the Minimap (`0 px` overlap!) and highlights
- * the active button in this rail as the sole drawer switcher (zero duplicate 6-tab bar!).
+ * Top-Right Compact Utility Rail (including Sandbox `[X]`!) + 6-Mode Auto-Hiding Minimap Card.
  */
 function TopRightCluster({ minimapCanvasRef }: TopBarProps): JSX.Element {
   const { store, callbacks } = useHud();
   const activeDrawer = store.activeDrawerSignal.value;
-  const minimapOpen = store.minimapOpenSignal.value;
   const minimapVisible = store.minimapVisibleSignal.value;
   const minimapMode = store.minimapModeSignal.value;
   const pendingVisitors = store.pendingVisitorsSignal.value;
+  const activeEvent = store.activeEventSignal.value;
   const worldMeta = store.worldMetaSignal.value;
   const draggingRef = useRef(false);
 
@@ -567,20 +646,36 @@ function TopRightCluster({ minimapCanvasRef }: TopBarProps): JSX.Element {
     callbacks.onMinimapNavigate(nx * worldMeta.mapSize, ny * worldMeta.mapSize, immediate);
   };
 
+  const handleMinimapTabKeyDown = (ev: KeyboardEvent, idx: number): void => {
+    if (ev.key !== 'ArrowRight' && ev.key !== 'ArrowLeft') return;
+    ev.preventDefault();
+    const delta = ev.key === 'ArrowRight' ? 1 : -1;
+    const next = MINIMAP_MODES[(idx + delta + MINIMAP_MODES.length) % MINIMAP_MODES.length];
+    callbacks.onUiClick();
+    store.setMinimapMode(next.id);
+    callbacks.onMinimapModeChange(next.id);
+    const parent = (ev.currentTarget as HTMLElement)?.parentElement;
+    parent?.querySelector<HTMLButtonElement>(`[data-minimap-mode="${next.id}"]`)?.focus();
+  };
+
   return (
-    <div class="hh-top-right">
-      <div class="hh-util-rail hh-pod hh-interactive" role="toolbar" aria-label="Town Drawers & Camera Controls">
+    <div id="hh-controls-rail" class="hh-top-right">
+      <div
+        class="hh-util-rail hh-pod hh-interactive"
+        role="toolbar"
+        aria-label="Town Drawers, Sandbox and Camera Controls"
+      >
         <button
           type="button"
           class={activeDrawer === 'town' ? 'hh-util-btn is-active' : 'hh-util-btn'}
           data-drawer-btn="town"
-          title="Town Roster, Jobs & Schedules [T]"
-          aria-label="Town Drawer"
+          title="Town Roster, Mind & Wishes [T]"
+          aria-label={pendingVisitors.length > 0 ? 'Town Drawer (Pending visitor)' : 'Town Drawer'}
           aria-pressed={activeDrawer === 'town'}
           onClick={() => toggleDrawer('town')}
         >
           <Users size={17} />
-          {pendingVisitors.length > 0 && <span class="hh-util-badge" aria-label="Pending visitor" />}
+          {pendingVisitors.length > 0 && <span class="hh-util-badge" aria-hidden="true" />}
         </button>
 
         <button
@@ -593,6 +688,19 @@ function TopRightCluster({ minimapCanvasRef }: TopBarProps): JSX.Element {
           onClick={() => toggleDrawer('pets')}
         >
           <PawPrint size={17} />
+        </button>
+
+        <button
+          type="button"
+          class={activeDrawer === 'sandbox' ? 'hh-util-btn is-active' : 'hh-util-btn'}
+          data-drawer-btn="sandbox"
+          title="Sandbox Rules, Events & Wildlife Trust [X]"
+          aria-label={activeEvent ? 'Sandbox Drawer (Active island event)' : 'Sandbox Drawer'}
+          aria-pressed={activeDrawer === 'sandbox'}
+          onClick={() => toggleDrawer('sandbox')}
+        >
+          <Sliders size={17} />
+          {activeEvent && <span class="hh-util-badge" aria-hidden="true" />}
         </button>
 
         <button
@@ -627,7 +735,7 @@ function TopRightCluster({ minimapCanvasRef }: TopBarProps): JSX.Element {
           type="button"
           class={activeDrawer === 'settings' ? 'hh-util-btn is-active' : 'hh-util-btn'}
           data-drawer-btn="settings"
-          title="Settings & Save Codes [O]"
+          title="Settings, Accessibility & Saves [O]"
           aria-label="Settings Drawer"
           aria-pressed={activeDrawer === 'settings'}
           onClick={() => toggleDrawer('settings')}
@@ -643,7 +751,7 @@ function TopRightCluster({ minimapCanvasRef }: TopBarProps): JSX.Element {
               : 'hh-util-btn hh-util-btn--hide-portrait'
           }
           data-testid="minimap-toggle-btn"
-          title={minimapOpen && activeDrawer !== 'none' ? 'Show Minimap (closes drawer) [M]' : 'Toggle Minimap [M]'}
+          title="Toggle Minimap [M]"
           aria-label="Toggle Minimap"
           aria-pressed={minimapVisible}
           onClick={() => {
@@ -673,12 +781,11 @@ function TopRightCluster({ minimapCanvasRef }: TopBarProps): JSX.Element {
           <Camera size={17} />
         </button>
 
-        <div class="hh-bar-divider hh-util-btn--desktop-only" aria-hidden="true" />
+        <div class="hh-bar-divider hh-util-btn--camera-extra" aria-hidden="true" />
 
-        {/* 3D Orbit Yaw + Zoom + Camera Home [R] */}
         <button
           type="button"
-          class="hh-util-btn hh-util-btn--desktop-only"
+          class="hh-util-btn hh-util-btn--camera-extra"
           title="Orbit Camera Left [Q]"
           aria-label="Orbit Camera Left"
           onClick={() => {
@@ -691,7 +798,7 @@ function TopRightCluster({ minimapCanvasRef }: TopBarProps): JSX.Element {
 
         <button
           type="button"
-          class="hh-util-btn hh-util-btn--desktop-only"
+          class="hh-util-btn hh-util-btn--camera-extra"
           title="Orbit Camera Right [E]"
           aria-label="Orbit Camera Right"
           onClick={() => {
@@ -704,7 +811,7 @@ function TopRightCluster({ minimapCanvasRef }: TopBarProps): JSX.Element {
 
         <button
           type="button"
-          class="hh-util-btn hh-util-btn--desktop-only"
+          class="hh-util-btn hh-util-btn--camera-extra"
           title="Zoom In [+]"
           aria-label="Zoom In"
           onClick={() => {
@@ -717,7 +824,7 @@ function TopRightCluster({ minimapCanvasRef }: TopBarProps): JSX.Element {
 
         <button
           type="button"
-          class="hh-util-btn hh-util-btn--desktop-only"
+          class="hh-util-btn hh-util-btn--camera-extra"
           title="Zoom Out [-]"
           aria-label="Zoom Out"
           onClick={() => {
@@ -743,23 +850,25 @@ function TopRightCluster({ minimapCanvasRef }: TopBarProps): JSX.Element {
         </button>
       </div>
 
-      {/* Minimap Card: Canvas stays stably mounted; CSS collapses smoothly when ANY drawer opens! */}
+      {/* 6-Mode Auto-Hiding Minimap Card (Canvas stays stably mounted!) */}
       <div
         class={minimapVisible ? 'hh-minimap-card hh-pod hh-interactive' : 'hh-minimap-card hh-pod is-hidden'}
         data-testid="minimap-card"
         aria-hidden={!minimapVisible}
       >
         <div class="hh-minimap-modes" role="tablist" aria-label="Minimap Overlay Mode">
-          {MINIMAP_MODES.map((m) => (
+          {MINIMAP_MODES.map((m, idx) => (
             <button
               key={m.id}
               type="button"
               role="tab"
               aria-selected={minimapMode === m.id}
+              tabIndex={minimapMode === m.id ? 0 : -1}
               title={m.title}
               aria-label={m.title}
               data-minimap-mode={m.id}
               class={minimapMode === m.id ? 'hh-minimap-mode-btn is-active' : 'hh-minimap-mode-btn'}
+              onKeyDown={(ev) => handleMinimapTabKeyDown(ev, idx)}
               onClick={() => {
                 callbacks.onUiClick();
                 store.setMinimapMode(m.id);
@@ -775,6 +884,8 @@ function TopRightCluster({ minimapCanvasRef }: TopBarProps): JSX.Element {
           width={184}
           height={184}
           class="hh-minimap-canvas"
+          role="img"
+          aria-label={`Island Minimap (${minimapMode} mode) — click or drag to move camera`}
           onPointerDown={(ev) => {
             ev.stopPropagation();
             draggingRef.current = true;
@@ -809,7 +920,7 @@ function TopRightCluster({ minimapCanvasRef }: TopBarProps): JSX.Element {
 
 export function TopBar({ minimapCanvasRef }: TopBarProps): JSX.Element {
   return (
-    <header class="hh-topbar" data-testid="top-bar">
+    <header class="hh-topbar" role="banner" data-testid="top-bar">
       <TopLeftCluster />
       <ResourceBar />
       <TopRightCluster minimapCanvasRef={minimapCanvasRef} />

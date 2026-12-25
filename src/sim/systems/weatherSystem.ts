@@ -7,6 +7,7 @@ import {
   TerrainId,
 } from '../../world/types.ts';
 import type { SimState, WeatherState } from '../types.ts';
+import { igniteBrushfire } from './chemistrySystem.ts';
 
 const TRANSITION_DURATION_SECONDS = 20;
 const LUNAR_TIDE_PERIOD_HOURS = 12.42;
@@ -61,6 +62,7 @@ export function createInitialWeatherState(): WeatherState {
  * - Never during All Hallows' Festival
  */
 export function isThunderstormAllowed(state: SimState): boolean {
+  if (state.sandboxRules.weatherIntensity === 'calm') return false;
   if (state.day < 3) return false;
   if (state.moonModifier === 'all_hallows' || state.buffs.festivalActiveTonight) {
     return false;
@@ -342,11 +344,17 @@ export function stepWeather2Hz(
       }
     }
   } else {
+    // Scale synoptic barometric swings & wind gusts by SandboxRules.weatherIntensity
+    const intensity = state.sandboxRules.weatherIntensity;
+    const swingScale = intensity === 'calm' ? 0.55 : intensity === 'dramatic' ? 1.35 : 1.0;
+    const windScale = intensity === 'calm' ? 0.72 : intensity === 'dramatic' ? 1.22 : 1.0;
+
     // Synoptic weather attractor wave (multi-day natural autumn barometric swings)
     const synopticPhase = totalHours * 0.145 + rng.range(-0.02, 0.02);
-    let attractorPressure = 1012 + Math.sin(synopticPhase) * 16 + Math.cos(synopticPhase * 0.43) * 7;
+    let attractorPressure =
+      1012 + (Math.sin(synopticPhase) * 16 + Math.cos(synopticPhase * 0.43) * 7) * swingScale;
     let attractorHumidity = 0.56 - (attractorPressure - 1010) * 0.018;
-    let attractorWind = 0.36 + Math.max(0, 1012 - attractorPressure) * 0.026;
+    let attractorWind = (0.36 + Math.max(0, 1012 - attractorPressure) * 0.026) * windScale;
 
     if (state.day <= 1 || state.moonModifier === 'all_hallows' || state.buffs.festivalActiveTonight) {
       attractorPressure = 1022;
@@ -355,12 +363,12 @@ export function stepWeather2Hz(
     } else if (state.moonModifier === 'sea_squall') {
       attractorPressure = 1009;
       attractorHumidity = 0.86;
-      attractorWind = 0.48 + 0.24 * Math.sin(totalHours * 0.7);
+      attractorWind = (0.48 + 0.24 * Math.sin(totalHours * 0.7)) * windScale;
     } else if (!isThunderstormAllowed(state) && attractorPressure < 999) {
       attractorPressure = 999.5;
     }
 
-    const driftRate = Math.min(1, 0.045 * dtWeather);
+    const driftRate = Math.min(1, 0.045 * dtWeather * (intensity === 'dramatic' ? 1.25 : 1.0));
     w.pressureHpa = clamp(
       w.pressureHpa + (attractorPressure - w.pressureHpa) * driftRate + rng.range(-0.42, 0.42) * dtWeather,
       985,
@@ -498,7 +506,8 @@ export function stepWeather2Hz(
   if (stormActive) {
     w.lightningCooldown -= dtWeather;
     if (w.lightningCooldown <= 0) {
-      w.lightningCooldown = rng.range(4.0, 10.5);
+      const lightningRateScale = state.sandboxRules.weatherIntensity === 'dramatic' ? 0.72 : 1.0;
+      w.lightningCooldown = rng.range(4.0, 10.5) * lightningRateScale;
       const grid = state.world.grid;
       const margin = Math.min(5, Math.floor(grid.width * 0.1));
       const wx = rng.range(margin, Math.max(margin + 1, grid.width - margin));
@@ -515,6 +524,9 @@ export function stepWeather2Hz(
         distanceFactor,
         intensity: 1.0,
       });
+
+      // Systemic Chemistry Coupling: lightning strikes on dry brush can ignite a wildfire (gated by SandboxRules)
+      igniteBrushfire(state, bus, Math.floor(wx), Math.floor(wz), 'lightning');
     } else if (w.lightningFlash > 0) {
       w.lightningFlash = Math.max(0, w.lightningFlash - dtWeather * 4.0);
     }

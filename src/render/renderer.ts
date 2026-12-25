@@ -10,16 +10,27 @@ import {
 import * as THREE from 'three';
 import type { ContentRegistries } from '../content/registry.ts';
 import type { SimEvent } from '../core/events.ts';
-import type { RenderQualityPreset, WorldLayer } from '../core/types.ts';
 import type {
-  IGameRenderer3D,
-  ProjectedScreenPoint,
-  QualityTier,
-  RenderOverlayState,
-  RenderPerfStats,
-  ViewportProfile,
+  PerformanceMode,
+  RenderQualityPreset,
+  TileCoord,
+  WorldLayer,
+} from '../core/types.ts';
+import {
+  DEFAULT_ACCESSIBILITY_PREFS,
+  type AccessibilityVisualConfig,
+  type GovernorTelemetry,
+  type IGameRenderer3D,
+  type ProjectedScreenPoint,
+  type QualityBudget,
+  type QualityTier,
+  type RenderOverlayState,
+  type RenderPerfStats,
+  type ViewportMetrics,
+  type ViewportProfile,
 } from '../platform/types.ts';
 import type { WorldSnapshot } from '../sim/types.ts';
+import { AdaptivePerfGovernor, getBloomMipLevels } from './adaptiveGovernor.ts';
 import { DioramaCamera3D } from './camera.ts';
 import { CavernMeshBuilder } from './cavern/cavernMesh.ts';
 import { EntityAndVfxLayer } from './entityLayer.ts';
@@ -33,15 +44,22 @@ import type { IEntityAndVfxLayer, LightingUniforms, SceneContext3D } from './typ
 import { WaterSystem3D } from './water/waterSystem.ts';
 
 const MAX_BACKING_EDGE = 5120;
-const MAX_BACKING_PIXELS_DESKTOP = 8_500_000;
-const MAX_BACKING_PIXELS_MOBILE = 2_500_000;
+const MAX_BACKING_PIXELS = 8_500_000;
 
 export interface GameRenderer3DPerfStats extends RenderPerfStats {
   readonly quality: RenderQualityPreset;
+  readonly governorRung: number;
+  readonly performanceMode: PerformanceMode;
 }
 
 function qualityTierToDefaultPreset(tier: QualityTier): RenderQualityPreset {
   return tier === 'mobile-crisp' ? 'balanced' : 'high';
+}
+
+function isViewportMetrics(
+  profile: ViewportMetrics | ViewportProfile,
+): profile is ViewportMetrics {
+  return 'inlineSize' in profile;
 }
 
 /**
@@ -64,6 +82,7 @@ export class GameRenderer3D implements IGameRenderer3D {
   private readonly camera: DioramaCamera3D;
   private readonly fieldTexture: WorldFieldTexture;
   private readonly uniforms: LightingUniforms;
+  private readonly governor: AdaptivePerfGovernor;
 
   private readonly scene: THREE.Scene;
   private readonly surfaceGroup: THREE.Group;
@@ -83,18 +102,31 @@ export class GameRenderer3D implements IGameRenderer3D {
   private composer: EffectComposer | null = null;
   private bloomEffect: BloomEffect | null = null;
   private postProcessingEnabled = false;
+  private lastComposerSig = '';
   private contextLost = false;
   private headlessFallback = false;
 
   private cssWidth = 1280;
   private cssHeight = 800;
+  private rawDpr = 1;
+  private requestedMaxCanvasW = 0;
+  private requestedMaxCanvasH = 0;
   private backingWidth = 1280;
   private backingHeight = 800;
   private qualityTier: QualityTier = 'desktop-rich';
   private renderQuality: RenderQualityPreset = 'high';
-  private isCompactViewport = false;
+  private currentBudget: QualityBudget;
   private appliedEntityTier: QualityTier = 'desktop-rich';
   private appliedEntityQuality: RenderQualityPreset = 'high';
+
+  private hasExplicitA11yConfig = false;
+  private a11yConfig: AccessibilityVisualConfig = {
+    reducedMotion: DEFAULT_ACCESSIBILITY_PREFS.reducedMotion,
+    screenShake: DEFAULT_ACCESSIBILITY_PREFS.screenShake,
+    reduceFlashes: DEFAULT_ACCESSIBILITY_PREFS.reduceFlashes,
+    colorVisionMode: DEFAULT_ACCESSIBILITY_PREFS.colorVisionMode,
+    highContrast: DEFAULT_ACCESSIBILITY_PREFS.highContrast,
+  };
 
   private timeSec = 0;
   private shakeStrength = 0;
@@ -110,6 +142,10 @@ export class GameRenderer3D implements IGameRenderer3D {
 
   private readonly queuedEvents: SimEvent[] = [];
   private readonly targetPosScratch = new THREE.Vector3();
+
+  private readonly onVisibilityChange = (): void => {
+    this.governor.interrupt();
+  };
 
   private readonly onContextLost = (ev: Event): void => {
     ev.preventDefault();
@@ -133,6 +169,8 @@ export class GameRenderer3D implements IGameRenderer3D {
     this.heightSampler = new TerrainHeightSamplerImpl();
     this.camera = new DioramaCamera3D(this.heightSampler, 80, 80, 40, 40.35);
     this.fieldTexture = new WorldFieldTexture();
+    this.governor = new AdaptivePerfGovernor({ initialMode: 'auto' });
+    this.currentBudget = this.governor.getBudget();
 
     this.uniforms = {
       uTime: { value: 0 },
@@ -141,11 +179,14 @@ export class GameRenderer3D implements IGameRenderer3D {
       uRainIntensity: { value: 0 },
       uFrostIntensity: { value: 0 },
       uLightningFlash: { value: 0 },
+      uReduceFlashes: { value: 0 },
+      uReducedMotion: { value: 0 },
       uNightFactor: { value: 0 },
       uTideHeight: { value: 0 },
       uWorldSize: { value: new THREE.Vector2(80, 80) },
       uFieldTex: { value: this.fieldTexture.fieldTex },
       uLightmapTex: { value: this.fieldTexture.lightmapTex },
+      uChemTex: { value: this.fieldTexture.chemTex },
       uFogColor: { value: new THREE.Color('#2f3d56') },
       uSunDir: { value: new THREE.Vector3(-0.4, 0.74, 0.54).normalize() },
       uSunColor: { value: new THREE.Color('#ffe4b5') },
@@ -214,11 +255,17 @@ export class GameRenderer3D implements IGameRenderer3D {
         renderQuality: this.renderQuality,
       };
       this.entityLayer.init(ctx);
+      this.entityLayer.applyQualityBudget?.(this.currentBudget);
     }
+
+    this.skyAndLighting.applyQualityBudget(this.currentBudget);
 
     if (typeof this.canvas.addEventListener === 'function') {
       this.canvas.addEventListener('webglcontextlost', this.onContextLost, false);
       this.canvas.addEventListener('webglcontextrestored', this.onContextRestored, false);
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', this.onVisibilityChange, false);
     }
   }
 
@@ -277,33 +324,68 @@ export class GameRenderer3D implements IGameRenderer3D {
     }
   }
 
-  private shouldUseMobileDrawBudget(): boolean {
-    return (
-      this.isCompactViewport ||
-      this.qualityTier === 'mobile-crisp' ||
-      this.renderQuality === 'battery'
-    );
+  private getComposerSignature(budget: QualityBudget): string {
+    return `${budget.bloomMode}:${getBloomMipLevels(budget)}:${budget.msaaSamples}`;
   }
 
-  private syncEffectiveQualitySubsystems(): void {
-    const mobileBudget = this.shouldUseMobileDrawBudget();
-    const effQuality: RenderQualityPreset =
-      this.renderQuality === 'battery'
-        ? 'battery'
-        : mobileBudget
-          ? 'balanced'
-          : this.renderQuality;
-    const effTier: QualityTier = mobileBudget ? 'mobile-crisp' : this.qualityTier;
+  private updateBackingBufferSize(): void {
+    const budgetDpr = Math.min(this.rawDpr, this.currentBudget.dprCap);
+    const effDpr = Math.max(0.5, budgetDpr);
 
-    this.skyAndLighting.setQuality(effQuality);
+    let bufW = Math.max(1, Math.round(this.cssWidth * effDpr));
+    let bufH = Math.max(1, Math.round(this.cssHeight * effDpr));
 
+    if (this.requestedMaxCanvasW > 0) {
+      bufW = Math.min(bufW, this.requestedMaxCanvasW);
+    }
+    if (this.requestedMaxCanvasH > 0) {
+      bufH = Math.min(bufH, this.requestedMaxCanvasH);
+    }
+
+    const maxEdge = Math.max(bufW, bufH);
+    if (maxEdge > MAX_BACKING_EDGE) {
+      const s = MAX_BACKING_EDGE / maxEdge;
+      bufW = Math.max(1, Math.round(bufW * s));
+      bufH = Math.max(1, Math.round(bufH * s));
+    }
+    const pixels = bufW * bufH;
+    if (pixels > MAX_BACKING_PIXELS) {
+      const s = Math.sqrt(MAX_BACKING_PIXELS / pixels);
+      bufW = Math.max(1, Math.floor(bufW * s));
+      bufH = Math.max(1, Math.floor(bufH * s));
+    }
+
+    const sizeChanged = bufW !== this.backingWidth || bufH !== this.backingHeight;
+    this.backingWidth = bufW;
+    this.backingHeight = bufH;
+
+    const actualDpr = bufW / Math.max(1, this.cssWidth);
+    this.governor.setEffectiveDpr(actualDpr);
+
+    if (this.webglRenderer) {
+      if (sizeChanged) {
+        this.webglRenderer.setPixelRatio(1);
+        this.webglRenderer.setSize(bufW, bufH, false);
+      }
+    } else {
+      if (this.canvas.width !== bufW) this.canvas.width = bufW;
+      if (this.canvas.height !== bufH) this.canvas.height = bufH;
+    }
+
+    if (this.composer && sizeChanged) {
+      this.composer.setSize(bufW, bufH, false);
+    }
+  }
+
+  private syncLegacyQualitySubsystems(): void {
     if (
       !this.headlessFallback &&
-      (effTier !== this.appliedEntityTier || effQuality !== this.appliedEntityQuality)
+      (this.qualityTier !== this.appliedEntityTier ||
+        this.renderQuality !== this.appliedEntityQuality)
     ) {
-      this.appliedEntityTier = effTier;
-      this.appliedEntityQuality = effQuality;
-      this.entityLayer.setQuality(effTier, effQuality);
+      this.appliedEntityTier = this.qualityTier;
+      this.appliedEntityQuality = this.renderQuality;
+      this.entityLayer.setQuality(this.qualityTier, this.renderQuality);
     }
   }
 
@@ -312,10 +394,11 @@ export class GameRenderer3D implements IGameRenderer3D {
     const renderer = this.webglRenderer;
     if (!renderer) return;
 
-    // On mobile/compact viewports or battery preset, direct WebGL2 render with built-in AgX
-    // saves ~14-17 full-screen composer blits & ~14 MB VRAM, keeping mobile strictly <= 55 DC!
-    const wantComposer = !this.shouldUseMobileDrawBudget();
-    if (!wantComposer) {
+    const budget = this.currentBudget;
+    this.lastComposerSig = this.getComposerSignature(budget);
+
+    // Closed-loop governor decides bloom & MSAA purely by live frame budget (never compact-screen guessing!)
+    if (budget.bloomMode === 'off') {
       renderer.toneMapping = THREE.AgXToneMapping;
       this.postProcessingEnabled = false;
       return;
@@ -323,8 +406,8 @@ export class GameRenderer3D implements IGameRenderer3D {
 
     try {
       const isWebGL2 = renderer.capabilities.isWebGL2;
-      const msaaSamples =
-        isWebGL2 && (this.renderQuality === 'ultra' || this.renderQuality === 'high') ? 4 : 0;
+      const msaaSamples = isWebGL2 ? budget.msaaSamples : 0;
+      const mipLevels = Math.max(3, getBloomMipLevels(budget));
 
       const composer = new EffectComposer(renderer, {
         depthBuffer: true,
@@ -338,11 +421,11 @@ export class GameRenderer3D implements IGameRenderer3D {
 
       const bloom = new BloomEffect({
         mipmapBlur: true,
-        levels: this.renderQuality === 'balanced' ? 4 : 5,
+        levels: mipLevels,
         luminanceThreshold: 0.92,
         luminanceSmoothing: 0.14,
         intensity: 0.56,
-        radius: 0.72,
+        radius: budget.bloomMode === 'full' ? 0.72 : 0.62,
       });
       const vignette = new VignetteEffect({
         offset: 0.34,
@@ -388,6 +471,96 @@ export class GameRenderer3D implements IGameRenderer3D {
     return this.camera;
   }
 
+  public getUniforms(): Readonly<LightingUniforms> {
+    return this.uniforms;
+  }
+
+  public getGovernor(): AdaptivePerfGovernor {
+    return this.governor;
+  }
+
+  public getGovernorTelemetry(): GovernorTelemetry {
+    return this.governor.getTelemetry();
+  }
+
+  public getWaterSyncStats(): { syncedWaterVersion: number; freshwaterRebuilds: number } {
+    return {
+      syncedWaterVersion: this.waterSystem.getSyncedWaterVersion(),
+      freshwaterRebuilds: this.waterSystem.getFreshwaterRebuildCount(),
+    };
+  }
+
+  public getReticleState(): { tile: TileCoord | null; layer: WorldLayer; active: boolean } {
+    return this.overlays.getReticleState();
+  }
+
+  public applyQualityBudget(budget: QualityBudget): void {
+    this.currentBudget = budget;
+    this.skyAndLighting.applyQualityBudget(budget);
+    this.updateBackingBufferSize();
+
+    const nextSig = this.getComposerSignature(budget);
+    if (this.webglRenderer && nextSig !== this.lastComposerSig) {
+      this.rebuildPostProcessing();
+    }
+
+    this.entityLayer.applyQualityBudget?.(budget);
+  }
+
+  public setPerformanceMode(mode: PerformanceMode): void {
+    const budget = this.governor.setMode(mode);
+    this.applyQualityBudget(budget);
+  }
+
+  public setReticleTile(tile: TileCoord | null, layer?: WorldLayer, active?: boolean): void;
+  public setReticleTile(tx: number, ty: number, layer?: WorldLayer, active?: boolean): void;
+  public setReticleTile(
+    tileOrTx: TileCoord | null | number,
+    tyOrLayer?: number | WorldLayer,
+    layerOrActive?: WorldLayer | boolean,
+    activeArg?: boolean,
+  ): void {
+    if (typeof tileOrTx === 'number') {
+      const tx = tileOrTx;
+      const ty = typeof tyOrLayer === 'number' ? tyOrLayer : 0;
+      const layer: WorldLayer =
+        layerOrActive === 0 || layerOrActive === 1
+          ? layerOrActive
+          : this.camera.getActiveLayer();
+      const active =
+        typeof activeArg === 'boolean'
+          ? activeArg
+          : typeof layerOrActive === 'boolean'
+            ? layerOrActive
+            : true;
+      this.overlays.setReticleTile({ tx, ty }, layer, active);
+      return;
+    }
+
+    const layer: WorldLayer =
+      tyOrLayer === 0 || tyOrLayer === 1 ? tyOrLayer : this.camera.getActiveLayer();
+    const active =
+      typeof layerOrActive === 'boolean' ? layerOrActive : tileOrTx !== null;
+    this.overlays.setReticleTile(tileOrTx, layer, active);
+  }
+
+  public setAccessibilityVisuals(config: AccessibilityVisualConfig): void {
+    this.hasExplicitA11yConfig = true;
+    this.a11yConfig = { ...config };
+    this.uniforms.uReduceFlashes.value = config.reduceFlashes ? 1 : 0;
+    this.uniforms.uReducedMotion.value = config.reducedMotion ? 1 : 0;
+    this.camera.setReducedMotion(config.reducedMotion);
+    this.camera.setScreenShakeEnabled(config.screenShake && !config.reducedMotion);
+    this.overlays.setAccessibilityVisuals(config);
+    if (config.reduceFlashes) {
+      this.uniforms.uLightningFlash.value = 0;
+    }
+    if (!config.screenShake || config.reducedMotion) {
+      this.shakeStrength = 0;
+      this.camera.setShakeOffset(0, 0, 0);
+    }
+  }
+
   public setTitleShowcaseMode(active: boolean): void {
     this.camera.setTitleShowcaseMode(active);
   }
@@ -401,6 +574,7 @@ export class GameRenderer3D implements IGameRenderer3D {
   }
 
   public transitionToLayer(layer: WorldLayer, portalPos?: { wx: number; wy: number }): void {
+    this.governor.interrupt();
     this.camera.transitionToLayer(layer, portalPos);
   }
 
@@ -414,82 +588,41 @@ export class GameRenderer3D implements IGameRenderer3D {
   }
 
   public resize(
-    profile: ViewportProfile,
-    qualityTier: QualityTier,
+    profile: ViewportMetrics | ViewportProfile,
+    qualityTier?: QualityTier,
     renderQuality?: RenderQualityPreset,
   ): void {
-    this.cssWidth = Math.max(1, Math.round(profile.cssWidth));
-    this.cssHeight = Math.max(1, Math.round(profile.cssHeight));
-    const prevMobileBudget = this.shouldUseMobileDrawBudget();
-    this.qualityTier = qualityTier;
-    this.isCompactViewport = profile.isCompact;
+    this.governor.interrupt();
 
-    const nextPreset = renderQuality ?? qualityTierToDefaultPreset(qualityTier);
-    const presetChanged =
-      nextPreset !== this.renderQuality || prevMobileBudget !== this.shouldUseMobileDrawBudget();
-    this.renderQuality = nextPreset;
-
-    const maxPixels =
-      this.shouldUseMobileDrawBudget()
-        ? MAX_BACKING_PIXELS_MOBILE
-        : MAX_BACKING_PIXELS_DESKTOP;
-
-    const dprCap =
-      nextPreset === 'battery'
-        ? 1.0
-        : qualityTier === 'mobile-crisp'
-          ? Math.min(2.0, profile.effectiveDpr)
-          : Math.min(2.0, profile.effectiveDpr);
-
-    let bufW = Math.max(
-      1,
-      Math.round(
-        profile.canvasWidth
-          ? Math.min(profile.canvasWidth, this.cssWidth * dprCap)
-          : this.cssWidth * dprCap,
-      ),
-    );
-    let bufH = Math.max(
-      1,
-      Math.round(
-        profile.canvasHeight
-          ? Math.min(profile.canvasHeight, this.cssHeight * dprCap)
-          : this.cssHeight * dprCap,
-      ),
-    );
-
-    const maxEdge = Math.max(bufW, bufH);
-    if (maxEdge > MAX_BACKING_EDGE) {
-      const s = MAX_BACKING_EDGE / maxEdge;
-      bufW = Math.max(1, Math.round(bufW * s));
-      bufH = Math.max(1, Math.round(bufH * s));
-    }
-    const pixels = bufW * bufH;
-    if (pixels > maxPixels) {
-      const s = Math.sqrt(maxPixels / pixels);
-      bufW = Math.max(1, Math.round(bufW * s));
-      bufH = Math.max(1, Math.round(bufH * s));
-    }
-
-    this.backingWidth = bufW;
-    this.backingHeight = bufH;
-
-    if (this.webglRenderer) {
-      this.webglRenderer.setPixelRatio(1);
-      this.webglRenderer.setSize(bufW, bufH, false);
+    if (isViewportMetrics(profile)) {
+      this.cssWidth = Math.max(1, Math.round(profile.inlineSize));
+      this.cssHeight = Math.max(1, Math.round(profile.blockSize));
+      this.rawDpr = Math.max(0.5, Number.isFinite(profile.rawDpr) ? profile.rawDpr : 1);
+      this.requestedMaxCanvasW = 0;
+      this.requestedMaxCanvasH = 0;
     } else {
-      if (this.canvas.width !== bufW) this.canvas.width = bufW;
-      if (this.canvas.height !== bufH) this.canvas.height = bufH;
+      this.cssWidth = Math.max(1, Math.round(profile.cssWidth));
+      this.cssHeight = Math.max(1, Math.round(profile.cssHeight));
+      const dprCandidate = profile.effectiveDpr || profile.dpr || 1;
+      this.rawDpr = Math.max(0.5, Number.isFinite(dprCandidate) ? dprCandidate : 1);
+      this.requestedMaxCanvasW = profile.canvasWidth > 0 ? Math.round(profile.canvasWidth) : 0;
+      this.requestedMaxCanvasH = profile.canvasHeight > 0 ? Math.round(profile.canvasHeight) : 0;
     }
 
-    this.camera.resize(this.cssWidth, this.cssHeight, profile.isCompact);
-    this.syncEffectiveQualitySubsystems();
+    this.governor.setRawDpr(this.rawDpr);
 
-    if (presetChanged) {
-      this.rebuildPostProcessing();
-    } else if (this.composer) {
-      this.composer.setSize(bufW, bufH, false);
+    if (qualityTier !== undefined) {
+      this.qualityTier = qualityTier;
     }
+    if (renderQuality !== undefined) {
+      this.renderQuality = renderQuality;
+    } else if (qualityTier !== undefined) {
+      this.renderQuality = qualityTierToDefaultPreset(qualityTier);
+    }
+
+    this.camera.resize(profile);
+    this.updateBackingBufferSize();
+    this.syncLegacyQualitySubsystems();
   }
 
   public setWorldBounds(width: number, height: number, homeX: number, homeY: number): void {
@@ -531,20 +664,30 @@ export class GameRenderer3D implements IGameRenderer3D {
           }
           break;
         }
+        case 'sandbox:terraformed': {
+          const p = ev.payload as { tx: number; ty: number; waterChanged: boolean };
+          this.terrainChunks.markRegionDirty(p.tx - 3, p.tx + 3, p.ty - 3, p.ty + 3);
+          break;
+        }
         case 'weather:lightning': {
           const p = ev.payload as { intensity: number };
-          this.skyAndLighting.triggerLightningFlash(p.intensity);
-          this.shakeStrength = Math.max(this.shakeStrength, 0.14 * clamp(p.intensity, 0.5, 1.0));
+          const suppressFlashes =
+            this.uniforms.uReduceFlashes.value > 0.5 || this.a11yConfig.reduceFlashes;
+          this.skyAndLighting.triggerLightningFlash(p.intensity, suppressFlashes);
+          if (this.camera.isScreenShakeEnabled()) {
+            this.shakeStrength = Math.max(this.shakeStrength, 0.14 * clamp(p.intensity, 0.5, 1.0));
+          }
           break;
         }
         case 'cavern:layerChanged': {
           const p = ev.payload as { layer: WorldLayer; focusX: number; focusY: number };
+          this.governor.interrupt();
           this.camera.transitionToLayer(p.layer, { wx: p.focusX, wy: p.focusY });
           break;
         }
         case 'building:damaged': {
           const p = ev.payload as { defId: string; ruined: boolean };
-          if (p.defId === 'cabin_hearth' || p.ruined) {
+          if (this.camera.isScreenShakeEnabled() && (p.defId === 'cabin_hearth' || p.ruined)) {
             this.shakeStrength = Math.max(
               this.shakeStrength,
               p.defId === 'cabin_hearth' ? 0.28 : 0.15,
@@ -553,10 +696,14 @@ export class GameRenderer3D implements IGameRenderer3D {
           break;
         }
         case 'combat:bossSpawned':
-          this.shakeStrength = Math.max(this.shakeStrength, 0.25);
+          if (this.camera.isScreenShakeEnabled()) {
+            this.shakeStrength = Math.max(this.shakeStrength, 0.25);
+          }
           break;
         case 'lighthouse:lit':
-          this.shakeStrength = Math.max(this.shakeStrength, 0.32);
+          if (this.camera.isScreenShakeEnabled()) {
+            this.shakeStrength = Math.max(this.shakeStrength, 0.32);
+          }
           break;
       }
     }
@@ -571,31 +718,52 @@ export class GameRenderer3D implements IGameRenderer3D {
     if (this.disposed) return;
 
     const frameStart = typeof performance !== 'undefined' ? performance.now() : 0;
+    const rawWallMs = Number.isFinite(dtSeconds) && dtSeconds > 0 ? dtSeconds * 1000 : 16.67;
     const dt = clamp(Number.isFinite(dtSeconds) ? dtSeconds : 1 / 60, 0, 0.1);
     this.timeSec += dt;
 
     // Bind live height/cavern SoA references
     this.heightSampler.bind(snapshot.grid, snapshot.cavern);
     this.heightSampler.setTideHeight(snapshot.weather.tideHeight);
-    this.camera.setReducedMotion(overlay.reducedMotion);
 
-    // Keep quality preset synced if changed via overlay state
+    // Sync accessibility visual flags (explicit setAccessibilityVisuals or overlay fallback)
+    const effectiveReducedMotion = this.hasExplicitA11yConfig
+      ? this.a11yConfig.reducedMotion
+      : overlay.reducedMotion;
+    const effectiveReduceFlashes = this.hasExplicitA11yConfig
+      ? this.a11yConfig.reduceFlashes
+      : Boolean(overlay.reduceFlashes);
+    const effectiveScreenShake =
+      (this.hasExplicitA11yConfig ? this.a11yConfig.screenShake : (overlay.screenShake ?? true)) &&
+      !effectiveReducedMotion;
+
+    this.uniforms.uReducedMotion.value = effectiveReducedMotion ? 1 : 0;
+    this.uniforms.uReduceFlashes.value = effectiveReduceFlashes ? 1 : 0;
+    this.camera.setReducedMotion(effectiveReducedMotion);
+    this.camera.setScreenShakeEnabled(effectiveScreenShake);
+
+    // Sync PerformanceMode if updated via overlay state
+    if (overlay.performanceMode && overlay.performanceMode !== this.governor.getMode()) {
+      this.setPerformanceMode(overlay.performanceMode);
+    }
+
+    // Keep legacy quality preset synced if changed via overlay state
     const desiredQuality = overlay.renderQuality ?? qualityTierToDefaultPreset(overlay.qualityTier);
     if (desiredQuality !== this.renderQuality || overlay.qualityTier !== this.qualityTier) {
       this.qualityTier = overlay.qualityTier;
       this.renderQuality = desiredQuality;
-      this.syncEffectiveQualitySubsystems();
-      this.rebuildPostProcessing();
+      this.syncLegacyQualitySubsystems();
     }
 
     // Keep camera cutaway layer synced if changed externally (save load / debug bridge)
     if (overlay.activeLayer !== this.camera.getActiveLayer()) {
+      this.governor.interrupt();
       this.camera.transitionToLayer(overlay.activeLayer);
     }
 
-    // Smooth camera shake decay (world-meter amplitude, disabled on reducedMotion)
+    // Smooth camera shake decay (world-meter amplitude, disabled on !screenShake or reducedMotion)
     if (this.shakeStrength > 0.004) {
-      if (!overlay.reducedMotion) {
+      if (effectiveScreenShake) {
         this.camera.setShakeOffset(
           Math.sin(this.timeSec * 54) * this.shakeStrength,
           Math.cos(this.timeSec * 47) * this.shakeStrength * 0.45,
@@ -625,21 +793,24 @@ export class GameRenderer3D implements IGameRenderer3D {
     this.surfaceGroup.visible = layerBlend < 0.985;
     this.cavernGroup.visible = layerBlend > 0.015;
 
-    // Pass 0: GPU Field & 200+ Dynamic Lightmap DataTextures
+    // Pass 0: GPU Field, Chemistry (uChemTex) & 200+ Dynamic Lightmap DataTextures
     const lightLayer: WorldLayer = layerBlend >= 0.5 ? 1 : 0;
-    this.fieldTexture.sync(snapshot, lightLayer, this.timeSec, dt, overlay.reducedMotion);
+    this.fieldTexture.sync(snapshot, lightLayer, this.timeSec, dt, effectiveReducedMotion);
 
-    // Sync Terrain Chunks, Water, Caverns & Fog
+    // Sync Terrain Chunks (incremental dirty 16x16), Water (live waterVersion), Caverns & Fog
     this.terrainChunks.sync(snapshot.grid);
     this.waterSystem.sync(snapshot.grid, snapshot.waterfalls);
-    this.fogSystem.update(snapshot, dt, this.shouldUseMobileDrawBudget());
-    if (this.cavernGroup.visible) {
-      this.cavernMesh.sync(snapshot.cavern);
-    }
+    this.fogSystem.update(snapshot, dt, this.currentBudget.rung <= 1);
 
     // Update Sky Dome, Sun/Moon Shadow Camera, Weather Lighting & <=6 Pooled PointLights
     const camPos = this.camera.getThreeCamera().position;
     this.camera.getTargetWorldPosition(this.targetPosScratch);
+
+    if (this.cavernGroup.visible) {
+      this.cavernMesh.sync(snapshot.cavern);
+      this.cavernMesh.updateCameraFocus(this.targetPosScratch);
+    }
+
     const { bloomBoost } = this.skyAndLighting.update(
       this.scene,
       snapshot,
@@ -651,7 +822,7 @@ export class GameRenderer3D implements IGameRenderer3D {
       layerBlend,
       this.timeSec,
       dt,
-      overlay.reducedMotion,
+      effectiveReducedMotion,
     );
 
     if (this.bloomEffect) {
@@ -709,14 +880,19 @@ export class GameRenderer3D implements IGameRenderer3D {
       this.lastTriangles = this.webglRenderer.info.render.triangles;
     }
 
-    // Live Perf Telemetry Smoothing
+    // Live Perf Telemetry Smoothing & Closed-Loop AdaptivePerfGovernor Pacing
     if (dt > 0.0005) {
       const instFps = clamp(1 / dt, 1, 240);
       this.smoothedFps = this.smoothedFps * 0.9 + instFps * 0.1;
     }
+    let jsElapsedMs = 0;
     if (typeof performance !== 'undefined') {
-      const elapsed = performance.now() - frameStart;
-      this.smoothedFrameMs = this.smoothedFrameMs * 0.88 + elapsed * 0.12;
+      jsElapsedMs = Math.max(0, performance.now() - frameStart);
+      this.smoothedFrameMs = this.smoothedFrameMs * 0.88 + jsElapsedMs * 0.12;
+    }
+    const nextBudget = this.governor.recordFrame(rawWallMs, jsElapsedMs);
+    if (nextBudget !== null) {
+      this.applyQualityBudget(nextBudget);
     }
   }
 
@@ -753,7 +929,7 @@ export class GameRenderer3D implements IGameRenderer3D {
       this.cavernMesh.getVramBytes() +
       this.waterSystem.getVramBytes() +
       this.fogSystem.getVramBytes() +
-      128 * 128 * 4 * 2 + // fieldTex + lightmapTex
+      128 * 128 * 4 * 3 + // fieldTex + lightmapTex + chemTex
       this.skyAndLighting.getShadowMapVramBytes();
 
     const entityEstimateBytes = this.webglRenderer
@@ -781,6 +957,8 @@ export class GameRenderer3D implements IGameRenderer3D {
       chunksResident: this.terrainChunks.getResidentCount(),
       chunksRebuiltLastFrame: this.terrainChunks.getLastFrameRebuiltCount(),
       quality: this.renderQuality,
+      governorRung: this.currentBudget.rung,
+      performanceMode: this.governor.getMode(),
     };
   }
 
@@ -791,6 +969,9 @@ export class GameRenderer3D implements IGameRenderer3D {
     if (typeof this.canvas.removeEventListener === 'function') {
       this.canvas.removeEventListener('webglcontextlost', this.onContextLost, false);
       this.canvas.removeEventListener('webglcontextrestored', this.onContextRestored, false);
+    }
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', this.onVisibilityChange, false);
     }
 
     this.queuedEvents.length = 0;

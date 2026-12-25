@@ -86,7 +86,12 @@ export class WaterSystem3D {
   private cachedWidth = 0;
   private cachedHeight = 0;
   private cachedWaterfallCount = -1;
+  private cachedWaterVersion = -1;
+  private oceanBytes = 0;
+  private streamBytes = 0;
+  private waterfallBytes = 0;
   private vramBytes = 0;
+  private freshwaterRebuildCount = 0;
 
   constructor(
     uniforms: LightingUniforms,
@@ -107,57 +112,84 @@ export class WaterSystem3D {
     this.cachedWidth = 0;
     this.cachedHeight = 0;
     this.cachedWaterfallCount = -1;
+    this.cachedWaterVersion = -1;
+  }
+
+  public getSyncedWaterVersion(): number {
+    return this.cachedWaterVersion;
+  }
+
+  public getFreshwaterRebuildCount(): number {
+    return this.freshwaterRebuildCount;
   }
 
   public sync(grid: WorldGrid, waterfalls: readonly WaterfallAnchor[]): void {
-    if (
-      grid.width === this.cachedWidth &&
-      grid.height === this.cachedHeight &&
-      waterfalls.length === this.cachedWaterfallCount
-    ) {
+    const sizeChanged = grid.width !== this.cachedWidth || grid.height !== this.cachedHeight;
+    const waterChanged = grid.waterVersion !== this.cachedWaterVersion;
+    const waterfallsChanged = waterfalls.length !== this.cachedWaterfallCount;
+
+    if (!sizeChanged && !waterChanged && !waterfallsChanged) {
       return;
     }
 
-    this.cachedWidth = grid.width;
-    this.cachedHeight = grid.height;
-    this.cachedWaterfallCount = waterfalls.length;
-    this.disposeMeshes();
+    // 1. Rebuild Ocean plane only when world dimensions change (or on invalidate)
+    if (sizeChanged) {
+      this.disposeMeshes();
+      this.cachedWidth = grid.width;
+      this.cachedHeight = grid.height;
 
-    let bytes = 0;
+      const spanW = grid.width + 190;
+      const spanH = grid.height + 190;
+      const oceanGeom = new THREE.PlaneGeometry(spanW, spanH, 96, 96);
+      oceanGeom.rotateX(-Math.PI / 2);
+      oceanGeom.translate(grid.width * 0.5, 0, grid.height * 0.5);
+      this.oceanMesh = new THREE.Mesh(oceanGeom, this.oceanMat);
+      this.oceanMesh.name = 'OceanMesh';
+      this.oceanMesh.frustumCulled = false;
+      this.group.add(this.oceanMesh);
+      this.oceanBytes = this.estimateGeomBytes(oceanGeom);
+    }
 
-    // 1. Ocean plane covering [-95 .. worldW+95] x [-95 .. worldH+95]
-    const spanW = grid.width + 190;
-    const spanH = grid.height + 190;
-    const oceanGeom = new THREE.PlaneGeometry(spanW, spanH, 96, 96);
-    oceanGeom.rotateX(-Math.PI / 2);
-    oceanGeom.translate(grid.width * 0.5, 0, grid.height * 0.5);
-    this.oceanMesh = new THREE.Mesh(oceanGeom, this.oceanMat);
-    this.oceanMesh.name = 'OceanMesh';
-    this.oceanMesh.frustumCulled = false;
-    this.group.add(this.oceanMesh);
-    bytes += this.estimateGeomBytes(oceanGeom);
-
-    // 2. Smooth organic curving freshwater streams & meadow ponds
-    const streamGeom = this.buildFreshwaterGeometry(grid);
-    if (streamGeom) {
-      this.streamMesh = new THREE.Mesh(streamGeom, this.streamMat);
-      this.streamMesh.name = 'FreshwaterStreamsMesh';
-      this.streamMesh.renderOrder = 3;
-      this.group.add(this.streamMesh);
-      bytes += this.estimateGeomBytes(streamGeom);
+    // 2. Refresh ONLY freshwater stream/pond geometry whenever player terraforms (`grid.waterVersion`!)
+    if (sizeChanged || waterChanged) {
+      if (this.streamMesh) {
+        this.group.remove(this.streamMesh);
+        this.streamMesh.geometry.dispose();
+        this.streamMesh = null;
+      }
+      this.streamBytes = 0;
+      const streamGeom = this.buildFreshwaterGeometry(grid);
+      if (streamGeom) {
+        this.streamMesh = new THREE.Mesh(streamGeom, this.streamMat);
+        this.streamMesh.name = 'FreshwaterStreamsMesh';
+        this.streamMesh.renderOrder = 3;
+        this.group.add(this.streamMesh);
+        this.streamBytes = this.estimateGeomBytes(streamGeom);
+      }
+      this.cachedWaterVersion = grid.waterVersion;
+      this.freshwaterRebuildCount++;
     }
 
     // 3. Arched foaming waterfalls
-    const wfGeom = this.buildWaterfallGeometry(waterfalls);
-    if (wfGeom) {
-      this.waterfallMesh = new THREE.Mesh(wfGeom, this.waterfallMat);
-      this.waterfallMesh.name = 'WaterfallsMesh';
-      this.waterfallMesh.renderOrder = 4;
-      this.group.add(this.waterfallMesh);
-      bytes += this.estimateGeomBytes(wfGeom);
+    if (sizeChanged || waterfallsChanged) {
+      if (this.waterfallMesh) {
+        this.group.remove(this.waterfallMesh);
+        this.waterfallMesh.geometry.dispose();
+        this.waterfallMesh = null;
+      }
+      this.waterfallBytes = 0;
+      const wfGeom = this.buildWaterfallGeometry(waterfalls);
+      if (wfGeom) {
+        this.waterfallMesh = new THREE.Mesh(wfGeom, this.waterfallMat);
+        this.waterfallMesh.name = 'WaterfallsMesh';
+        this.waterfallMesh.renderOrder = 4;
+        this.group.add(this.waterfallMesh);
+        this.waterfallBytes = this.estimateGeomBytes(wfGeom);
+      }
+      this.cachedWaterfallCount = waterfalls.length;
     }
 
-    this.vramBytes = bytes;
+    this.vramBytes = this.oceanBytes + this.streamBytes + this.waterfallBytes;
   }
 
   private buildFreshwaterGeometry(grid: WorldGrid): THREE.BufferGeometry | null {

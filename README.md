@@ -1,129 +1,175 @@
-# Hollow Hearth — Revision 4.0
+# Hollow Hearth — Revision 5.0
 
-**A living 3D storybook diorama Halloween island township, farming, cavern exploration, pet-companion, and mist-defense game** built with TypeScript, Three.js WebGL2 (`three@0.187.0` + `postprocessing@6.39.6`), Preact 11 + `@preact/signals` + `lucide-preact`, and procedural spatial Web Audio.
+**A living, systemic 3D storybook diorama Halloween island sandbox, emergent Utility AI township, subterranean cavern explorer, wildlife-taming, and mist-defense game** built with TypeScript, Three.js WebGL2 (`three@0.187.0` + `postprocessing@6.39.6`), Preact 11 + `@preact/signals`, procedural spatial Web Audio, and an offline-first Workbox PWA.
 
-Begin on a warm, lantern-lit autumn plateau in the Whispering Pine Woods, where real-time pines and crimson maples sway in autumn gusts, mountain streams cascade down basalt waterfalls into tidal coves, wild deer graze beside glowing hillside cave mouths, and translucent swirling **Ancient Island Miasma** parts around your smoke-curling Crooked Cabin. Push back the mist with Hearth Beacons, Lantern Spires, and Biome Shrines; dive into subterranean crystal caverns; shelter from autumn thunderstorms; rescue 12 signature villagers and befriend 6 magical companions starting with **Bramble the Black Cat**; and defend your coastal hamlet from nighttime rolling **Sea-Fog** until you light the **Grand Harbor Lighthouse**.
+**Play Live (Desktop, Tablet, Foldable & Pixel 11 Pro Offline PWA):** [https://crocodi1ian.github.io/hollow-hearth/](https://crocodi1ian.github.io/hollow-hearth/)
+
+Begin on a warm, lantern-lit autumn plateau in the Whispering Pine Woods, where winds sweep maple leaves, bakery aromas, and drifting embers across sculpted hills; mountain streams freeze into walkable moonlit ice bridges; villagers follow continuous personal needs, memories, rumors, and heart's wishes; wild foxes curl up beside crackling Hearth Bonfires; and translucent swirling **Ancient Island Miasma** parts around your Crooked Cabin until you light the **Grand Harbor Lighthouse** — or sculpt your own peaceful eternal autumn sanctuary.
 
 ---
 
-## Key Features (Revision 4.0)
+## What's New & Core Systems (Revision 5.0)
 
-### 1. Stylized 3D Storybook Diorama Renderer & Modernized HUD
-- **Three.js WebGL2 + Postprocessing Pipeline (`three@0.187.0`, `postprocessing@^6.39.6`):** Telephoto miniature diorama camera (`30° FOV`) with smooth 3D orbital yaw, zoom-coupled pitch easing, analytical O(1) heightfield picking, directional sun/moon shadows (`PCFShadowMap`), GPU-instanced wind-swaying flora, custom biome-splat & cliff-stratification terrain shaders, rain wetness puddles, frost rime, and merged `EffectPass` selective HDR Kawase Bloom + Vignette + AgX tone mapping.
-- **Live 3D Title Screen & New Island Studio:** The Title Screen orbits directly over a live procedural 3D autumn island, and the New Island Studio modal renders an instant live topographic minimap preview across sizes and seeds.
-- **Preact 11 + `@preact/signals` + `lucide-preact` HUD:** Fine-grained 10 Hz signal-batched HUD with bespoke SVG icons and villager/pet portraits (zero raw OS emoji mismatches), a single unified Top Bar with live Weather & Wind Barometer, unlocked-first Build & Tend Dock, 3-tab Cabin Drawer (`Hearth | Brewing | Shrines`), auto-collapsing 5-mode Minimap (`Bio | Fog | Town | Wave | Cave`), and zero layout overlaps across all 6 Multi-OLED viewport tiers.
-- **Verified Gate 2 Chrome QA & Performance Budgets:** `0` console/shader/autoplay errors, `128–135 FPS`, `57–60` desktop (`21` cavern) and `34–41` mobile draw calls, `40.3–42.0 MB` desktop / `8.9 MB` mobile VRAM, `11.36%` desktop core HUD / `22.80%` mobile portrait HUD footprint, `0 px` overlaps, and `100%` of mobile touch targets `>= 44×44 px` (see [Gate 2 Live Chrome QA Report](docs/audit/rev4-live-qa-report.md)).
+### 1. Systemic World Chemistry Engine (`ChemistryGrid` & `chemistrySystem`)
+Every surface tile runs a deterministic, wind-coupled 2 Hz physical chemistry simulation seamlessly bridged to terrain shaders, GPU overlays, pathfinding, and villager AI:
+- **Downwind Wildfire, Ash `+40%` Fertility & Cozy Fire-Safe Homes:** Dry autumn gusts and lightning sparks can ignite brushfires that spread downwind across dry timber and grass (`activeFireIndices`), leaving rich ember ash that boosts crop & flora fertility by **`+40%`**. Villagers autonomously form **Bucket Brigades** (`douse_brushfire`) to rush freshwater onto flames, while the Cozy Safety Contract keeps `cabin_hearth`, `grand_lighthouse`, and Shrines 100% fireproof (and `cozyFireSafeHomes` shields intact cottages by default).
+- **Moonlit Frost Walkable Frozen Ice Bridges:** During **Moonlit Frost**, freshwater streams and meadow ponds freeze solid into glittering **Frozen Ice Bridges** (`TILE_FLAG_FROZEN_ICE`, updating pathfinding `moveCost` live so villagers and wildlife can stroll or skate across brooks — with safe zero-stranding shore nudges when ice thaws beside warmth or sunrise).
+- **Alluvial Bloom:** **Autumn Drizzle** and **Thunderstorms** hydrate low-lying valleys and sculpted hollows, automatically watering outdoor plots and sprouting wildflower blooms and mushrooms along fertile banks.
+- **Downwind Aromas:** Semi-Lagrangian wind advection carries spiced **Hearth Bakery** cider and roasting **Hearth Bonfire** aromas downwind across the island, drawing villagers for comfort moodlets (`Fresh Cider Aroma`) and luring curious **Autumn Red Foxes** toward warm clearings.
+- **Windborne Seeding:** Gusty autumn winds carry drifting seeds off mature crops to sprout volunteer pumpkin, berry, and herb patches downwind across fertile soil.
 
-### 2. Living Topographical Island & Explorable Subterranean Caverns
-- **Sculpted Geomorphology (`64×64`, `80×80` default, `96×96`, or `128×128` Sovereign Archipelago):** Multi-pass deterministic worldgen combining warped FBM + ridged **Obsidian Mountains (`7–16 m`)**, thermal and hydraulic erosion, **sea cliffs**, **freshwater streams, meadow ponds, and foaming waterfalls (`Δh >= 1.2 m`)**, animated **lunar tides (`±0.35 m`)**, auto-carved switchback ramps, and **3-stratum wind-swaying forests** (canopy pines/maples/yews/apple trees, understory ferns/brambles/reeds, and instanced wind-rippling grass & fallen leaf carpets).
-- **7 Organic Surface Biomes + Animated Ocean:** *Whispering Pine Woods, Pumpkin Patch Hollow, Misty Saltmarsh, Moonlit Graveyard, Cinder Orchard, Obsidian Basalt Crags,* and *Haunted Shoals* — placed organically by elevation, slope, moisture, and alluvial flow rather than radial wedges.
-- **Translucent Dual-Layer Fog:**
-  - **Layer 1 — Reclaimable Ancient Island Miasma:** Translucent swirling twilight height-mist revealing silhouetted mountain peaks, swaying pines, and soft volumetric Shrine pillars; pushed back permanently by Hearth Beacons, Lantern Spires, Cabin Tiers 1–4, and 6 Surface Biome Shrines.
-  - **Layer 2 — Nighttime Rolling Sea-Fog:** Bioluminescent spectral sea-teal mist advected by live wind vectors off the coast at dusk, carrying 8 Halloween fog-beast archetypes (*Fog Wisp, Briar Stalker, Bog Wraith, Saltbone Raider, Cinder Imp, Dread Lantern, Hollow Shambler,* and *Brine Leviathan Herald*).
-- **Stacked Subterranean `CavernGrid` (`[V]` Cutaway Dive):**
-  - **3–5 Sculpted Hillside Cave Mouths** connect seamlessly to a shared-coordinate underground cavern network with zero loading screens and an animated 3D cutaway camera dive (paired with muffled storm audio and procedural cavern reverb).
-  - **5 Distinct Cavern Zones:** *Witchstone Crystal Grotto* (renewable Witchstone & Cut Stone), *Bioluminescent Mycelium Hollow* (underground Glowcap farming immune to Frost & Sea-Fog), *Subterranean Thermal Spring* (steaming `+20` warmth storm shelter), *Vaulted Dusk Bat Roost* (dusk bat streams & Pipistrelle boost), and the optional **Deepheart Crystal Sanctum** subterranean shrine (permanent cavern wards + daily Witchstone & Storm-Shield blessing).
-  - Portal-aware pathfinding lets Stone Masons, Apothecaries, and sheltering villagers walk seamlessly between Surface and Cavern layers.
+### 2. Emergent Utility AI Life-Sim, Social Memories & Spontaneous Town Events
+Townsfolk are autonomous storytellers driven by a Dave Mark **Infinite Axis Utility System (IAUS)** rather than rigid scripts:
+- **6 Continuous Villager Needs (`[0..100]`):** *Warmth, Nourishment, Rest, Belonging, Craft,* and *Wonder* — evaluated with smooth exponential, logistic, and quadratic urgency curves plus geometric compensation and anti-thrash commitment inertia.
+- **14 IAUS Utility Actions:** `douse_brushfire`, `retreat_spooked`, `shelter_from_storm`, `patrol_watch`, `attend_town_event`, `warm_by_hearth`, `eat_cider_meal`, `rest_at_home`, `work_shift`, `socialize_neighbor`, `admire_scenic_wonder`, `stroll_frozen_river`, `befriend_wildlife`, and `tinker_personal_project`.
+- **16 Moodlets & 12-Slot Episodic Memories:** Every villager carries up to 12 rich personal memories and active moodlets (e.g., *Toasty Hearthside, Bucket Brigade Hero, Skated the Frozen Brook, Singing Wind Chimes, Braved the Storm Together, Befriended a Wild Fox, Fulfilled Heart's Wish*).
+- **Rumor Propagation Graph & World-Aware Wishes:** Neighbors exchange 6 rumor types (*Undiscovered Cave Portals, Glowcap Hollows, Scenic Waterfalls, Fox Dens, Ash Blooms, Shrine Whispers*) when chatting or huddling indoors, and generate world-aware **Villager Wishes** with explicit actionable objectives (such as placing Autumn Wind Chimes in a specific biome) visible in each villager's Mind Card.
+- **6 Spontaneous Emergent Town Events + Wandering Peddler:**
+  1. **Spontaneous Bonfire Music Night** — Twilight acoustic melodies around lit Hearth Bonfires (`2×` friendship gain).
+  2. **Storm Hearth Huddle** — Neighbors shelter indoors sharing warm cider and trading rumors at `2×` speed.
+  3. **Dawn Mushroom Foraging Party** — Post-rain group stroll gathering wild berries, wildflowers, and Glowcap Shrooms.
+  4. **Frozen River Lantern Walk** — Lantern-lit twilight promenade across glittering frozen brooks during Moonlit Frost.
+  5. **Twilight Firefly Migration** — Pollinating golden-mint swarms sweeping ponds and gardens (`+30%` crop growth & double harvests).
+  6. **Wandering Island Peddler** — A lantern-lit coastal skiff mooring with three rotating cozy trades for rare seeds, teas, and Witchstone.
 
-### 3. Dynamic 6-State Physical Weather & Autonomous Island Ecology
-- **Continuous 6-State Weather Simulation (`WeatherSystem`) + 24h Barometer Forecast:** Driven deterministically by atmospheric pressure, humidity, temperature (with altitude lapse rate), orographic wind, and lunar tide:
-  1. **Golden Autumn** (*Crisp Golden Autumn*) — Warm directional sun, gentle leaf drift, peak villager cheer (`+5` morale).
-  2. **Leaf Gale** (*Gusty Leaf Gales*) — Strong canopy bend, swirling maple leaf ribbons, **2× Weathervane Windmill Embers**, downwind Sea-Fog acceleration.
-  3. **Coastal Mist** (*Rolling Coastal Mist*) — Low-altitude valley mist, coastal dew hydration, early dusk Sea-Fog roll-in.
-  4. **Autumn Drizzle** (*Gentle Autumn Drizzle*) — Slanted GPU rain streaks, puddle reflections, **automatically waters all outdoor crops**, sprouts post-rain wildflowers & mushrooms.
-  5. **Thunderstorm** (*Autumn Thunderstorm*) — Heavy rain sheets, **3D lightning bolts + distance-delayed stereo thunder**, villagers don **hooded storm cloaks** and shelter indoors or in nearby Caves.
-  6. **Moonlit Frost** (*Moonlit Frost*) — Crystal-clear twilight frost rime on highland peaks & shingled roofs, **2× Frostleaf Mint** yields, cozy hearth contrast.
-- **6 Autonomous Island Wildlife Guilds (`WildlifeSystem` & GPU Ambience):** Active from Tick 0 independently of player actions:
-  1. **Autumn Deer** — Woodland herds grazing meadows, drinking at streams at dawn/dusk, sheltering under pines in storms.
-  2. **Crows & Owls** (*Autumn Crows* & *Twilight Owls*) — Crows wheel on live wind currents & perch on roofs by day; Owls glide over mist banks with stereo hoots at dusk.
-  3. **Fireflies** (*Fireflies & Lantern Moths*) — Rhythmic glowing amber-mint dusk clouds around ponds, shrines, and lit lanterns.
-  4. **Shore Crabs** (*Tidal Shore Crabs*) — Emerge across wet sand flats at low tide and duck into burrows as waves rise.
-  5. **Stream Fish** (*Leaping Stream Fish*) — Silver-amber brook trout arcing over ponds and streams with ripple rings (surging during Drizzle).
-  6. **Dusk Cavern Bats** — Roost in subterranean vaults by day and stream out of surface Cave Mouths at dusk as living landmarks.
+### 3. Tactile Sandbox, Live Terraforming & Wildlife Taming
+- **5 Live Terraforming Brushes (`[L]` Sculpt Drawer):**
+  - **Raise Knoll (`raise_hill`)** — Smooth Gaussian hilltop elevation (`+0.4 m`).
+  - **Carve Hollow (`lower_basin`)** — Sheltered meadow basin (`-0.4 m`) gathering alluvial moisture.
+  - **Smooth Terrace (`soften_terrace`)** — Softens steep slopes into buildable hillside terraces.
+  - **Sculpt Pond & Stream (`sculpt_water`)** — Carves freshwater bends that hydrate soil, welcome trout, and freeze in Frost.
+  - **Plant Living Grove (`plant_grove`)** — Sprouts swaying Pines, Crimson Maples, or Wildflower meadows.
+  - All brushes enforce strict safety guardrails protecting the 5-tile coastal ocean moat, Cabin Hearth porch, Shrines, Cave Portal mouths/exits, and placed structures.
+- **33 Total Buildable Structures:** All 28 Rev 4.0 Civic, Home, Workplace, Cavern, Defense/Fog & Decor buildings **+ 5 Rev 5.0 Living-World Sandbox Props:**
+  - **Hearth Bonfire (`hearth_bonfire`)** — Crackling warmth/aroma gathering ring that melts frost halos, invites foxes, and anchors Bonfire Music Nights.
+  - **Autumn Wind Chimes (`wind_chime_post`)** — Brass-and-bamboo chimes singing pentatonic melodies in live gusts, boosting wonder and soothing spooked villagers.
+  - **Autumn Birdhouse (`autumn_birdhouse`)** — Roost attracting crows, songbirds, and fireflies whose befriended crows drop gleaming Witchstone & Ember trinkets.
+  - **Wishing Lantern Arch (`wishing_lantern_arch`)** — Timber archway releasing glowing sky lanterns at Dusk.
+  - **Stone Stepping Ford (`stone_stepping_ford`)** — Mossy stream stepping stones (`moveCost = 1`) for effortless creek crossings.
+- **Live Mid-Game `SandboxRules` Dials (`[X]` Sandbox Drawer):** Toggle **Creative Free-Build**, **Weather Intensity** (`Calm / Natural / Dramatic`), **Wildlife Abundance** (`Quiet / Lively / Abundant`), **Wildfire Sparks**, **Cozy Fire-Safe Homes**, **Frontier Mode** (`Cozy Peaceful` vs `Mist Frontier`), and **Time Flow** (`Frozen Day / Relaxed / Standard / Brisk`) anytime without restarting.
+- **7 Autonomous Wildlife Guilds & Wildlife Offerings:** *Autumn Deer, Autumn Crows, Twilight Owls, Tidal Shore Crabs, Leaping Stream Fish, Dusk Cavern Bats,* plus Rev 5.0's **Autumn Red Fox (`wild_fox`)**. Leave resource offerings (`PLACE_OFFERING`) to earn species Trust, watch befriended foxes nap beside Hearth Bonfires, and receive periodic gleaming trinket gifts.
 
-### 4. Expanded Township Life-Sim, Companions & Lossless Saves
-- **28 Buildable Structures:** All 24 Rev 3.0 Civic, Home, Workplace, Defense/Fog & Decor buildings (including Cabin Hearth T1–T4 and Grand Harbor Lighthouse) **+ 4 Rev 4.0 structures:** *Timber Footbridge* (stream crossings), *Weathervane Windmill* (live wind-powered Ember & farm boost), *Cavern Crystal Lantern* (underground illumination & mining boost), and *Glowcap Fungal Bed* (weather-proof subterranean mushroom terrace).
-- **8 Crops & 8 Recipes:**
-  - *Crops:* **Cinder Pumpkin, Wisp Berry, Bone Turnip, Moonbloom, Cinder Apple** *(perennial)*, **Salt Lavender**, plus **Glowcap Shroom** *(subterranean, self-hydrated)* and **Frostleaf Mint** *(highland `>= 4.5 m`, 2× in Frost/Drizzle)*.
-  - *Recipes:* **Pumpkin Spice Cider, Ghostberry Jam, Warding Incense, Bog-Peat Hearth Oil, Ward Crystal, All Hallows' Feast**, plus **Spiced Frostward Tea** *(2-day chill/storm ward)* and **Cavern Crystal Lens** *(permanent `+2` storm/mist beacon range)*.
-- **9 Shrines & Landmarks:** 6 Surface Biome Shrines + **Old Ferry Pier** + **Sunken Lighthouse Cape** (Grand Harbor Lighthouse climax → *Peaceful Eternal Autumn* or voluntary *Coastal Fog Raids*) + optional subterranean **Deepheart Crystal Sanctum**.
-- **12 Curated Villagers & 8 Jobs:** *Woodcutter, Pumpkin Farmer, Stone Mason, Tinker & Carpenter, Apothecary, Lanternsmith, Night Watch Constable,* and *Baker & Innkeeper* — with 6-block circadian schedules, 5-Heart bonds, villager friendships, Lantern Nights, storm cloaks, cave commuting, and zero-death / Tinkers auto-repair coziness.
-- **6 Adoptable Magical Companions (1★–5★ Affection):** Start with **Bramble the Black Cat**, and befriend **Poe the Velvet Raven**, **Pip the Moss-Backed Toad**, **Wisp the Spectral Hound Pup**, **Ember the Autumn Pumpkin Fox**, and **Pipistrelle the Velvet Moon Bat** — each with weather, terrain, and cavern synergies.
-- **Multi-OLED Responsive Support, Offline PWA & Lossless `v1 → v2 → v3 → v4` Saves:**
-  - Adaptive across 6 profiles (*Desktop, 32:9 Super-Ultrawide, 4K OLED TV 160% + Gamepad, Touch Laptop, Mobile Portrait, Mobile Compact Landscape*) with offline service worker (`public/sw.js`) and web manifest (`public/manifest.webmanifest`).
-  - Automatically migrates legacy **v1, v2, and v3** saves cleanly into **Rev 4.0** (`HH4.` / `HH4U.` compressed seed+delta codes, importing `HH1`/`HH2`/`HH3`/`HH4`) with **automatic flat terracing** beneath migrated structures and crops.
+### 4. Living Topographical Island, Subterranean Caverns, Weather & Lossless Saves
+- **Sculpted Geomorphology (`64×64`, `80×80` default, `96×96`, or `128×128`) & Stacked Subterranean `CavernGrid` (`[V]`):** Multi-pass eroded Obsidian Mountains, 7 organic surface biomes, foaming waterfalls, lunar tides, 3–5 seamless hillside Cave Mouths leading to 5 underground cavern zones (*Witchstone Crystal Grotto, Bioluminescent Mycelium Hollow, Subterranean Thermal Spring, Vaulted Dusk Bat Roost,* and the **Deepheart Crystal Sanctum**), dual-layer translucent **Ancient Island Miasma** + wind-advected nighttime **Sea-Fog**, 6 physical weather states, 12 curated villagers, 6 adoptable magical companions starting with **Bramble the Black Cat**, 8 crops, and 8 recipes.
+- **Lossless `v1 → v2 → v3 → v4 → v5` Saves:** Exports/imports compressed `HH5.` / `HH5U.` seed+delta save codes while automatically migrating legacy `HH1`/`HH2`/`HH3`/`HH4` islands cleanly with automatic flat terracing.
+
+---
+
+## Adaptive UI, Performance Governor, Accessibility & Offline PWA
+
+### Battle-Tested OSS Stack
+| Layer | Packages |
+| --- | --- |
+| **3D WebGL2 & Postprocessing** | `three@0.187.0`, `postprocessing@6.39.6` (selective HDR Kawase Bloom, Vignette, AgX tone mapping) |
+| **Reactive HUD & Overlays** | `preact@11.3.0`, `@preact/signals`, `lucide-preact`, `@floating-ui/dom`, `focus-trap` |
+| **Self-Hosted Typography** | `@fontsource/fraunces`, `@fontsource-variable/plus-jakarta-sans`, `@fontsource-variable/atkinson-hyperlegible-next` |
+| **Offline-First PWA** | `vite-plugin-pwa`, `workbox-window` |
+| **Verification & Fuzz QA** | `vitest`, `fast-check`, `@playwright/test`, `@axe-core/playwright` |
+
+### Zero-Tier Continuous Fluid & Foldable Adaptive UI
+- **Fluid CSS Architecture:** Powered by CSS Container Queries (`@container`), dynamic viewport units (`100dvw`/`100dvh`), notch/cutout safe areas (`env(safe-area-inset-*)`), foldable hinge detection (`window.viewport.segments`), and a real pixel-scaling **`85%–160%` UI Scale** (`--ui-scale`) setting.
+- **6-Mode Auto-Collapsing Minimap:** `Bio | Fog | Town | Wave | Cave | Chem` (with live Chemistry overlay highlighting frozen ice bridges, warmth halos, and active brushfires).
+- **Zero-Reload Continuous Morphing:** Verified at **`0 px` overlap** and **`0` clipped controls** across all 12 continuous viewports — from Pixel 11 Pro portrait (`412×915`) & landscape (`915×412`) through foldables (`884×1104`), tablets (`1024×768`), desktop (`1440×900`), ultrawide, and 4K TV.
+
+### Closed-Loop 8-Rung 60/90/120/144Hz `AdaptivePerfGovernor`
+- Auto-detects live display refresh cadence (`60 / 90 / 120 / 144 Hz`) and steers an **8-rung continuous quality ladder (`0..7`)** — dynamically tuning DPR cap (`0.75–2.0`), bloom (`off / half / full`), MSAA (`0 / 4×`), shadow map (`512 / 1024 / 2048`), foliage density, particle budget, point lights, and simulation substeps with warmup guards and exponential thermal-oscillation backoff (zero brittle device-name sniffing).
+
+### Full WCAG 2.2 AA, Game Accessibility Guidelines (GAG) & Xbox Accessibility Guidelines (XAG)
+- **`0` Axe WCAG 2.2 AA violations** verified across all 9 interactive surfaces (Title, New Island Studio, Active HUD, Town Roster & Mind Card, Sandbox Drawer, Cabin Drawer, Settings, High-Contrast + Atkinson + Okabe-Ito mode, and Dawn Summary).
+- **Visual Sound Captions & 8-Way Spatial Sound Radar:** Rate-limited (`<= 4` per `1.5 s`), deduplicated semantic captions and directional compass radar (`N/NE/E/SE/S/SW/W/NW/CENTER`) that remain **100% active even when game audio is muted**.
+- **Color, Typography & Motor Accessibility:** Okabe-Ito colorblind-safe / CVD palettes, High-Contrast theme, **Atkinson Hyperlegible Next** font toggle, `focus-trap` modal containment with reliable `Escape` focus return, non-hijacked `Space`/`Enter` HUD activation, `>= 24×24 px` desktop & `>= 44×44 px` mobile touch targets, and a full **3D Keyboard World Reticle (`Alt+W`)** for mouseless play.
+
+### Pixel 11 Pro & GitHub Pages Offline-First PWA
+- Served at **[https://crocodi1ian.github.io/hollow-hearth/](https://crocodi1ian.github.io/hollow-hearth/)** with `vite-plugin-pwa` Workbox precaching on **first visit**, dedicated `any` + `maskable` 192/512 icons, `dist/404.html` subpath fallback, and non-intrusive `PwaUpdateBanner` reload prompts.
 
 ---
 
 ## 10-Layer Modular Architecture
 
-Hollow Hearth Rev 4.0 enforces strict one-way layering (`core ← content ← world ← sim ← persistence | platform ← (render, audio, ui) ← app`) with **zero DOM, WebGL, Three.js, Preact, or `Math.random()` inside the deterministic headless kernel** (`core`, `content`, `world`, `sim`, `persistence`):
+Hollow Hearth Rev 5.0 enforces strict one-way layering (`core ← content ← world ← sim ← persistence | platform ← (render, audio, ui) ← app`) with **zero DOM, WebGL, Three.js, Preact, or `Math.random()` inside the deterministic headless kernel**:
 
 ```text
 src/
-├── core/          # Deterministic sfc32 PRNG substreams, 60 Hz fixed clock, layer-aware deduplicated SpatialHashGrid, typed EventBus, GameCommands, schema validator
-├── content/       # Frozen, schema-validated v4 registries (biomes, caverns, resources, crops, recipes, buildings, jobs, villagers, pets, wildlife, weathers, enemies, shrines, progression)
-├── world/         # Multi-pass geomorphology & erosion, hydrology (streams/ponds/waterfalls), stacked CavernGrid generator, organic biomes, split miasma/sea-fog fields, zero-alloc Dijkstra flow-field, portal-aware A*
-├── sim/           # Headless deterministic 60 Hz SimulationEngine & 16 systems (time, fog, weather, wildlife, cavern, farming, building, economy, villager, schedule, relationship, pet, combat, wave, onboarding, progression)
-├── persistence/   # Versioned SavePayloadV4 schemas, compressed HH4. seed+delta codec, lossless v1→v2→v3→v4 migrations with auto-terracing, serialized SaveManager
-├── platform/      # Web/IndexedDB adapter, ResizeObserver-cached unified 3D InputManager (mouse/touch/trackpad/keyboard/gamepad), 6-tier Multi-OLED ViewportManager
-├── render/        # Three.js WebGL2 diorama renderer, pmndrs/postprocessing EffectPass, DioramaCamera3D + analytical heightfield picker, 128² GPU field/lightmap DataTextures, terrain/cavern/water/fog/sky shaders, procedural 3D building/character/flora kits, GPU weather VFX, 5-mode minimap
-├── audio/         # Modular procedural Web Audio synth (musicSequencer, sfxSynth, ambientBeds, cavernReverb) with stereo spatial weather, stream proximity & cave occlusion
-├── ui/            # Preact 11 + @preact/signals HUD (TopBar, WeatherDial, DockBar, SideDrawer, Town/Pets/Cabin/Inspector/FieldGuide/Settings panels, TitleOverlay, NewIslandStudio, focusNav), bespoke SVG icons/portraits, layered CSS
-└── app/           # Bootstrap, 60 Hz accumulator GameController, PWA registration & entry point
+├── core/          # Deterministic sfc32 PRNG substreams, 60 Hz fixed clock, layer-aware SpatialHashGrid, typed EventBus, GameCommands, schema validator
+├── content/       # Frozen, schema-validated v5 registries (biomes, caverns, resources, crops, recipes, 33 buildings, 5 terraform tools, 16 moodlets, 6 emergent events, jobs, villagers, pets, 7 wildlife guilds, weathers, enemies, shrines, progression)
+├── world/         # Multi-pass geomorphology & erosion, hydrology, stacked CavernGrid, ChemistryGrid (fire/ash/ice/aroma/fertility), incremental Terraform brush engine, organic biomes, split miasma/sea-fog fields, flow-field & portal-aware A*
+├── sim/           # Headless deterministic 60 Hz SimulationEngine & 21 systems (time, fog, weather, chemistry, wildlife, cavern, farming, building, economy, villager, utilityAi, socialMemory, schedule, relationship, emergentEvent, sandbox, pet, combat, wave, onboarding, progression)
+├── persistence/   # Versioned SavePayloadV5 schemas, compressed HH5./HH5U. seed+delta codec, lossless v1→v2→v3→v4→v5 migrations with auto-terracing, serialized SaveManager
+├── platform/      # Web/IndexedDB adapter, ResizeObserver-cached unified 3D InputManager (mouse/touch/trackpad/keyboard/3D reticle/gamepad), continuous fluid & foldable ViewportManager
+├── render/        # Three.js WebGL2 diorama renderer, pmndrs/postprocessing EffectPass, closed-loop 8-rung AdaptivePerfGovernor, DioramaCamera3D + heightfield picker, GPU field/chemistry/lightmap textures, terrain/cavern/water/fog/sky shaders, procedural 3D kits, GPU weather VFX, 6-mode minimap
+├── audio/         # Procedural Web Audio synth (musicSequencer, sfxSynth, ambientBeds, cavernReverb) + always-available Visual Sound Captions & 8-way Spatial Sound Radar (`captions.ts`)
+├── ui/            # Preact 11 + @preact/signals fluid HUD (TopBar, WeatherDial, DockBar, SideDrawer, Town/Sandbox/Pets/Cabin/Inspector/FieldGuide/Settings panels, SoundCaptionsOverlay, AriaLiveAnnouncer, PwaUpdateBanner, TitleOverlay, NewIslandStudio, useFloatingPopover, useFocusTrap)
+└── app/           # Bootstrap, 60 Hz accumulator GameController, Workbox PWA registration & entry point
 ```
-
-**Runtime stack (`dependencies`):** `three@0.187.0`, `postprocessing@^6.39.6`, `preact@^11.3.0`, `@preact/signals@^2.12.0`, `lucide-preact@^1.96.0`.
 
 ---
 
-## Controls (Revision 4.0)
+## Controls (Revision 5.0)
 
 | Action | Mouse & Keyboard | Touch / Trackpad | Gamepad (4K TV / Deck) |
 | --- | --- | --- | --- |
-| **Interact / Gather / Till / Plant / Spark** | Left Click (drag to paint-tend plots) | Tap (hold-drag to paint-tend) | **A / Cross** (`Enter`) |
+| **Interact / Gather / Till / Plant / Douse / Spark** | Left Click (drag to paint-tend plots) | Tap (hold-drag to paint-tend) | **A / Cross** (`Enter`) |
+| **3D Keyboard World Reticle (Mouseless Play)** | `Alt+W` to toggle, `WASD` / Arrows to step tile-by-tile, `Enter` to act, `Esc` to exit | — | **D-Pad** + **A** |
 | **Pan Camera** | `WASD` / Arrow Keys / Middle-Drag / `Space`+Left-Drag / `Shift`+Right-Drag | 1-Finger Drag (inertial fling) / 2-Finger Trackpad Pan | **Left Stick** |
 | **3D Orbital Yaw (Rotate Camera)** | `Q` / `E`, `[` / `]`, `Shift+A` / `Shift+D`, `Shift+Left` / `Shift+Right`, Right-Drag (`> 8px`) | 2-Finger Twist | **Right Stick X** or **LB / RB** |
 | **Reset Orbit** | `Backspace` / `\` | Compass Reset | **L3** *(with Camera Home)* |
 | **Zoom Camera** | Mouse Wheel / `+` & `-` | 2-Finger Pinch / Trackpad `Ctrl`+Wheel | **Right Stick Y** or **LT / RT** |
 | **Camera Home (+ Reset Orbit)** | `R` / `Home` / `0` | Tap Cabin / Minimap | **L3** |
 | **Surface ↔ Cavern Cutaway Dive** | `V` *(or click any Cave Mouth)* | Top Bar Layer Toggle / Tap Cave Mouth | **LB + RB** *(simultaneous chord)* |
-| **Build Dock / Place / Cancel** | `B` (Right-Click tap / `Esc` to cancel) | Dock Tap | **X / Square** (**B / Circle** cancels) |
-| **Town / Pets / Cabin Drawers** | `T` (Town), `P` (Pets), `C` (Cabin) | Top-Right Rail Buttons | **Y / Triangle** (Town) / **D-Pad** |
-| **UI Focus Navigation** | `Tab` / Click | Tap | **D-Pad** + **A** to confirm |
+| **Build / Sculpt Terraforming / Cancel** | `B` (Build), `L` (Sculpt), Right-Click tap / `Esc` to cancel | Dock Tap | **X / Square** (**B / Circle** cancels) |
+| **Town / Sandbox / Pets / Cabin Drawers** | `T` (Town & Minds), `X` (Sandbox & Events), `P` (Pets), `C` (Cabin) | Top-Right Rail Buttons | **Y / Triangle** (Town) / **D-Pad** |
+| **UI Focus Navigation** | `Tab` / `Shift+Tab`, `Space`/`Enter` on focused HUD controls, `Esc` returns focus | Tap | **D-Pad** + **A** to confirm |
 | **Field Guide / Settings / Minimap** | `G` / `H` / `?` (Guide), `O` / `,` (Settings), `M` (Minimap) | HUD Buttons | **Select** (Minimap) |
-| **Pause / Cycle Speed (`1×/2×/3×`)** | `Space` (tap) / `Pause`, `F` (Speed) | Top Bar Controls | **Start / Menu** (Pause) |
+| **Pause / Cycle Speed (`1×/2×/3×`)** | `Space` (tap when world focused) / `Pause`, `F` (Speed) | Top Bar Controls | **Start / Menu** (Pause) |
 | **Ring Dusk Bell (Start Night Early)** | `N` | Dusk Bell Button | **R3** |
 
 ---
 
-## Development & Verification
+## Development & Verification Scripts
 
 ```bash
 # Install dependencies
 npm install
 
-# Run dev server with HMR
+# Run dev server with HMR (http://127.0.0.1:5173)
 npm run dev
 
-# Strict TypeScript check
+# Strict TypeScript check across src/ and tests/
 npm run typecheck
 
-# Run full Vitest suite (architecture, core/spatial hash, v4 worldgen & caverns, weather/ecology/sim, v1→v4 persistence & terracing, platform/input, render/audio, Preact UI, E2E & balance soak)
+# Full Vitest + fast-check property-fuzz suite (23 files, 159 tests)
 npm test
 
-# Production build (runs tsc --noEmit + Vite bundle) & local preview
+# Permanent real-Chrome WebGL2 Playwright E2E suite (gameplay loop, 12-viewport morph, Axe WCAG 2.2 AA, Pixel 11 Pro /hollow-hearth/ offline PWA)
+npm run test:e2e
+
+# Dedicated Axe WCAG 2.2 AA accessibility suite
+npm run test:a11y
+
+# Production build (tsc --noEmit + Vite + Workbox PWA + 404.html) & local preview
 npm run build
 npm run preview
 ```
 
+For GitHub Pages subpath builds matching `.github/workflows/deploy-pages.yml`:
+
+```bash
+VITE_BASE_PATH=/hollow-hearth/ npm run build
+```
+
 ---
 
-## Design & Audit Documentation
+## Design, Research & Verification Documentation
 
-- **Master Blueprint:** [Rev 4.0 Redesign Blueprint](docs/design/rev4-redesign-blueprint.md)
-- **Live Release QA:** [Rev 4.0 Gate 2 Live Chrome QA Report](docs/audit/rev4-live-qa-report.md)
-- **Pre-Rebuild Audits & Research:**
-  - [Rev 3.0 Code & Operational Health Audit](docs/audit/code-health-audit.md)
-  - [Rev 4.0 Technology & Engine Research](docs/audit/tech-engine-research.md)
-  - [Rev 3.0 Live Visual & UX Audit](docs/audit/visual-ux-audit.md)
+### Revision 5.0 Blueprint, Research & Verification
+- **Rev 5.0 Master Architecture Blueprint:** [Rev 5.0 Systemic Architecture Blueprint](docs/design/rev5-systemic-architecture-blueprint.md)
+- **Rev 5.0 Final Automated QA & Visual Verification Report:** [Rev 5.0 Verification Report](docs/audit/rev5-verification-report.md)
+- **Phase A Live QA Playtest & Accessibility Audit:** [Rev 4.0 Live QA Playtest & Accessibility Audit](docs/audit/rev4-qa-playtest-and-accessibility.md)
+- **Phase A OSS Tech, Adaptive Layout & PWA Architecture Research:** [OSS Tech & Adaptive Architecture Research](docs/audit/oss-tech-and-adaptive-architecture.md)
+
+### Earlier Revision Audits & Blueprints
+- **Rev 4.0 Master Blueprint:** [Rev 4.0 Redesign Blueprint](docs/design/rev4-redesign-blueprint.md)
+- **Rev 4.0 Live Chrome QA:** [Rev 4.0 Gate 2 Live Chrome QA Report](docs/audit/rev4-live-qa-report.md)
+- **Rev 3.0 Code & Operational Health Audit:** [Rev 3.0 Code & Operational Health Audit](docs/audit/code-health-audit.md)
+- **Rev 4.0 Technology & Engine Research:** [Rev 4.0 Technology & Engine Research](docs/audit/tech-engine-research.md)
+- **Rev 3.0 Live Visual & UX Audit:** [Rev 3.0 Live Visual & UX Audit](docs/audit/visual-ux-audit.md)

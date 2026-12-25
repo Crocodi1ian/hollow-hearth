@@ -1,3 +1,9 @@
+export {
+  AdaptivePerfGovernor,
+  getBloomMipLevels,
+  QUALITY_LADDER,
+  type AdaptivePerfGovernorOptions,
+} from './adaptiveGovernor.ts';
 export { DioramaCamera3D, isCompactCameraViewport, isCompactLandscapeViewport } from './camera.ts';
 export { WorldFieldTexture } from './fieldTexture.ts';
 export { TerrainHeightSamplerImpl } from './heightSampler.ts';

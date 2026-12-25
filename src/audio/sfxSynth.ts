@@ -1,11 +1,14 @@
 import type { SimEvent } from '../core/events.ts';
 import type {
   BuildingId,
+  EmergentEventId,
   ObstacleKind,
   PetId,
   Phase,
   RecipeId,
+  ResourceId,
   ShrineId,
+  TerraformToolId,
   WeatherId,
   WildlifeId,
   WorldLayer,
@@ -16,6 +19,11 @@ const PAN_BUCKET_POSITIONS: readonly number[] = [-0.75, -0.5, -0.25, 0, 0.25, 0.
 
 // Ascending ember drop pickup pentatonic chimes
 const DROP_CHIME_NOTES: readonly number[] = [81, 84, 86, 88, 91, 93, 96];
+
+// Rev 5.0 Pentatonic brass wind-chime frequencies (D5, E5, F#5, A5, B5, D6, E6, F#6)
+const WIND_CHIME_FREQS: readonly number[] = [
+  587.33, 659.25, 739.99, 880.0, 987.77, 1174.66, 1318.51, 1479.98,
+];
 
 export type CueRecorder = (tag: string, pan: number, detail?: string) => void;
 
@@ -105,7 +113,9 @@ export class SfxSynth {
   ): void {
     switch (ev.type) {
       case 'tile:changed': {
-        const p = ev.payload as { reason: 'till' | 'water' | 'path' | 'obstacle' | 'building' };
+        const p = ev.payload as {
+          reason: 'till' | 'water' | 'path' | 'obstacle' | 'building' | 'terraform';
+        };
         if (p.reason === 'till') {
           recordCue('tile:till', pan);
           if (canPlayWebAudio) {
@@ -204,6 +214,11 @@ export class SfxSynth {
         if (!canPlayWebAudio) break;
         if (p.defId === 'timber_bridge') {
           this.playBridgeTimberThud(t, pan);
+        } else if (p.defId === 'stone_stepping_ford') {
+          // Flat mossy stone placement + brook splash
+          this.playTone(190, 95, t, 0.11, 0.22, 'triangle', pan);
+          this.playNoiseBurst(t + 0.03, 0.16, 1650, 'bandpass', 0.1, pan);
+          this.playTone(520, 680, t + 0.06, 0.12, 0.085, 'sine', pan);
         } else {
           this.playTone(180, 92, t, 0.09, 0.22, 'triangle', pan);
           this.playTone(261.6, 261.6, t + 0.03, 0.14, 0.12, 'triangle', pan);
@@ -213,6 +228,17 @@ export class SfxSynth {
             this.playWitchstoneChime(t + 0.08, pan, 0.72);
           } else if (p.defId === 'weathervane_windmill') {
             this.playNoiseBurst(t + 0.06, 0.12, 1350, 'bandpass', 0.08, pan);
+          } else if (p.defId === 'hearth_bonfire') {
+            this.playNoiseBurst(t + 0.05, 0.24, 520, 'lowpass', 0.16, pan);
+            this.playNoiseBurst(t + 0.09, 0.11, 2300, 'bandpass', 0.07, pan);
+          } else if (p.defId === 'wind_chime_post') {
+            this.playWindChime(t + 0.08, pan, 0.55, 2);
+          } else if (p.defId === 'autumn_birdhouse') {
+            this.playTone(1760, 2349.32, t + 0.1, 0.075, 0.065, 'sine', pan);
+            this.playTone(2093, 1760, t + 0.19, 0.085, 0.055, 'sine', pan);
+          } else if (p.defId === 'wishing_lantern_arch') {
+            this.playTone(587.33, 880, t + 0.08, 0.2, 0.09, 'sine', pan);
+            this.playTone(1174.66, 1318.51, t + 0.15, 0.26, 0.075, 'triangle', pan);
           }
         }
         break;
@@ -644,6 +670,120 @@ export class SfxSynth {
           this.playTone(880, 880, t + 0.075, 0.26, 0.11, 'triangle', 0);
         }
         break;
+
+      // === Rev 5.0 Systemic Chemistry, Sandbox, Wildlife Taming, Wishes & Emergent Events ===
+      case 'chemistry:windChime': {
+        const p = ev.payload as { windSpeed: number; pitchIdx: number };
+        const ws = clampNum(Number.isFinite(p.windSpeed) ? p.windSpeed : 0.35, 0.05, 1.2);
+        recordCue('chemistry:windChime', pan, `wind:${ws.toFixed(2)}:p${p.pitchIdx}`);
+        if (canPlayWebAudio) {
+          this.playWindChime(t, pan, ws, p.pitchIdx);
+        }
+        break;
+      }
+
+      case 'chemistry:iceChanged': {
+        const p = ev.payload as { frozen: boolean };
+        recordCue(p.frozen ? 'chemistry:iceFrozen' : 'chemistry:iceMelted', pan);
+        if (canPlayWebAudio) {
+          this.playIceChanged(t, pan, p.frozen);
+        }
+        break;
+      }
+
+      case 'chemistry:fireIgnited': {
+        const p = ev.payload as { cause: 'lightning' | 'gale_spark' | 'test' };
+        recordCue('chemistry:fireIgnited', pan, p.cause);
+        if (canPlayWebAudio) {
+          this.playBrushfireWhoosh(t, pan, p.cause);
+        }
+        break;
+      }
+
+      case 'chemistry:fireExtinguished': {
+        const p = ev.payload as {
+          by: 'rain' | 'stream' | 'pip' | 'villager' | 'player' | 'burnout';
+        };
+        recordCue('chemistry:fireExtinguished', pan, p.by);
+        if (canPlayWebAudio) {
+          this.playFireExtinguished(t, pan, p.by);
+        }
+        break;
+      }
+
+      case 'chemistry:volunteerSprouted': {
+        const p = ev.payload as { kind: string };
+        recordCue('chemistry:volunteerSprouted', pan, p.kind);
+        if (canPlayWebAudio) {
+          this.playVolunteerSprout(t, pan);
+        }
+        break;
+      }
+
+      case 'sandbox:terraformed': {
+        const p = ev.payload as { tool: TerraformToolId; waterChanged: boolean };
+        recordCue('sandbox:terraformed', pan, p.tool);
+        if (canPlayWebAudio) {
+          this.playTerraformSculpt(t, pan, p.tool, p.waterChanged);
+        }
+        break;
+      }
+
+      case 'wildlife:befriended': {
+        const p = ev.payload as { wildlifeId: WildlifeId; trust: number };
+        recordCue('wildlife:befriended', pan, p.wildlifeId);
+        if (canPlayWebAudio) {
+          this.playWildlifeBefriended(p.wildlifeId, t, pan);
+        }
+        break;
+      }
+
+      case 'wildlife:trinketDropped': {
+        const p = ev.payload as { wildlifeId: WildlifeId; resourceId: ResourceId };
+        recordCue('wildlife:trinketDropped', pan, `${p.wildlifeId}:${p.resourceId}`);
+        if (canPlayWebAudio) {
+          this.playTrinketChime(t, pan, p.resourceId === 'witchstone');
+        }
+        break;
+      }
+
+      case 'villager:wishFulfilled': {
+        const p = ev.payload as { wishId: string };
+        recordCue('villager:wishFulfilled', pan, p.wishId);
+        if (canPlayWebAudio) {
+          this.playVillagerWishFulfilled(t, pan);
+        }
+        break;
+      }
+
+      case 'villager:rumorShared': {
+        const p = ev.payload as { kind: string };
+        recordCue('villager:rumorShared', pan, p.kind);
+        if (canPlayWebAudio) {
+          this.playTone(523.25, 659.25, t, 0.08, 0.065, 'sine', pan);
+          this.playTone(783.99, 880.0, t + 0.06, 0.11, 0.055, 'triangle', pan);
+        }
+        break;
+      }
+
+      case 'event:started': {
+        const p = ev.payload as { eventId: EmergentEventId };
+        recordCue('event:started', pan, p.eventId);
+        if (canPlayWebAudio) {
+          this.playEmergentEventFanfare(p.eventId, t, pan);
+        }
+        break;
+      }
+
+      case 'event:ended': {
+        const p = ev.payload as { eventId: EmergentEventId };
+        recordCue('event:ended', 0, p.eventId);
+        if (canPlayWebAudio && p.eventId === 'bonfire_music_night') {
+          this.playTone(587.33, 587.33, t, 0.35, 0.07, 'sine', 0);
+          this.playTone(440.0, 440.0, t + 0.12, 0.45, 0.06, 'triangle', 0);
+        }
+        break;
+      }
     }
   }
 
@@ -818,7 +958,288 @@ export class SfxSynth {
         this.playTone(1680, 2320, t + 0.015, 0.04, 0.065, 'sine', pan);
         this.playTone(1960, 1520, t + 0.065, 0.05, 0.055, 'sine', pan);
         break;
+      case 'wild_fox':
+        this.playWildFoxYip(t, pan, false);
+        break;
     }
+  }
+
+  /**
+   * Rev 5.0 Pentatonic Brass Wind Chimes:
+   * Resonant metallic harmonic tube clusters whose pitch register, shimmer, and strike rate
+   * respond organically to live `weather.windSpeed`.
+   */
+  public playWindChime(t: number, pan: number, windSpeed: number, pitchIdx: number): void {
+    const ws = clampNum(Number.isFinite(windSpeed) ? windSpeed : 0.35, 0.05, 1.2);
+    const windShift = ws >= 0.72 ? 2 : ws >= 0.42 ? 1 : 0;
+    const baseIdx =
+      ((Math.abs(Math.floor(Number.isFinite(pitchIdx) ? pitchIdx : 0)) + windShift) %
+        WIND_CHIME_FREQS.length);
+    const clusterCount = ws >= 0.72 ? 3 : ws >= 0.36 ? 2 : 1;
+    const spacing = clampNum(0.16 - ws * 0.095, 0.052, 0.16);
+    const loudness = clampNum(0.055 + ws * 0.075, 0.045, 0.135);
+    const decayDur = 0.56 + ws * 0.28;
+
+    for (let i = 0; i < clusterCount; i++) {
+      const noteIdx = (baseIdx + i * 2) % WIND_CHIME_FREQS.length;
+      const baseFreq = WIND_CHIME_FREQS[noteIdx] * (1 + clampNum(ws - 0.5, -0.15, 0.3) * 0.035);
+      const start = t + i * spacing;
+      const notePan = clampNum(pan + (i - (clusterCount - 1) * 0.5) * 0.1, -0.75, 0.75);
+
+      // Cylindrical brass tube fundamental
+      this.playTone(baseFreq, baseFreq * 1.001, start, decayDur, loudness, 'sine', notePan);
+      // Characteristic tubular brass 2nd partial (~2.756x)
+      this.playTone(
+        baseFreq * 2.756,
+        baseFreq * 2.75,
+        start,
+        decayDur * 0.44,
+        loudness * 0.34,
+        'sine',
+        notePan,
+      );
+      // Soft metallic striker glint
+      this.playTone(
+        Math.min(7200, baseFreq * 4.02),
+        Math.min(7000, baseFreq * 3.98),
+        start,
+        0.075,
+        loudness * 0.16,
+        'triangle',
+        notePan,
+      );
+    }
+  }
+
+  /**
+   * Rev 5.0 Frozen Ice Chime / Crunch:
+   * - `frozen = true`: Crystalline lattice frost ring + glassy freeze crackle
+   * - `frozen = false`: Brittle ice fracture crunch + soft freshwater thaw plop
+   */
+  public playIceChanged(t: number, pan: number, frozen: boolean): void {
+    if (frozen) {
+      this.playNoiseBurst(t, 0.085, 3400, 'bandpass', 0.085, pan);
+      this.playTone(1318.51, 1324.0, t, 0.28, 0.095, 'sine', pan);
+      this.playTone(1760.0, 1766.0, t + 0.045, 0.34, 0.085, 'sine', pan);
+      this.playTone(2637.02, 2630.0, t + 0.095, 0.38, 0.065, 'triangle', pan);
+    } else {
+      this.playNoiseBurst(t, 0.11, 1650, 'bandpass', 0.11, pan);
+      this.playTone(1567.98, 987.77, t, 0.12, 0.09, 'triangle', pan);
+      this.playTone(420.0, 680.0, t + 0.075, 0.1, 0.085, 'sine', pan);
+    }
+  }
+
+  /**
+   * Rev 5.0 Brushfire Ignition Whoosh:
+   * Sweeping combustion intake whoosh + low flame body thump + high ember crackle snaps.
+   */
+  public playBrushfireWhoosh(t: number, pan: number, cause: string): void {
+    const ctx = this.ctx;
+    const dest = this.getDestination(pan);
+    const dur = 0.34;
+
+    const src = ctx.createBufferSource();
+    src.buffer = this.pinkNoise;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(190, t);
+    filter.frequency.exponentialRampToValueAtTime(920, t + 0.11);
+    filter.frequency.exponentialRampToValueAtTime(260, t + dur);
+    filter.Q.value = 1.25;
+
+    const env = ctx.createGain();
+    env.gain.setValueAtTime(0.0001, t);
+    env.gain.linearRampToValueAtTime(0.22, t + 0.06);
+    env.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+
+    src.connect(filter);
+    filter.connect(env);
+    env.connect(dest);
+    src.start(t, this.rng.next() * 0.7);
+    src.stop(t + dur + 0.03);
+
+    // Warm flame puff body + crisp ember crackle sparks
+    this.playTone(145, 62, t, 0.16, 0.18, 'sine', pan);
+    this.playNoiseBurst(t + 0.05, 0.045, 2600, 'highpass', 0.085, pan);
+    this.playNoiseBurst(t + 0.13, 0.035, 3200, 'highpass', 0.065, pan);
+    if (cause === 'lightning') {
+      this.playNoiseBurst(t, 0.05, 4200, 'highpass', 0.11, pan);
+    }
+  }
+
+  /**
+   * Rev 5.0 Bucket Water Splash & Steam Sizzle (`chemistry:fireExtinguished`):
+   * Rounded water bucket splash + hot-ember highpass steam hiss + subtle relief chord.
+   */
+  public playFireExtinguished(t: number, pan: number, by: string): void {
+    if (by === 'burnout') {
+      this.playNoiseBurst(t, 0.18, 1350, 'bandpass', 0.055, pan);
+      return;
+    }
+
+    // Bucket splash body
+    this.playNoiseBurst(t, 0.17, 1250, 'bandpass', 0.15, pan);
+    this.playTone(340, 620, t + 0.01, 0.075, 0.12, 'sine', pan);
+    this.playTone(580, 290, t + 0.08, 0.09, 0.095, 'sine', pan);
+    // Hot ember steam sizzle tail
+    this.playNoiseBurst(t + 0.045, 0.28, 2500, 'highpass', 0.115, pan);
+
+    if (by === 'player' || by === 'villager' || by === 'pip') {
+      this.playTone(587.33, 587.33, t + 0.12, 0.22, 0.085, 'sine', pan);
+      this.playTone(880.0, 880.0, t + 0.17, 0.26, 0.08, 'triangle', pan);
+    }
+  }
+
+  /**
+   * Rev 5.0 Wild Autumn Red Fox Yip (playful double yip-chirp).
+   */
+  public playWildFoxYip(t: number, pan: number, friendly: boolean): void {
+    if (friendly) {
+      this.playTone(580, 1140, t, 0.085, 0.125, 'sine', pan);
+      this.playTone(740, 1280, t + 0.105, 0.09, 0.12, 'triangle', pan);
+      this.playTone(1240, 860, t + 0.19, 0.08, 0.085, 'sine', pan);
+      this.playTone(1046.5, 1046.5, t + 0.25, 0.22, 0.085, 'sine', pan);
+      this.playTone(1318.51, 1318.51, t + 0.31, 0.26, 0.085, 'triangle', pan);
+    } else {
+      this.playTone(640, 1080, t, 0.075, 0.105, 'sine', pan);
+      this.playTone(980, 540, t + 0.075, 0.075, 0.08, 'triangle', pan);
+      this.playNoiseBurst(t + 0.03, 0.09, 1500, 'bandpass', 0.06, pan);
+    }
+  }
+
+  /**
+   * Rev 5.0 Wildlife Befriended voice + cozy friendship shimmer.
+   */
+  public playWildlifeBefriended(wildlifeId: WildlifeId, t: number, pan: number): void {
+    if (wildlifeId === 'wild_fox') {
+      this.playWildFoxYip(t, pan, true);
+      return;
+    }
+    this.playWildlifeCue(wildlifeId, t, pan);
+    this.playTone(880.0, 880.0, t + 0.16, 0.22, 0.09, 'sine', pan);
+    this.playTone(1174.66, 1174.66, t + 0.22, 0.26, 0.095, 'triangle', pan);
+  }
+
+  /**
+   * Rev 5.0 Shiny Crow Trinket Chime (`wildlife:trinketDropped`):
+   * Sparkling cascading metallic/jewel trinket drop chime (+ Witchstone prism shimmer).
+   */
+  public playTrinketChime(t: number, pan: number, isWitchstone: boolean): void {
+    const notes = [1318.51, 1760.0, 2093.0, 2637.02];
+    notes.forEach((f, idx) => {
+      this.playTone(
+        f,
+        f * 1.004,
+        t + idx * 0.045,
+        0.24,
+        0.095 - idx * 0.012,
+        idx % 2 === 0 ? 'sine' : 'triangle',
+        pan,
+      );
+    });
+    if (isWitchstone) {
+      this.playWitchstoneChime(t + 0.1, pan, 0.8);
+    }
+  }
+
+  /**
+   * Rev 5.0 Villager Wish Joyful Chime (`villager:wishFulfilled`):
+   * Radiant celebratory storybook harp/celesta arpeggio in Dmaj9.
+   */
+  public playVillagerWishFulfilled(t: number, pan: number): void {
+    this.playTone(293.66, 293.66, t, 0.55, 0.12, 'triangle', pan);
+    const arpeggio = [587.33, 739.99, 880.0, 1108.73, 1174.66, 1479.98];
+    arpeggio.forEach((f, idx) => {
+      this.playTone(
+        f,
+        f * 1.003,
+        t + idx * 0.058,
+        0.44,
+        idx === arpeggio.length - 1 ? 0.13 : 0.105,
+        idx % 2 === 0 ? 'sine' : 'triangle',
+        clampNum(pan + (idx - 2.5) * 0.08, -0.75, 0.75),
+      );
+    });
+  }
+
+  /**
+   * Rev 5.0 Soft Earthen Terraform Sculpt (`sandbox:terraformed`):
+   * Tactile *Tiny Glade*-style earthy thump/brush tailored per landscaping tool.
+   */
+  public playTerraformSculpt(
+    t: number,
+    pan: number,
+    tool: TerraformToolId,
+    waterChanged: boolean,
+  ): void {
+    if (tool === 'sculpt_water' || waterChanged) {
+      this.playTone(155, 88, t, 0.11, 0.17, 'sine', pan);
+      this.playNoiseBurst(t + 0.02, 0.2, 1150, 'bandpass', 0.12, pan);
+      this.playTone(440, 660, t + 0.06, 0.09, 0.09, 'sine', pan);
+      this.playTone(660, 880, t + 0.12, 0.11, 0.085, 'sine', pan);
+      return;
+    }
+
+    switch (tool) {
+      case 'raise_hill':
+        this.playTone(95, 168, t, 0.13, 0.2, 'sine', pan);
+        this.playNoiseBurst(t + 0.01, 0.14, 380, 'lowpass', 0.13, pan);
+        break;
+      case 'lower_basin':
+        this.playTone(175, 82, t, 0.13, 0.19, 'sine', pan);
+        this.playNoiseBurst(t + 0.01, 0.13, 490, 'bandpass', 0.12, pan);
+        break;
+      case 'soften_terrace':
+        this.playTone(270, 195, t, 0.095, 0.14, 'triangle', pan);
+        this.playNoiseBurst(t, 0.14, 620, 'bandpass', 0.1, pan);
+        break;
+      case 'plant_grove':
+        this.playTone(145, 92, t, 0.08, 0.15, 'sine', pan);
+        this.playNoiseBurst(t + 0.015, 0.16, 1520, 'bandpass', 0.1, pan);
+        this.playTone(659.25, 880.0, t + 0.07, 0.15, 0.075, 'sine', pan);
+        break;
+    }
+  }
+
+  /**
+   * Rev 5.0 Spontaneous Emergent Event opening flourish (including warm acoustic bonfire strum).
+   */
+  public playEmergentEventFanfare(eventId: EmergentEventId, t: number, pan: number): void {
+    switch (eventId) {
+      case 'bonfire_music_night': {
+        // Warm acoustic guitar/hearth strum chord (D3, A3, D4, F#4, A4) + cozy wood crackle
+        const strum = [146.83, 220.0, 293.66, 369.99, 440.0];
+        strum.forEach((f, idx) => {
+          this.playTone(f, f * 0.998, t + idx * 0.022, 0.62, 0.095, 'triangle', pan);
+        });
+        this.playNoiseBurst(t + 0.04, 0.14, 2100, 'bandpass', 0.06, pan);
+        break;
+      }
+      case 'frozen_river_lantern_walk':
+        [1046.5, 1318.51, 1567.98, 2093.0].forEach((f, idx) => {
+          this.playTone(f, f, t + idx * 0.065, 0.42, 0.085, 'sine', pan);
+        });
+        break;
+      case 'wandering_peddler':
+        this.playTone(784.0, 782.0, t, 0.45, 0.11, 'sine', pan);
+        this.playTone(1174.66, 1172.0, t + 0.14, 0.48, 0.095, 'triangle', pan);
+        break;
+      case 'firefly_migration':
+        [880, 1174.66, 1318.51, 1760].forEach((f, idx) => {
+          this.playTone(f, f * 1.01, t + idx * 0.055, 0.32, 0.075, 'sine', pan);
+        });
+        break;
+      default:
+        this.playTone(440.0, 440.0, t, 0.3, 0.1, 'triangle', pan);
+        this.playTone(659.25, 659.25, t + 0.09, 0.38, 0.1, 'sine', pan);
+        break;
+    }
+  }
+
+  private playVolunteerSprout(t: number, pan: number): void {
+    this.playTone(783.99, 1046.5, t, 0.15, 0.055, 'sine', pan);
+    this.playTone(1174.66, 1318.51, t + 0.05, 0.18, 0.045, 'triangle', pan);
   }
 
   public playWeatherChangedCue(next: WeatherId, t: number): void {

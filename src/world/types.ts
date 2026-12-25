@@ -1,13 +1,33 @@
 import type { ContentRegistries } from '../content/registry.ts';
 import type {
+  ActionReason,
   BiomeId,
   CavernBiomeId,
   EntityId,
+  GrovePlantKind,
   ObstacleKind,
   ShrineId,
+  TerraformToolId,
   TileCoord,
   WorldLayer,
 } from '../core/types.ts';
+import {
+  allocateChemistryGrid,
+  ICE_FREEZE_THRESHOLD,
+  ICE_MELT_THRESHOLD,
+  MAX_ACTIVE_FIRES,
+  TILE_FLAG_FROZEN_ICE,
+  type ChemistryGrid,
+} from './chemistryGrid.ts';
+
+export {
+  allocateChemistryGrid,
+  ICE_FREEZE_THRESHOLD,
+  ICE_MELT_THRESHOLD,
+  MAX_ACTIVE_FIRES,
+  TILE_FLAG_FROZEN_ICE,
+};
+export type { ChemistryGrid };
 
 export const CHUNK_SIZE = 16 as const;
 export const DIRTY_TERRAIN = 1 << 0;
@@ -74,7 +94,7 @@ export interface WorldConfig {
   readonly seed: string;
   readonly width: number;
   readonly height: number;
-  readonly generatorVersion: 3 | 4;
+  readonly generatorVersion: 3 | 4 | 5;
 }
 
 export interface CavePortal {
@@ -158,7 +178,7 @@ export interface WorldGrid {
   readonly windGridX: Float32Array;
   readonly windGridZ: Float32Array;
 
-  // Dynamic Fog & Navigation SoA
+  // Dynamic Fog, Navigation & Live Terraform Sync SoA
   readonly islandMiasma: Float32Array;
   readonly seaFogCurr: Float32Array;
   readonly seaFogNext: Float32Array;
@@ -166,10 +186,23 @@ export interface WorldGrid {
   readonly moveCost: Uint8Array;
   readonly chunkDirty: Uint8Array;
   navVersion: number;
+  terrainVersion: number;
+  waterVersion: number;
   miasmaVersion: number;
   seaFogVersion: number;
   /** Compatibility aggregate of miasmaVersion + seaFogVersion; prefer miasmaVersion / seaFogVersion directly. */
   fogVersion: number;
+}
+
+export interface TerraformBrushResult {
+  readonly ok: boolean;
+  readonly reason: ActionReason;
+  readonly changedTiles: number;
+  readonly waterChanged: boolean;
+  readonly minTx: number;
+  readonly maxTx: number;
+  readonly minTy: number;
+  readonly maxTy: number;
 }
 
 export interface WardEmitter {
@@ -231,6 +264,7 @@ export interface IWorldState {
   readonly config: WorldConfig;
   readonly grid: WorldGrid;
   readonly cavern: CavernGrid;
+  readonly chemistry: ChemistryGrid;
   readonly portals: readonly CavePortal[];
   readonly waterfalls: readonly WaterfallAnchor[];
   readonly cabinAnchor: TileCoord;
@@ -241,7 +275,7 @@ export interface IWorldState {
   readonly totalLandTiles: number;
   reclaimedLandTiles: number;
 
-  // Tile, Height & Chunk ops
+  // Tile, Height, Terraform & Chunk ops
   inBounds(tx: number, ty: number): boolean;
   tileIndex(tx: number, ty: number): number;
   isWalkableTerrain(tx: number, ty: number): boolean;
@@ -253,6 +287,12 @@ export interface IWorldState {
   recomputePathWallMaskAround(tx: number, ty: number): void;
   updateMoveCostAt(tx: number, ty: number, cost: number): void;
   updateMoveCostOnLayer(tx: number, ty: number, layer: WorldLayer, cost: number): void;
+  applyTerraformBrush?(
+    tool: TerraformToolId,
+    tx: number,
+    ty: number,
+    groveKind?: GrovePlantKind,
+  ): TerraformBrushResult;
 
   // Fog ops
   stampWardField(emitters: readonly WardEmitter[]): void;
@@ -336,6 +376,8 @@ export function allocateWorldGrid(width: number, height: number): WorldGrid {
     moveCost: new Uint8Array(size),
     chunkDirty: new Uint8Array(chunksX * chunksY),
     navVersion: 1,
+    terrainVersion: 1,
+    waterVersion: 1,
     miasmaVersion: 1,
     seaFogVersion: 1,
     get fogVersion(): number {

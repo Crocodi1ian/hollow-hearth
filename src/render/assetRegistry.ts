@@ -6,11 +6,13 @@ import type {
   ObstacleKind,
   ShrineId,
   WildlifeId,
+  WildlifeOfferingResourceId,
 } from '../core/types.ts';
 import {
   buildBuildingGeometry,
   buildCropGeometry,
   buildShrineGeometry,
+  buildWildlifeOfferingGeometry,
 } from './meshes/buildingKits.ts';
 import { buildWildlifeGeometry } from './meshes/characters.ts';
 import { buildObstacleGeometry } from './meshes/flora.ts';
@@ -118,6 +120,19 @@ export class AssetRegistry3D implements IWorldAssetKit {
     let geo = this.proceduralCache.get(exactKey);
     if (!geo) {
       geo = buildWildlifeGeometry(kind);
+      this.proceduralCache.set(exactKey, geo);
+    }
+    return geo;
+  }
+
+  getOfferingGeometry(resourceId: WildlifeOfferingResourceId): THREE.BufferGeometry {
+    const exactKey = `offering:${resourceId}`;
+    const override = this.glbOverrides.get(exactKey);
+    if (override) return override;
+
+    let geo = this.proceduralCache.get(exactKey);
+    if (!geo) {
+      geo = buildWildlifeOfferingGeometry(resourceId);
       this.proceduralCache.set(exactKey, geo);
     }
     return geo;

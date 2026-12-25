@@ -22,6 +22,7 @@ import {
 } from '../../world/types.ts';
 import type { CropEntity, SimState } from '../types.ts';
 import { creditResources, getPetScaledValue, hasVillagerPerk } from './economySystem.ts';
+import { isCropFireflyPollinated } from './chemistrySystem.ts';
 import { markOnboardingFlag } from './onboardingSystem.ts';
 import { advanceCozyFavor } from './relationshipSystem.ts';
 
@@ -463,12 +464,18 @@ function harvestCropEntity(
   const def = content.crops.get(crop.cropId);
   const idx = state.world.tileIndex(crop.tx, crop.ty);
 
-  // Watered crops reliably trigger 2x harvest; unwatered crops scale with Coziness & Pippa's 3-Heart perk
-  let doubled = crop.wateredBonus;
+  // Watered crops reliably trigger 2x harvest; unwatered crops scale with Coziness, Pippa's perk, & Firefly pollination
+  const fireflyMigration = crop.layer === 0 && state.activeEvent?.id === 'firefly_migration';
+  const fireflyPollinated =
+    crop.layer === 0 && (fireflyMigration || isCropFireflyPollinated(state, crop.tx, crop.ty));
+  let doubled = crop.wateredBonus || fireflyMigration;
   if (!doubled) {
     let chance = state.cozinessStars * 0.08;
     if (hasVillagerPerk(state, content, 'bountiful_vines')) {
       chance += 0.15;
+    }
+    if (fireflyPollinated) {
+      chance += 0.25;
     }
     if (chance > 0) {
       doubled = state.rngSim.chance(Math.min(0.95, chance));
@@ -715,12 +722,14 @@ export function buySeed(
   }
 
   const qty = Math.max(1, Math.floor(count || 1));
-  const totalCost = def.seedCostEmbers * qty;
-  if (state.wallet.embers < totalCost) {
-    return { ok: false, reason: 'insufficient_resources' };
+  if (!state.sandboxRules.creativeFreeBuild) {
+    const totalCost = def.seedCostEmbers * qty;
+    if (state.wallet.embers < totalCost) {
+      return { ok: false, reason: 'insufficient_resources' };
+    }
+    state.wallet.embers -= totalCost;
   }
 
-  state.wallet.embers -= totalCost;
   state.seeds[cropId] += qty;
   state.uiRevision++;
   return { ok: true, reason: 'ok' };
@@ -772,6 +781,8 @@ export function stepFarmingDaily(
       frostWarmers.push({ x: cx, y: cy, rSq: r * r });
     } else if (b.defId === 'cabin_hearth') {
       frostWarmers.push({ x: cx, y: cy, rSq: 121 });
+    } else if (b.defId === 'hearth_bonfire') {
+      frostWarmers.push({ x: cx, y: cy, rSq: 49 });
     }
   }
 
@@ -819,20 +830,38 @@ export function stepFarmingDaily(
         }
       }
 
-      // Moonlit Frost highland chill (-15% growth above 5.0m unless warmed or Frostleaf Mint)
+      // Rev 5.0 Systemic Chemistry: Ash-Enriched Soil (+40%), Alluvial/Deer Fertility & Firefly Pollination (+25% / +30%)
+      const chem = state.chemistry;
+      const ashVal = chem.ash[idx];
+      if (ashVal > 0.05) {
+        growthMult *= 1 + 0.4 * Math.min(1, ashVal);
+      }
+      const nonAshExtraFert = Math.max(0, chem.fertility[idx] - 0.75 - ashVal * 0.4);
+      if (nonAshExtraFert > 0.02) {
+        growthMult *= 1 + nonAshExtraFert * 0.5;
+      }
+      if (state.activeEvent?.id === 'firefly_migration') {
+        growthMult *= 1.3;
+      } else if (isCropFireflyPollinated(state, crop.tx, crop.ty)) {
+        growthMult *= 1.25;
+      }
+
+      // Moonlit Frost highland chill (-15% growth above 5.0m unless warmed by heat/hearth or Frostleaf Mint)
       if (
         isMoonlitFrost &&
         !globalFrostWard &&
         crop.cropId !== 'frostleaf_mint' &&
         state.world.grid.elevation[idx] > HIGHLAND_FROST_CHILL_ELEV
       ) {
-        let warmed = false;
-        for (const w of frostWarmers) {
-          const dx = crop.tx + 0.5 - w.x;
-          const dy = crop.ty + 0.5 - w.y;
-          if (dx * dx + dy * dy <= w.rSq) {
-            warmed = true;
-            break;
+        let warmed = chem.heat[idx] >= 0.2;
+        if (!warmed) {
+          for (const w of frostWarmers) {
+            const dx = crop.tx + 0.5 - w.x;
+            const dy = crop.ty + 0.5 - w.y;
+            if (dx * dx + dy * dy <= w.rSq) {
+              warmed = true;
+              break;
+            }
           }
         }
         if (!warmed) {

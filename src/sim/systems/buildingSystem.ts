@@ -17,6 +17,7 @@ import {
   MOVE_COST_ROUGH,
   MOVE_COST_WALL_BREACH,
   TerrainId,
+  TILE_FLAG_FROZEN_ICE,
   TILE_FLAG_PATH,
   TILE_FLAG_TILLED,
 } from '../../world/types.ts';
@@ -215,7 +216,8 @@ export function placeBuilding(
   if (!def.allowBothLayers && def.layer !== layer) {
     return { ok: false, reason: 'wrong_layer' };
   }
-  if (def.unlockTier > state.reclamationTier) {
+  const freeBuild = state.sandboxRules.creativeFreeBuild;
+  if (!freeBuild && def.unlockTier > state.reclamationTier) {
     return { ok: false, reason: 'tier_locked' };
   }
 
@@ -299,9 +301,11 @@ export function placeBuilding(
     }
   }
 
-  const effectiveCost = applyTimberBuildDiscount(state, content, def.cost);
-  if (!spendResources(state.wallet, effectiveCost)) {
-    return { ok: false, reason: 'insufficient_resources' };
+  if (!freeBuild) {
+    const effectiveCost = applyTimberBuildDiscount(state, content, def.cost);
+    if (!spendResources(state.wallet, effectiveCost)) {
+      return { ok: false, reason: 'insufficient_resources' };
+    }
   }
 
   // Cobblestone Path: writes TILE_FLAG_PATH + moveCost=1 WITHOUT occupying buildingAt[]
@@ -347,10 +351,16 @@ export function placeBuilding(
 
   const id = state.nextEntityId++;
   const instantBuild =
+    freeBuild ||
     def.unlockTier === 0 ||
     def.isFogAnchor ||
     def.isBridge ||
-    defId === 'cavern_lantern';
+    defId === 'cavern_lantern' ||
+    defId === 'hearth_bonfire' ||
+    defId === 'wind_chime_post' ||
+    defId === 'autumn_birdhouse' ||
+    defId === 'wishing_lantern_arch' ||
+    defId === 'stone_stepping_ford';
   const overbright =
     def.isFogAnchor &&
     def.overbrightBonus > 0 &&
@@ -436,9 +446,17 @@ export function placeBuilding(
   if (layer === 1 && (defId === 'cavern_lantern' || def.fogPushRadius > 0)) {
     recomputeCavernLightField(state, content);
     state.lightsDirty = true;
-  } else if (def.fogPushRadius > 0 || def.isFogAnchor) {
+  } else if (
+    def.fogPushRadius > 0 ||
+    def.isFogAnchor ||
+    defId === 'hearth_bonfire' ||
+    defId === 'wishing_lantern_arch'
+  ) {
     state.wardFieldDirty = true;
     state.lightsDirty = true;
+  }
+  if (defId === 'autumn_birdhouse') {
+    state.wildlifeTrust.island_crow = Math.min(100, state.wildlifeTrust.island_crow + 6);
   }
   state.uiRevision++;
 
@@ -483,9 +501,11 @@ export function upgradeBuilding(
     return { ok: false, reason: 'max_level' };
   }
 
-  const effectiveCost = applyTimberBuildDiscount(state, content, def.upgradeCost);
-  if (!spendResources(state.wallet, effectiveCost)) {
-    return { ok: false, reason: 'insufficient_resources' };
+  if (!state.sandboxRules.creativeFreeBuild) {
+    const effectiveCost = applyTimberBuildDiscount(state, content, def.upgradeCost);
+    if (!spendResources(state.wallet, effectiveCost)) {
+      return { ok: false, reason: 'insufficient_resources' };
+    }
   }
 
   const wasRuined = b.ruined;
@@ -698,11 +718,14 @@ export function salvageBuilding(
         if (grid.buildingAt[idx] === b.id) {
           grid.buildingAt[idx] = 0;
         }
-        const baseCost = getBaseTerrainMoveCost(
-          grid.terrainId[idx],
-          grid.tileFlags[idx],
-          grid.waterDepth[idx],
-        );
+        const frozenIce = (state.chemistry.iceMask[idx] & TILE_FLAG_FROZEN_ICE) !== 0;
+        const baseCost = frozenIce
+          ? MOVE_COST_NORMAL
+          : getBaseTerrainMoveCost(
+              grid.terrainId[idx],
+              grid.tileFlags[idx],
+              grid.waterDepth[idx],
+            );
         state.world.updateMoveCostOnLayer(px, py, 0, baseCost);
         state.world.markChunkDirty(px, py, DIRTY_TERRAIN | DIRTY_NAV);
         if (def.isWall) {

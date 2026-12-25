@@ -2,7 +2,9 @@ import type { ContentRegistries } from '../content/registry.ts';
 import { SeededRng } from '../core/prng.ts';
 import {
   CROP_IDS,
+  DEFAULT_SANDBOX_RULES,
   RESOURCE_IDS,
+  WILDLIFE_IDS,
   type BuildingId,
   type CropId,
   type EntityId,
@@ -11,6 +13,8 @@ import {
   type ResourceCost,
   type ShrineId,
   type TileCoord,
+  type UtilityActionId,
+  type WildlifeId,
 } from '../core/types.ts';
 import {
   createDefaultWeatherState,
@@ -23,6 +27,7 @@ import {
 } from '../sim/state.ts';
 import type {
   BuildingEntity,
+  CozyFavor,
   CropEntity,
   DropEntity,
   EnemyEntity,
@@ -32,8 +37,12 @@ import type {
   ShrineEntity,
   SimState,
   VillagerEntity,
+  VillagerNeeds,
+  VillagerWish,
+  WildlifeEntity,
 } from '../sim/types.ts';
 import {
+  allocateChemistryGrid,
   CAVERN_BIOME_INDEX_TO_ID,
   DIRTY_CAVERN,
   DIRTY_FOG,
@@ -55,11 +64,13 @@ import {
   TILE_FLAG_TILLED,
   TILE_FLAG_WATERED,
   TILE_FLAG_WATERED_BONUS,
+  type ChemistryGrid,
   type IWorldState,
   type WorldGeneratorFn,
   type WorldStateFactoryFn,
 } from '../world/types.ts';
 import {
+  decodeQuantizedRle,
   decodeReclaimedRle,
   LEGACY_V1_COLS,
   LEGACY_V1_OFFSET_COL,
@@ -73,6 +84,7 @@ import {
   validateLegacyV1State,
   validateLegacyV2State,
   validateSavePayloadV3,
+  validateSavePayloadV4,
   type LegacyCropType,
   type LegacyLandmarkType,
   type LegacyNightModifier,
@@ -84,8 +96,10 @@ import {
   type LegacyV2State,
   type LegacyV2Tile,
   type SavePayloadV3,
+  type SavePayloadV4,
 } from './schema.ts';
 import {
+  applySurfaceTerrainOverrides,
   applyV4MigrationTerracing,
   type TerracingFootprint,
   type V4MigrationTerracingResult,
@@ -119,12 +133,161 @@ const LEGACY_LANDMARK_COORDS: Record<LegacyLandmarkType, { col: number; row: num
   hollow_stump: { col: 15, row: 11 },
 };
 
-const CROP_V2_TO_V4: Record<LegacyCropType, CropId> = {
+const CROP_V2_TO_V5: Record<LegacyCropType, CropId> = {
   pumpkin: 'cinder_pumpkin',
   wispberry: 'wisp_berry',
   boneturnip: 'bone_turnip',
   moonbloom: 'moonbloom',
 };
+
+function clampNeed(v: number): number {
+  return Math.max(0, Math.min(100, Number.isFinite(v) ? v : 75));
+}
+
+export function createEmptyWildlifeTrust(): Record<WildlifeId, number> {
+  const trust = {} as Record<WildlifeId, number>;
+  for (const id of WILDLIFE_IDS) {
+    trust[id] = 0;
+  }
+  return trust;
+}
+
+export function createDefaultVillagerNeeds(
+  warmth = 90,
+  rest = 95,
+  belonging = 80,
+): VillagerNeeds {
+  return {
+    warmth: clampNeed(warmth),
+    nourishment: 82,
+    rest: clampNeed(rest),
+    belonging: clampNeed(belonging),
+    craft: 76,
+    wonder: 72,
+  };
+}
+
+export function inferActionFromTaskKind(
+  taskKind: VillagerEntity['taskKind'],
+): { readonly action: UtilityActionId; readonly label: string } {
+  switch (taskKind) {
+    case 'work':
+    case 'repair':
+      return { action: 'work_shift', label: 'Tending town duties' };
+    case 'socialize':
+      return { action: 'socialize_neighbor', label: 'Chatting with neighbors' };
+    case 'shelter':
+      return { action: 'shelter_from_storm', label: 'Sheltering warmly' };
+    case 'patrol':
+      return { action: 'patrol_watch', label: 'Walking the lantern watch' };
+    case 'retreat':
+      return { action: 'retreat_spooked', label: 'Hurrying back to safety' };
+    case 'commute':
+      return { action: 'work_shift', label: 'Heading across town' };
+    default:
+      return { action: 'tinker_personal_project', label: 'Enjoying the autumn air' };
+  }
+}
+
+export function convertLegacyFavorToWish(
+  favor: CozyFavor,
+  content: ContentRegistries,
+): VillagerWish {
+  const count = Math.max(1, favor.requiredCount);
+  let title = 'Cozy Wish';
+  let objectiveText = `Complete ${count} town request`;
+  let kind: VillagerWish['kind'] = 'gift_item';
+
+  if (favor.kind === 'harvest_crop') {
+    kind = 'harvest_crop';
+    const label = content.crops.has(favor.targetId as CropId)
+      ? content.crops.get(favor.targetId as CropId).label
+      : favor.targetId;
+    title = `Fresh ${label}`;
+    objectiveText = `Harvest ${count} ${label}`;
+  } else if (favor.kind === 'place_building') {
+    kind = 'place_building';
+    const label = content.buildings.has(favor.targetId as BuildingId)
+      ? content.buildings.get(favor.targetId as BuildingId).label
+      : favor.targetId;
+    title = `Build ${label}`;
+    objectiveText = `Build ${count} ${label}`;
+  } else if (favor.kind === 'gift_item') {
+    kind = 'gift_item';
+    const label = content.resources.has(favor.targetId as keyof SimState['wallet'])
+      ? content.resources.get(favor.targetId as keyof SimState['wallet']).label
+      : favor.targetId;
+    title = `Share ${label}`;
+    objectiveText = `Gift ${count} ${label}`;
+  } else {
+    kind = 'gift_item';
+    title = 'Companion Cheer';
+    objectiveText = `Spend time with town companions (${count})`;
+  }
+
+  return {
+    id: favor.id,
+    kind,
+    title,
+    objectiveText,
+    targetId: favor.targetId,
+    requiredCount: count,
+    progress: favor.progress,
+    rewardEmbers: favor.rewardEmbers,
+    rewardFriendship: favor.rewardFriendship,
+  };
+}
+
+export function ensureWorldChemistry(world: IWorldState): ChemistryGrid {
+  if (world.chemistry) return world.chemistry;
+  const chem = allocateChemistryGrid(world.grid.width, world.grid.height);
+  (world as { chemistry: ChemistryGrid }).chemistry = chem;
+  return chem;
+}
+
+/**
+ * Resolves BUG-1 (stale `dawn_summary` auto-save trap): whenever a loaded or migrated
+ * save carries `phase === 'dawn_summary'`, all Dawn rewards have already been applied, so
+ * normalizing transitions cleanly into the next morning (`day = max(day + 1, nightNumber + 1)`,
+ * `phase = 'day'`, `clockHour = 6.0`, `lastDawnSummary = null`) with cleared night entities & sea-fog.
+ */
+export function normalizeStaleDawnSummary(state: SimState): boolean {
+  if (state.phase === 'dawn_summary') {
+    const summaryNight = state.lastDawnSummary?.nightNumber ?? state.day;
+    state.day = Math.max(state.day + 1, summaryNight + 1);
+    state.phase = 'day';
+    state.clockHour = 6.0;
+    state.phaseElapsed = 0;
+    state.lastDawnSummary = null;
+    state.isLanternNight = false;
+    state.nightStats = {
+      elapsed: 0,
+      monstersDefeated: 0,
+      embersCollected: 0,
+      bossDefeated: false,
+      totalWaveMonsters: 0,
+    };
+    state.enemies.clear();
+    state.projectiles.clear();
+    state.waveQueue = [];
+    state.world.grid.seaFogCurr.fill(0);
+    state.world.grid.seaFogNext.fill(0);
+    state.world.grid.seaFogVersion++;
+    if (state.peacefulMode || state.sandboxRules?.frontierMode === 'cozy_peaceful') {
+      state.moonModifier = 'peaceful_autumn';
+    } else if (state.moonModifier === 'blood_moon' || state.moonModifier === 'harvest_moon' || state.moonModifier === 'sea_squall' || state.moonModifier === 'all_hallows') {
+      state.moonModifier = 'none';
+    }
+    return true;
+  }
+
+  if (state.phase === 'day' && state.lastDawnSummary !== null) {
+    state.lastDawnSummary = null;
+    return true;
+  }
+
+  return false;
+}
 
 function getLegacyNightModifier(day: number): LegacyNightModifier {
   if (day > 0 && day % 10 === 0) return 'blood_moon';
@@ -213,7 +376,6 @@ export function migrateV1ToV2(v1: LegacyV1State): LegacyV2State | null {
     landmarkByCoord.set(`${coord.col},${coord.row}`, lmType);
   }
 
-  // 1. Construct clean 19x15 v2 board shell
   const tiles: LegacyV2Tile[][] = [];
   for (let r = 0; r < LEGACY_V2_ROWS; r++) {
     const row: LegacyV2Tile[] = [];
@@ -239,7 +401,6 @@ export function migrateV1ToV2(v1: LegacyV1State): LegacyV2State | null {
     tiles.push(row);
   }
 
-  // 2. Embed v1 interior (cols 1..7, rows 1..9) into (+5, +2) -> cols 6..12, rows 3..11
   let hasAnyDefenseTower = false;
   let maxIdSeen = Math.max(1, v1.nextEntityId);
 
@@ -270,7 +431,6 @@ export function migrateV1ToV2(v1: LegacyV1State): LegacyV2State | null {
     }
   }
 
-  // 3. Preserve cabin energy upgrade delta and veteran onboarding rules
   const cabinLevel = Math.max(1, Math.min(LEGACY_V2_CABIN_MAX_ENERGY.length, v1.cabin.level));
   const tierMaxEnergy = LEGACY_V2_CABIN_MAX_ENERGY[cabinLevel - 1];
   const newMaxEnergy = Math.max(v1.maxEnergy, tierMaxEnergy);
@@ -290,7 +450,6 @@ export function migrateV1ToV2(v1: LegacyV1State): LegacyV2State | null {
     }
   }
 
-  // 4. Translate dynamic entities by exact (+5, +2) offset
   const migrated: LegacyV2State = {
     version: 2,
     rngState: v1.rngState,
@@ -424,9 +583,6 @@ function canPlaceSingleTile(world: IWorldState, tx: number, ty: number): boolean
   );
 }
 
-/**
- * Deterministic spiral search starting at preferred (tx, ty) up to maxRadius = 6.
- */
 function findOpenPlacementTile(
   world: IWorldState,
   preferredTx: number,
@@ -528,7 +684,7 @@ function recomputeReclaimedMetrics(world: IWorldState): number {
     : 100;
 }
 
-function mapLegacyStructureToV4(
+function mapLegacyStructureToV5(
   legacyType: LegacyStructureType,
   torchCountPlaced: number,
 ): { defId: BuildingId; bonusEmbers: number } {
@@ -598,6 +754,15 @@ function createRescuedSignatureVillager(
     social: 80,
     mood: 'cozy',
     spookedTimer: 0,
+    needs: createDefaultVillagerNeeds(90, 95, 80),
+    currentAction: 'tinker_personal_project',
+    actionLabel: 'Settling into the hamlet',
+    actionCommitUntilTick: 0,
+    carryingWaterBucket: false,
+    moodlets: [],
+    memories: [],
+    rumors: [],
+    activeWish: null,
     playerFriendship: 100,
     chattedToday: false,
     giftedToday: false,
@@ -683,8 +848,54 @@ function ensureFallbackCavernObstacles(
   placePool(stalagmiteTiles, 'stalagmite', 6);
 }
 
-// ─── Stage B: Lossless v2 (19x15) -> v4 (80x80 Rev 4.0 Living Island) ────────
-export function migrateV2ToV4(
+function hydrateRev5FieldsOnMigratedState(state: SimState, world: IWorldState): void {
+  const chem = ensureWorldChemistry(world);
+  const mutable = state as {
+    saveVersion: 5;
+    chemistry: ChemistryGrid;
+    sandboxRules?: SimState['sandboxRules'];
+    activeEvent?: SimState['activeEvent'];
+    lastEventEndDay?: number;
+    wildlifeTrust?: Record<WildlifeId, number>;
+    wildlifeOfferings?: SimState['wildlifeOfferings'];
+    discoveredRumors?: SimState['discoveredRumors'];
+  };
+  mutable.saveVersion = SAVE_VERSION;
+  mutable.chemistry = chem;
+  if (!mutable.sandboxRules) {
+    mutable.sandboxRules = {
+      ...DEFAULT_SANDBOX_RULES,
+      frontierMode: state.peacefulMode ? 'cozy_peaceful' : 'mist_frontier',
+    };
+  }
+  if (mutable.activeEvent === undefined) mutable.activeEvent = null;
+  if (mutable.lastEventEndDay === undefined) mutable.lastEventEndDay = 0;
+  if (!mutable.wildlifeTrust) mutable.wildlifeTrust = createEmptyWildlifeTrust();
+  if (!mutable.wildlifeOfferings) mutable.wildlifeOfferings = [];
+  if (!mutable.discoveredRumors) mutable.discoveredRumors = [];
+
+  for (const v of state.villagers.values()) {
+    if (!v.needs) v.needs = createDefaultVillagerNeeds(v.warmth, v.rest, v.social);
+    if (!v.currentAction) {
+      const inferred = inferActionFromTaskKind(v.taskKind);
+      v.currentAction = inferred.action;
+      v.actionLabel = inferred.label;
+    }
+    if (typeof v.actionCommitUntilTick !== 'number') v.actionCommitUntilTick = state.tick;
+    if (typeof v.carryingWaterBucket !== 'boolean') v.carryingWaterBucket = false;
+    if (!Array.isArray(v.moodlets)) v.moodlets = [];
+    if (!Array.isArray(v.memories)) v.memories = [];
+    if (!Array.isArray(v.rumors)) v.rumors = [];
+    if (v.activeWish === undefined) v.activeWish = null;
+  }
+
+  for (const wl of state.wildlife.values()) {
+    if (typeof wl.tameLevel !== 'number') wl.tameLevel = 0;
+  }
+}
+
+// ─── Stage B: Lossless v2 (19x15) -> v5 (80x80 Rev 5.0 Living Sandbox) ───────
+export function migrateV2ToV5(
   v2: LegacyV2State,
   content: ContentRegistries,
   generateWorld: WorldGeneratorFn,
@@ -698,6 +909,7 @@ export function migrateV2ToV4(
     content,
   );
   const world = createWorld(generated);
+  ensureWorldChemistry(world);
 
   const state = createInitialSimState(world, content, {
     seed,
@@ -706,12 +918,11 @@ export function migrateV2ToV4(
     peacefulMode: false,
     startPreset: 'lone_cabin',
   });
+  hydrateRev5FieldsOnMigratedState(state, world);
 
-  // Ensure monotonic ID allocation respects v2.nextEntityId
   state.nextEntityId = Math.max(state.nextEntityId, v2.nextEntityId);
   const allocId = (): EntityId => state.nextEntityId++;
 
-  // Clear starter plots created by createInitialSimState so v2 crops/tilled tiles own the porch apron
   for (const crop of Array.from(state.crops.values())) {
     if (crop.layer === 0 && world.inBounds(crop.tx, crop.ty)) {
       world.grid.cropAt[world.tileIndex(crop.tx, crop.ty)] = 0;
@@ -724,12 +935,11 @@ export function migrateV2ToV4(
     }
   }
 
-  // 1. Cabin tier, proportional HP clamped >= 50%, warmth & Safe Haven radius
   const cabinLevel = Math.max(1, Math.min(content.cabinTiers.length, v2.cabin.level));
   const tierDef = content.cabinTiers[cabinLevel - 1];
   const cabin = state.buildings.get(state.cabinBuildingId);
-  const v4CabinCenterX = world.cabinAnchor.tx + 1;
-  const v4CabinCenterY = world.cabinAnchor.ty + 1;
+  const v5CabinCenterX = world.cabinAnchor.tx + 1;
+  const v5CabinCenterY = world.cabinAnchor.ty + 1;
 
   if (cabin) {
     cabin.level = cabinLevel;
@@ -746,9 +956,8 @@ export function migrateV2ToV4(
   state.cabinWardCooldown = Math.max(0, v2.cabin.wardCooldown);
 
   const safeHavenRadius = 11 + (cabinLevel - 1) * 3;
-  stampCircularReclamation(world, v4CabinCenterX + 0.5, v4CabinCenterY + 0.5, safeHavenRadius);
+  stampCircularReclamation(world, v5CabinCenterX + 0.5, v5CabinCenterY + 0.5, safeHavenRadius);
 
-  // 2. Resources, Pantry, Seeds, Buffs & Telemetry (100% preserved)
   const wallet = createEmptyWallet();
   wallet.timber = v2.resources.wood;
   wallet.stone = v2.resources.stone;
@@ -770,7 +979,7 @@ export function migrateV2ToV4(
   seeds.bone_turnip = v2.seeds.boneturnip;
   seeds.moonbloom = v2.seeds.moonbloom;
   state.seeds = seeds;
-  state.selectedSeed = CROP_V2_TO_V4[v2.selectedSeed];
+  state.selectedSeed = CROP_V2_TO_V5[v2.selectedSeed];
 
   state.buffs = {
     ciderDaysLeft: v2.buffs.ciderBuff ? 1 : 0,
@@ -794,7 +1003,6 @@ export function migrateV2ToV4(
     { tx: world.cabinAnchor.tx, ty: world.cabinAnchor.ty, width: 3, height: 3 },
   ];
 
-  // 3. Relative Structure Placement (shifting dy >= 1 south by +1 for 3x2 -> 3x3 Cabin porch alignment!)
   let torchesPlaced = 0;
   let placedBeaconCount = 0;
   let placedDefenseCount = 0;
@@ -805,7 +1013,7 @@ export function migrateV2ToV4(
       if (!tile.structure) continue;
 
       const s = tile.structure;
-      const mapped = mapLegacyStructureToV4(s.type, torchesPlaced);
+      const mapped = mapLegacyStructureToV5(s.type, torchesPlaced);
       if (s.type === 'torch') torchesPlaced++;
       if (mapped.bonusEmbers > 0) {
         state.wallet.embers += mapped.bonusEmbers;
@@ -822,8 +1030,8 @@ export function migrateV2ToV4(
 
       const dx = c - LEGACY_V2_CABIN_CENTER_COL;
       const dy = r - LEGACY_V2_CABIN_CENTER_ROW;
-      const targetX = v4CabinCenterX + dx;
-      const targetY = v4CabinCenterY + dy + (dy >= 1 ? 1 : 0);
+      const targetX = v5CabinCenterX + dx;
+      const targetY = v5CabinCenterY + dy + (dy >= 1 ? 1 : 0);
 
       const spot = findOpenPlacementTile(world, targetX, targetY, 6);
       if (!spot) {
@@ -887,7 +1095,6 @@ export function migrateV2ToV4(
     }
   }
 
-  // 4. Relative Crops & Tilled Tiles (also shifted dy >= 1 -> +1 south!)
   for (let r = 0; r < LEGACY_V2_ROWS; r++) {
     for (let c = 0; c < LEGACY_V2_COLS; c++) {
       const tile = v2.tiles[r][c];
@@ -895,11 +1102,11 @@ export function migrateV2ToV4(
 
       const dx = c - LEGACY_V2_CABIN_CENTER_COL;
       const dy = r - LEGACY_V2_CABIN_CENTER_ROW;
-      const targetX = v4CabinCenterX + dx;
-      const targetY = v4CabinCenterY + dy + (dy >= 1 ? 1 : 0);
+      const targetX = v5CabinCenterX + dx;
+      const targetY = v5CabinCenterY + dy + (dy >= 1 ? 1 : 0);
 
       if (tile.crop) {
-        const cropId = CROP_V2_TO_V4[tile.crop.type];
+        const cropId = CROP_V2_TO_V5[tile.crop.type];
         const cropDef = content.crops.get(cropId);
         const spot = findOpenPlacementTile(world, targetX, targetY, 6);
         if (!spot) {
@@ -938,10 +1145,8 @@ export function migrateV2ToV4(
     }
   }
 
-  // Apply deterministic auto-terracing underneath all migrated v2 structures & crops
   applyV4MigrationTerracing(world, terraceFootprints);
 
-  // 5. Restored Landmarks -> Legacy Pioneer Boons, Barnaby & Pip unlocks
   let hasBarnaby = false;
   for (let r = 0; r < LEGACY_V2_ROWS; r++) {
     for (let c = 0; c < LEGACY_V2_COLS; c++) {
@@ -992,7 +1197,6 @@ export function migrateV2ToV4(
     }
   }
 
-  // 6. Bramble carryover with veteran affection scaling
   const bramble = state.pets.get('bramble_cat');
   if (bramble) {
     bramble.adopted = true;
@@ -1001,10 +1205,8 @@ export function migrateV2ToV4(
     bramble.facingX = v2.cat.facingX || 1;
   }
 
-  // Recompute reclaimedPct after cabin + beacon stamps
   state.reclaimedPct = recomputeReclaimedMetrics(world);
 
-  // 7. Phase & Mid-Night / Dawn Recovery
   const mapSummary = (summary: NonNullable<LegacyV2State['lastDawnSummary']>) => ({
     nightNumber: summary.nightNumber,
     survived: summary.survived,
@@ -1033,7 +1235,7 @@ export function migrateV2ToV4(
     state.projectiles.clear();
     state.drops.clear();
     state.waveQueue = [];
-    state.lastDawnSummary = v2.lastDawnSummary ? mapSummary(v2.lastDawnSummary) : null;
+    state.lastDawnSummary = null;
   } else if (v2.phase === 'dawn_summary' && v2.lastDawnSummary) {
     state.phase = 'dawn_summary';
     state.clockHour = 6.0;
@@ -1045,10 +1247,11 @@ export function migrateV2ToV4(
       v2.dayDuration > 0 ? Math.max(0, Math.min(1, v2.dayTimeLeft / v2.dayDuration)) : 0.8;
     state.clockHour = Math.max(6.0, Math.min(17.5, 6.0 + (1 - ratio) * 11.5));
     state.phaseElapsed = Math.max(0, (1 - ratio) * state.dayDurationSeconds);
-    state.lastDawnSummary = v2.lastDawnSummary ? mapSummary(v2.lastDawnSummary) : null;
+    state.lastDawnSummary = null;
   }
 
-  // 8. Veteran onboarding bypass
+  normalizeStaleDawnSummary(state);
+
   const isVeteran =
     v2.day > 1 || v2.totalNightsSurvived > 0 || v2.onboarding.step === 'complete';
   if (isVeteran) {
@@ -1102,9 +1305,9 @@ export function migrateV2ToV4(
 }
 
 /**
- * Full lossless v1 (9x11) -> v2 (19x15) -> v4 (80x80 living island) migration pipeline.
+ * Full lossless v1 (9x11) -> v2 (19x15) -> v5 (80x80 Rev 5.0 living sandbox) pipeline.
  */
-export function migrateV1ToV4(
+export function migrateV1ToV5(
   v1: LegacyV1State,
   content: ContentRegistries,
   generateWorld: WorldGeneratorFn,
@@ -1112,22 +1315,11 @@ export function migrateV1ToV4(
 ): SimState | null {
   const v2 = migrateV1ToV2(v1);
   if (!v2) return null;
-  return migrateV2ToV4(v2, content, generateWorld, createWorld);
+  return migrateV2ToV5(v2, content, generateWorld, createWorld);
 }
 
-/** Backward-compatible aliases routing legacy v1/v2 calls cleanly into Rev 4.0 SimState. */
-export const migrateV2ToV3 = migrateV2ToV4;
-export const migrateV1ToV3 = migrateV1ToV4;
-
-// ─── Stage C: Frozen, Self-Contained Rev 3.0 -> Rev 4.0 Migrator ─────────────
-/**
- * Losslessly migrates any Rev 3.0 save (`saveVersion: 3`, `generatorVersion: 3`) onto a
- * Rev 4.0 topographical living island (`saveVersion: 4`, `generatorVersion: 4`), preserving
- * all resources, day/clock, Cabin tier, buildings (`layer: 0`), crops, villagers, bonds,
- * pets, shrines, and reclaimed miasma footprint, while applying deterministic auto-terracing
- * (`applyV4MigrationTerracing`) underneath every migrated building and crop.
- */
-export function migrateV3ToV4(
+// ─── Stage C: Frozen Lossless Rev 3.0 -> Rev 5.0 Migrator ────────────────────
+export function migrateV3ToV5(
   v3: SavePayloadV3,
   content: ContentRegistries,
   generateWorld: WorldGeneratorFn,
@@ -1141,10 +1333,10 @@ export function migrateV3ToV4(
     content,
   );
   const world = createWorld(generated);
+  const chemistry = ensureWorldChemistry(world);
   const { grid, cavern } = world;
   const tileCount = width * height;
 
-  // Reset occupancy tables before replaying shifted Rev 3 state
   grid.buildingAt.fill(0);
   grid.obstacleAt.fill(0);
   grid.cropAt.fill(0);
@@ -1156,7 +1348,6 @@ export function migrateV3ToV4(
   cavern.cropAt.fill(0);
   cavern.shrineAt.fill(0);
 
-  // Align Rev 3 town layout to Rev 4 Cabin plateau anchor
   const v3Cabin =
     v3.buildings.find((b) => b.id === v3.cabinBuildingId) ??
     v3.buildings.find((b) => b.defId === 'cabin_hearth');
@@ -1165,7 +1356,6 @@ export function migrateV3ToV4(
   const shiftX = world.cabinAnchor.tx - v3CabinTx;
   const shiftY = world.cabinAnchor.ty - v3CabinTy;
 
-  // 1. Transfer reclaimed miasma footprint & sea-fog deltas shifted by (shiftX, shiftY)
   const reclaimedBits = decodeReclaimedRle(v3.reclaimedRle, tileCount);
   if (reclaimedBits) {
     grid.islandMiasma.fill(1);
@@ -1207,7 +1397,6 @@ export function migrateV3ToV4(
     }
   }
 
-  // 2. Reconstruct Wallet & Seeds (100% lossless; new Rev 4 items initialize to 0)
   const wallet = createEmptyWallet();
   for (const id of RESOURCE_IDS) {
     const val = v3.wallet[id];
@@ -1219,7 +1408,6 @@ export function migrateV3ToV4(
     if (typeof val === 'number') seeds[id] = val;
   }
 
-  // 3. Collect footprints & auto-terrace BEFORE stamping building/crop occupancy
   const terraceFootprints: TerracingFootprint[] = [];
   const shiftedBuildings: Array<{
     readonly src: SavePayloadV3['buildings'][number];
@@ -1253,10 +1441,8 @@ export function migrateV3ToV4(
     terraceFootprints.push({ tx: clampedTx, ty: clampedTy, width: 1, height: 1, isCrop: true });
   }
 
-  // Deterministic auto-terracing ensures every migrated building & crop rests on flat walkable ground
   applyV4MigrationTerracing(world, terraceFootprints);
 
-  // 4. Hydrate Buildings (`layer: 0`, `crystalLensInstalled: false`)
   const buildings = new Map<EntityId, BuildingEntity>();
   const cabinLevel = v3Cabin ? Math.max(1, Math.min(content.cabinTiers.length, v3Cabin.level)) : 1;
   const cabinRadius = content.cabinTiers[cabinLevel - 1]?.fogPushRadius ?? 11;
@@ -1322,7 +1508,6 @@ export function migrateV3ToV4(
     }
   }
 
-  // 5. Apply shifted dynamic tile flags (paths, tilled, watered, piers)
   const pathCoords: Array<{ tx: number; ty: number }> = [];
   for (const [oldIdx, flags] of v3.tileFlagDeltas) {
     const nx = (oldIdx % width) + shiftX;
@@ -1341,7 +1526,6 @@ export function migrateV3ToV4(
     world.recomputePathWallMaskAround(pt.tx, pt.ty);
   }
 
-  // 6. Hydrate Crops (`layer: 0`)
   const crops = new Map<EntityId, CropEntity>();
   for (const entry of shiftedCrops) {
     const { src: sc, tx, ty } = entry;
@@ -1365,7 +1549,6 @@ export function migrateV3ToV4(
     if (sc.wateredBonus) grid.tileFlags[idx] |= TILE_FLAG_WATERED_BONUS;
   }
 
-  // 7. Hydrate Shrines: map v3 shrines onto Rev 4 landmark anchors + add Deepheart Sanctum (layer 1)
   const usedIds = new Set<number>();
   for (const b of buildings.values()) usedIds.add(b.id);
   for (const c of crops.values()) usedIds.add(c.id);
@@ -1425,7 +1608,6 @@ export function migrateV3ToV4(
     }
   }
 
-  // Ensure Rev 4 subterranean Deepheart Sanctum exists on layer 1
   if (!shrines.has('deepheart_sanctum')) {
     const dhAnchor = v4ShrineAnchors.get('deepheart_sanctum');
     let dhTx = dhAnchor?.tx ?? -1;
@@ -1467,7 +1649,6 @@ export function migrateV3ToV4(
     }
   }
 
-  // 8. Populate Rev 4 Surface & Cavern Obstacles (skipping migrated building/crop/shrine/path tiles)
   const obstacles = new Map<EntityId, ObstacleEntity>();
   const cabinCx = world.cabinAnchor.tx + 1.5;
   const cabinCy = world.cabinAnchor.ty + 1.5;
@@ -1527,7 +1708,6 @@ export function migrateV3ToV4(
   const obsFallbackRng = SeededRng.forDomain(seed, 'cavern-obstacles-v4');
   ensureFallbackCavernObstacles(world, content, obstacles, obsFallbackRng, allocFreshId);
 
-  // 9. Hydrate Villagers, Pets, Enemies, Projectiles, Drops (`layer: 0`, snapped to walkable surface)
   const porchX = world.porchCoord.tx + 0.5;
   const porchY = world.porchCoord.ty + 0.5;
 
@@ -1546,6 +1726,7 @@ export function migrateV3ToV4(
       pos.x,
       pos.y,
     );
+    const inferred = inferActionFromTaskKind(sv.taskKind);
     villagers.set(sv.id, {
       id: sv.id,
       archetypeId: sv.archetypeId,
@@ -1581,6 +1762,15 @@ export function migrateV3ToV4(
       social: sv.social,
       mood: sv.mood,
       spookedTimer: sv.spookedTimer,
+      needs: createDefaultVillagerNeeds(sv.warmth, sv.rest, sv.social),
+      currentAction: inferred.action,
+      actionLabel: inferred.label,
+      actionCommitUntilTick: v3.tick,
+      carryingWaterBucket: false,
+      moodlets: [],
+      memories: [],
+      rumors: [],
+      activeWish: sv.activeFavor ? convertLegacyFavorToWish(sv.activeFavor, content) : null,
       playerFriendship: sv.playerFriendship,
       chattedToday: sv.chattedToday,
       giftedToday: sv.giftedToday,
@@ -1661,7 +1851,6 @@ export function migrateV3ToV4(
     });
   }
 
-  // Portals start undiscovered on newly migrated Rev 4 islands (ready to discover!)
   for (const portal of world.portals) {
     portal.discovered = false;
   }
@@ -1680,6 +1869,7 @@ export function migrateV3ToV4(
     tick: v3.tick,
     nextEntityId: Math.max(v3.nextEntityId, nextAllocId),
     world,
+    chemistry,
     rngSim: new SeededRng(v3.rngSimState),
     rngWeather: SeededRng.forDomain(seed, 'weather'),
     rngEcology: SeededRng.forDomain(seed, 'ecology'),
@@ -1695,10 +1885,19 @@ export function migrateV3ToV4(
     peacefulMode: v3.peacefulMode,
     moonModifier: v3.moonModifier,
     isLanternNight: v3.isLanternNight,
+    sandboxRules: {
+      ...DEFAULT_SANDBOX_RULES,
+      frontierMode: v3.peacefulMode ? 'cozy_peaceful' : 'mist_frontier',
+    },
     activeLayer: 0,
     weather: createDefaultWeatherState(),
     discoveredPortalsCount: 0,
     deepheartCleansed: false,
+    activeEvent: null,
+    lastEventEndDay: 0,
+    wildlifeTrust: createEmptyWildlifeTrust(),
+    wildlifeOfferings: [],
+    discoveredRumors: [],
     wallet,
     seeds,
     selectedSeed: v3.selectedSeed,
@@ -1767,10 +1966,595 @@ export function migrateV3ToV4(
     uiRevision: 1,
   };
 
-  // Bring the migrated island to life with autonomous wildlife + cavern lighting + static lights
+  normalizeStaleDawnSummary(state);
   populateInitialWildlife(state, content);
+  hydrateRev5FieldsOnMigratedState(state, world);
   recomputeCavernLightField(state, content);
   rebuildStaticLightCache(state, content);
 
   return state;
 }
+
+// ─── Stage D: Frozen Lossless Rev 4.0 -> Rev 5.0 Migrator ────────────────────
+/**
+ * Losslessly upgrades any Rev 4.0 save (`SavePayloadV4`, `HH4.`) into a full Rev 5.0
+ * `SimState` (`saveVersion: 5`) preserving 100% of world seed, surface & cavern layers,
+ * weather, wetness, buildings, crystal lenses, shrines, crops, obstacles, villagers,
+ * pets, wildlife, flora blooms, and all 3 isolated PRNG streams — while deterministically
+ * initializing Rev 5.0 `ChemistryGrid`, `SandboxRules`, `wildlifeTrust`, Villager `needs`,
+ * `moodlets`, `memories`, `rumors`, human-readable `activeWish`es, and normalizing any
+ * stale `dawn_summary` recovery trap (`BUG-1`).
+ */
+export function migrateV4ToV5(
+  v4: SavePayloadV4,
+  content: ContentRegistries,
+  generateWorld: WorldGeneratorFn,
+  createWorld: WorldStateFactoryFn,
+): SimState | null {
+  if (!validateSavePayloadV4(v4)) return null;
+
+  const generated = generateWorld(v4.worldConfig, content);
+  const world = createWorld(generated);
+  const chemistry = ensureWorldChemistry(world);
+  const { grid, cavern } = world;
+  const tileCount = grid.width * grid.height;
+
+  if (v4.surfaceTerrainOverrides && v4.surfaceTerrainOverrides.length > 0) {
+    applySurfaceTerrainOverrides(world, v4.surfaceTerrainOverrides);
+  }
+
+  grid.buildingAt.fill(0);
+  grid.obstacleAt.fill(0);
+  grid.cropAt.fill(0);
+  grid.shrineAt.fill(0);
+  grid.seaFogCurr.fill(0);
+  grid.seaFogNext.fill(0);
+
+  cavern.buildingAt.fill(0);
+  cavern.obstacleAt.fill(0);
+  cavern.cropAt.fill(0);
+  cavern.shrineAt.fill(0);
+
+  const reclaimedBits = decodeReclaimedRle(v4.reclaimedRle, tileCount);
+  if (reclaimedBits) {
+    for (let i = 0; i < tileCount; i++) {
+      if (reclaimedBits[i] === 1) {
+        grid.islandMiasma[i] = 0;
+        grid.tileFlags[i] |= TILE_FLAG_RECLAIMED_EVER;
+      } else {
+        grid.islandMiasma[i] = 1;
+        grid.tileFlags[i] &= ~TILE_FLAG_RECLAIMED_EVER;
+      }
+      grid.tileFlags[i] &= ~DYNAMIC_TILE_FLAG_MASK;
+      cavern.tileFlags[i] &= ~DYNAMIC_TILE_FLAG_MASK;
+    }
+  }
+
+  if (v4.partialMiasma) {
+    for (const [idx, val1000] of v4.partialMiasma) {
+      if (idx >= 0 && idx < tileCount) grid.islandMiasma[idx] = val1000 / 1000;
+    }
+  }
+
+  if (v4.seaFogDeltas) {
+    for (const [idx, val1000] of v4.seaFogDeltas) {
+      if (idx >= 0 && idx < tileCount) grid.seaFogCurr[idx] = val1000 / 1000;
+    }
+  }
+
+  if (v4.wetnessRle !== undefined) {
+    const decodedWet = decodeQuantizedRle(v4.wetnessRle, tileCount, 1000);
+    if (decodedWet) {
+      for (let i = 0; i < tileCount; i++) grid.wetness[i] = decodedWet[i] / 1000;
+    }
+  } else if (v4.wetnessDeltas) {
+    grid.wetness.fill(0);
+    for (const [idx, val1000] of v4.wetnessDeltas) {
+      if (idx >= 0 && idx < tileCount) grid.wetness[idx] = val1000 / 1000;
+    }
+  }
+
+  let reclaimedLand = 0;
+  for (let i = 0; i < tileCount; i++) {
+    if (isLandTerrain(grid.terrainId[i]) && grid.islandMiasma[i] < 0.35) {
+      reclaimedLand++;
+    }
+  }
+  world.reclaimedLandTiles = reclaimedLand;
+
+  const discoveredPortals = new Set<number>(v4.discoveredPortalIds);
+  let discoveredPortalsCount = 0;
+  for (const portal of world.portals) {
+    portal.discovered = discoveredPortals.has(portal.id);
+    if (portal.discovered) discoveredPortalsCount++;
+  }
+
+  const pathCoords: Array<{ tx: number; ty: number }> = [];
+  for (const [idx, flags] of v4.tileFlagDeltas) {
+    if (idx < 0 || idx >= tileCount) continue;
+    const masked = flags & DYNAMIC_TILE_FLAG_MASK;
+    grid.tileFlags[idx] |= masked;
+    if ((masked & TILE_FLAG_PATH) !== 0) {
+      grid.moveCost[idx] = MOVE_COST_PATH;
+      pathCoords.push({ tx: idx % grid.width, ty: Math.floor(idx / grid.width) });
+    }
+  }
+  for (const pt of pathCoords) {
+    world.recomputePathWallMaskAround(pt.tx, pt.ty);
+  }
+
+  for (const [idx, flags] of v4.cavernDelta.tileFlagDeltas) {
+    if (idx < 0 || idx >= tileCount) continue;
+    const masked = flags & DYNAMIC_TILE_FLAG_MASK;
+    cavern.tileFlags[idx] |= masked;
+    if ((masked & TILE_FLAG_PATH) !== 0 && cavern.solid[idx] === 0) {
+      cavern.moveCost[idx] = MOVE_COST_PATH;
+    }
+  }
+
+  const wallet = createEmptyWallet();
+  for (const id of RESOURCE_IDS) {
+    const val = v4.wallet[id];
+    if (typeof val === 'number') wallet[id] = val;
+  }
+  const seeds = createEmptySeeds();
+  for (const id of CROP_IDS) {
+    const val = v4.seeds[id];
+    if (typeof val === 'number') seeds[id] = val;
+  }
+
+  const buildings = new Map<EntityId, BuildingEntity>();
+  const safetyTerraceFootprints: TerracingFootprint[] = [];
+  for (const sb of v4.buildings) {
+    const def = content.buildings.get(sb.defId);
+    const entity: BuildingEntity = {
+      id: sb.id,
+      defId: sb.defId,
+      tx: sb.tx,
+      ty: sb.ty,
+      width: def.size[0],
+      height: def.size[1],
+      layer: sb.layer,
+      level: sb.level,
+      hp: sb.hp,
+      maxHp: sb.maxHp,
+      ruined: sb.ruined,
+      constructionProgress: sb.constructionProgress,
+      overbright: sb.overbright,
+      crystalLensInstalled: Boolean(sb.crystalLensInstalled),
+      cooldown: sb.cooldown,
+      lastAngle: sb.lastAngle,
+      pulseTimer: sb.pulseTimer,
+      targeting: sb.targeting,
+      assignedVillagerIds: [...sb.assignedVillagerIds],
+    };
+    buildings.set(entity.id, entity);
+
+    if (entity.layer === 0 && !def.requiresWater && !def.isBridge) {
+      safetyTerraceFootprints.push({
+        tx: entity.tx,
+        ty: entity.ty,
+        width: entity.width,
+        height: entity.height,
+      });
+    }
+
+    const tileMoveCost =
+      def.isPathFlag || def.isBridge
+        ? MOVE_COST_PATH
+        : def.walkableTrap
+          ? MOVE_COST_ROUGH
+          : def.isWall
+            ? MOVE_COST_WALL_BREACH
+            : MOVE_COST_BUILDING_BREACH;
+
+    for (let dy = 0; dy < entity.height; dy++) {
+      for (let dx = 0; dx < entity.width; dx++) {
+        const px = entity.tx + dx;
+        const py = entity.ty + dy;
+        if (!world.inBounds(px, py)) continue;
+        const idx = world.tileIndex(px, py);
+        if (entity.layer === 1) {
+          if (!def.isPathFlag) cavern.buildingAt[idx] = entity.id;
+          if (!entity.ruined && cavern.solid[idx] === 0) cavern.moveCost[idx] = tileMoveCost;
+        } else {
+          if (!def.isPathFlag) grid.buildingAt[idx] = entity.id;
+          if (!entity.ruined) {
+            grid.moveCost[idx] = tileMoveCost;
+            if (def.isWall) world.recomputePathWallMaskAround(px, py);
+          }
+        }
+      }
+    }
+  }
+
+  const shrines = new Map<ShrineId, ShrineEntity>();
+  for (const sh of v4.shrines) {
+    const entity: ShrineEntity = { ...sh };
+    shrines.set(entity.shrineId, entity);
+    if (world.inBounds(entity.tx, entity.ty)) {
+      const idx = world.tileIndex(entity.tx, entity.ty);
+      if (entity.layer === 1) cavern.shrineAt[idx] = entity.id;
+      else grid.shrineAt[idx] = entity.id;
+    }
+  }
+
+  const crops = new Map<EntityId, CropEntity>();
+  for (const c of v4.crops) {
+    const entity: CropEntity = { ...c };
+    crops.set(entity.id, entity);
+    if (world.inBounds(entity.tx, entity.ty)) {
+      const idx = world.tileIndex(entity.tx, entity.ty);
+      if (entity.layer === 1) cavern.cropAt[idx] = entity.id;
+      else {
+        grid.cropAt[idx] = entity.id;
+        safetyTerraceFootprints.push({ tx: entity.tx, ty: entity.ty, width: 1, height: 1, isCrop: true });
+      }
+    }
+  }
+
+  if (!v4.surfaceTerrainOverrides && safetyTerraceFootprints.length > 0) {
+    applyV4MigrationTerracing(world, safetyTerraceFootprints);
+  }
+
+  const usedIds = new Set<number>();
+  for (const b of v4.buildings) usedIds.add(b.id);
+  for (const c of v4.crops) usedIds.add(c.id);
+  for (const sh of v4.shrines) usedIds.add(sh.id);
+  for (const v of v4.villagers) usedIds.add(v.id);
+  for (const pv of v4.pendingVisitors) usedIds.add(pv.id);
+  for (const p of v4.pets) usedIds.add(p.id);
+  for (const wl of v4.wildlife) usedIds.add(wl.id);
+  for (const e of v4.enemies) usedIds.add(e.id);
+  for (const pr of v4.projectiles) usedIds.add(pr.id);
+  for (const d of v4.drops) usedIds.add(d.id);
+
+  let nextFreeObsId = 1;
+  let maxUsedObsId = 0;
+  const allocObstacleId = (): EntityId => {
+    while (usedIds.has(nextFreeObsId)) nextFreeObsId++;
+    const id = nextFreeObsId++;
+    usedIds.add(id);
+    if (id > maxUsedObsId) maxUsedObsId = id;
+    return id;
+  };
+
+  const clearedSurfaceSet = new Set<number>(v4.clearedObstacleTiles);
+  const clearedCavernSet = new Set<number>(v4.cavernDelta.clearedObstacleTiles);
+  const obstacles = new Map<EntityId, ObstacleEntity>();
+
+  for (const initObs of world.initialObstacles) {
+    if (!world.inBounds(initObs.tx, initObs.ty)) continue;
+    const layer = initObs.layer ?? 0;
+    const idx = world.tileIndex(initObs.tx, initObs.ty);
+    if (layer === 1) {
+      if (clearedCavernSet.has(idx)) continue;
+      if (cavern.buildingAt[idx] !== 0 || cavern.shrineAt[idx] !== 0 || cavern.cropAt[idx] !== 0) {
+        continue;
+      }
+      const id = allocObstacleId();
+      const def = content.obstacles[initObs.kind];
+      obstacles.set(id, {
+        id,
+        kind: initObs.kind,
+        tx: initObs.tx,
+        ty: initObs.ty,
+        layer: 1,
+        hp: initObs.hp,
+        maxHp: def.maxHp,
+      });
+      cavern.obstacleAt[idx] = id;
+      cavern.moveCost[idx] = MOVE_COST_IMPASSABLE;
+    } else {
+      if (clearedSurfaceSet.has(idx)) continue;
+      if (grid.buildingAt[idx] !== 0 || grid.shrineAt[idx] !== 0 || grid.cropAt[idx] !== 0) {
+        continue;
+      }
+      const id = allocObstacleId();
+      const def = content.obstacles[initObs.kind];
+      obstacles.set(id, {
+        id,
+        kind: initObs.kind,
+        tx: initObs.tx,
+        ty: initObs.ty,
+        layer: 0,
+        hp: initObs.hp,
+        maxHp: def.maxHp,
+      });
+      grid.obstacleAt[idx] = id;
+      grid.moveCost[idx] = MOVE_COST_IMPASSABLE;
+    }
+  }
+
+  for (const [tx, ty, kind, hp] of v4.addedObstacles) {
+    if (!world.inBounds(tx, ty)) continue;
+    const idx = world.tileIndex(tx, ty);
+    if (grid.buildingAt[idx] !== 0 || grid.shrineAt[idx] !== 0) continue;
+    const prevObs = grid.obstacleAt[idx];
+    if (prevObs !== 0) obstacles.delete(prevObs);
+    const id = allocObstacleId();
+    const def = content.obstacles[kind];
+    obstacles.set(id, { id, kind, tx, ty, layer: 0, hp, maxHp: def.maxHp });
+    grid.obstacleAt[idx] = id;
+    grid.moveCost[idx] = MOVE_COST_IMPASSABLE;
+  }
+
+  for (const [tx, ty, kind, hp] of v4.cavernDelta.addedObstacles) {
+    if (!world.inBounds(tx, ty)) continue;
+    const idx = world.tileIndex(tx, ty);
+    if (cavern.buildingAt[idx] !== 0 || cavern.shrineAt[idx] !== 0) continue;
+    const prevObs = cavern.obstacleAt[idx];
+    if (prevObs !== 0) obstacles.delete(prevObs);
+    const id = allocObstacleId();
+    const def = content.obstacles[kind];
+    obstacles.set(id, { id, kind, tx, ty, layer: 1, hp, maxHp: def.maxHp });
+    cavern.obstacleAt[idx] = id;
+    cavern.moveCost[idx] = MOVE_COST_IMPASSABLE;
+  }
+
+  for (const idx of clearedSurfaceSet) {
+    if (
+      idx >= 0 &&
+      idx < tileCount &&
+      grid.buildingAt[idx] === 0 &&
+      grid.obstacleAt[idx] === 0 &&
+      (grid.tileFlags[idx] & TILE_FLAG_PATH) === 0
+    ) {
+      const t = grid.terrainId[idx];
+      if (isLandTerrain(t) && t !== TerrainId.CLIFF_ROCK) {
+        grid.moveCost[idx] = terrainNativeMoveCost(t, grid.waterDepth[idx]);
+      }
+    }
+  }
+  for (const idx of clearedCavernSet) {
+    if (
+      idx >= 0 &&
+      idx < tileCount &&
+      cavern.solid[idx] === 0 &&
+      cavern.buildingAt[idx] === 0 &&
+      cavern.obstacleAt[idx] === 0 &&
+      (cavern.tileFlags[idx] & TILE_FLAG_PATH) === 0
+    ) {
+      cavern.moveCost[idx] = MOVE_COST_NORMAL;
+    }
+  }
+
+  const villagers = new Map<EntityId, VillagerEntity>();
+  for (const sv of v4.villagers) {
+    const bonds: Record<EntityId, number> = {};
+    for (const [k, val] of Object.entries(sv.bonds)) {
+      const numKey = Number(k);
+      if (Number.isInteger(numKey) && numKey >= 1) bonds[numKey] = val;
+    }
+    const inferred = inferActionFromTaskKind(sv.taskKind);
+    villagers.set(sv.id, {
+      id: sv.id,
+      archetypeId: sv.archetypeId,
+      name: sv.name,
+      title: sv.title,
+      visualVariant: sv.visualVariant,
+      traits: [sv.traits[0], sv.traits[1]],
+      preferredJob: sv.preferredJob,
+      favoriteGift: sv.favoriteGift,
+      layer: sv.layer,
+      x: sv.x,
+      y: sv.y,
+      prevX: sv.x,
+      prevY: sv.y,
+      facingX: sv.facingX,
+      homeId: sv.homeId,
+      jobId: sv.jobId,
+      workplaceId: sv.workplaceId,
+      scheduleBlock: sv.scheduleBlock,
+      taskKind: sv.taskKind,
+      taskTargetX: sv.taskTargetX,
+      taskTargetY: sv.taskTargetY,
+      taskTimer: sv.taskTimer,
+      activePath: [],
+      pathIndex: 0,
+      pendingPath: null,
+      reservedKey: null,
+      indoors: sv.indoors,
+      wearingCloak: sv.wearingCloak,
+      shelteredInCave: sv.shelteredInCave,
+      warmth: sv.warmth,
+      rest: sv.rest,
+      social: sv.social,
+      mood: sv.mood,
+      spookedTimer: sv.spookedTimer,
+      needs: createDefaultVillagerNeeds(sv.warmth, sv.rest, sv.social),
+      currentAction: inferred.action,
+      actionLabel: inferred.label,
+      actionCommitUntilTick: v4.tick,
+      carryingWaterBucket: false,
+      moodlets: [],
+      memories: [],
+      rumors: [],
+      activeWish: sv.activeFavor ? convertLegacyFavorToWish(sv.activeFavor, content) : null,
+      playerFriendship: sv.playerFriendship,
+      chattedToday: sv.chattedToday,
+      giftedToday: sv.giftedToday,
+      perkUnlocked: sv.perkUnlocked,
+      bonds,
+      activeFavor: sv.activeFavor ? { ...sv.activeFavor } : null,
+      speechTopic: sv.speechTopic,
+      speechTimer: sv.speechTimer,
+    });
+  }
+
+  const pets = new Map<PetId, PetEntity>();
+  for (const sp of v4.pets) {
+    pets.set(sp.petId, {
+      id: sp.id,
+      petId: sp.petId,
+      adopted: sp.adopted,
+      layer: sp.layer,
+      x: sp.x,
+      y: sp.y,
+      prevX: sp.x,
+      prevY: sp.y,
+      homeX: sp.homeX,
+      homeY: sp.homeY,
+      facingX: sp.facingX,
+      affection: sp.affection,
+      pettedToday: sp.pettedToday,
+      treatedToday: sp.treatedToday,
+      behaviorState: sp.behaviorState,
+      behaviorTimer: sp.behaviorTimer,
+      perkCooldown: sp.perkCooldown,
+    });
+  }
+
+  const wildlife = new Map<EntityId, WildlifeEntity>();
+  for (const wl of v4.wildlife) {
+    wildlife.set(wl.id, {
+      ...wl,
+      stateTimer: Math.max(0, wl.stateTimer),
+      prevX: wl.x,
+      prevY: wl.y,
+      prevZ: wl.z,
+      tameLevel: 0,
+    });
+  }
+
+  const enemies = new Map<EntityId, EnemyEntity>();
+  for (const se of v4.enemies) {
+    enemies.set(se.id, { ...se, prevX: se.x, prevY: se.y });
+  }
+
+  const projectiles = new Map<EntityId, ProjectileEntity>();
+  for (const spr of v4.projectiles) {
+    projectiles.set(spr.id, { ...spr, prevX: spr.x, prevY: spr.y });
+  }
+
+  const drops = new Map<EntityId, DropEntity>();
+  for (const sd of v4.drops) {
+    drops.set(sd.id, { ...sd });
+  }
+
+  grid.chunkDirty.fill(DIRTY_TERRAIN | DIRTY_FOG | DIRTY_NAV);
+  cavern.chunkDirty.fill(DIRTY_CAVERN);
+  grid.navVersion++;
+  grid.miasmaVersion++;
+  grid.seaFogVersion++;
+  cavern.cavernVersion++;
+  chemistry.chemistryVersion++;
+
+  const frostwardDaysLeft = Math.max(v4.buffs.frostwardDaysLeft, v4.frostwardDaysRemaining);
+  const deepheartCleansed =
+    v4.deepheartCleansed || Boolean(shrines.get('deepheart_sanctum')?.cleansed);
+
+  const state: SimState = {
+    saveVersion: SAVE_VERSION,
+    tick: v4.tick,
+    nextEntityId: Math.max(v4.nextEntityId, maxUsedObsId + 1),
+    world,
+    chemistry,
+    rngSim: new SeededRng(v4.rngSimState),
+    rngWeather: new SeededRng(v4.rngWeatherState),
+    rngEcology: new SeededRng(v4.rngEcologyState),
+    day: v4.day,
+    phase: v4.phase,
+    clockHour: v4.clockHour,
+    phaseElapsed: v4.phaseElapsed,
+    dayDurationSeconds: v4.dayDurationSeconds,
+    duskDurationSeconds: v4.duskDurationSeconds,
+    paused: v4.paused,
+    speed: v4.speed,
+    difficulty: v4.difficulty,
+    peacefulMode: v4.peacefulMode,
+    moonModifier: v4.moonModifier,
+    isLanternNight: v4.isLanternNight,
+    sandboxRules: {
+      ...DEFAULT_SANDBOX_RULES,
+      frontierMode: v4.peacefulMode ? 'cozy_peaceful' : 'mist_frontier',
+    },
+    activeLayer: v4.activeLayer,
+    weather: { ...v4.weather },
+    discoveredPortalsCount,
+    deepheartCleansed,
+    activeEvent: null,
+    lastEventEndDay: 0,
+    wildlifeTrust: createEmptyWildlifeTrust(),
+    wildlifeOfferings: [],
+    discoveredRumors: [],
+    wallet,
+    seeds,
+    selectedSeed: v4.selectedSeed,
+    cabinBuildingId: v4.cabinBuildingId,
+    cabinWarmth: v4.cabinWarmth,
+    cabinMaxWarmth: v4.cabinMaxWarmth,
+    cabinWardCooldown: v4.cabinWardCooldown,
+    sparkCooldown: v4.sparkCooldown,
+    cozinessScore: v4.cozinessScore,
+    cozinessStars: v4.cozinessStars,
+    reclamationTier: v4.reclamationTier,
+    reclaimedPct: v4.reclaimedPct,
+    lighthouseLit: v4.lighthouseLit,
+    ferryPierRestored: v4.ferryPierRestored,
+    buildings,
+    crops,
+    obstacles,
+    shrines,
+    villagers,
+    pendingVisitors: v4.pendingVisitors.map((pv) => ({
+      ...pv,
+      traits: [pv.traits[0], pv.traits[1]] as const,
+    })),
+    pets,
+    wildlife,
+    floraBlooms: v4.floraBlooms.map((fb) => ({ ...fb })),
+    enemies,
+    projectiles,
+    drops,
+    waveForecast: v4.waveForecast
+      ? {
+          ...v4.waveForecast,
+          sectors: v4.waveForecast.sectors.map((sec) => ({
+            ...sec,
+            counts: { ...sec.counts },
+          })),
+        }
+      : null,
+    waveQueue: v4.waveQueue.map((w) => ({ ...w })),
+    nightStats: { ...v4.nightStats },
+    buffs: {
+      ...v4.buffs,
+      frostwardDaysLeft,
+    },
+    onboarding: {
+      active: v4.onboarding.active,
+      dismissed: v4.onboarding.dismissed,
+      step: v4.onboarding.step,
+      flags: { ...v4.onboarding.flags },
+    },
+    totalNightsSurvived: v4.stats.totalNightsSurvived,
+    totalMonstersDefeated: v4.stats.totalMonstersDefeated,
+    trophyUnlocked: v4.stats.trophyUnlocked,
+    lastDawnSummary: v4.lastDawnSummary ? { ...v4.lastDawnSummary } : null,
+    wardFieldDirty: true,
+    flowFieldDirty: true,
+    cozinessDirty: true,
+    lightsDirty: true,
+    cachedStaticLights: [],
+    cachedOnboardingPointer: null,
+    uiRevision: 1,
+  };
+
+  normalizeStaleDawnSummary(state);
+  recomputeCavernLightField(state, content);
+  if (v4.cavernDelta.lightDeltas) {
+    for (const [idx, val1000] of v4.cavernDelta.lightDeltas) {
+      if (idx >= 0 && idx < tileCount) cavern.lightField[idx] = val1000 / 1000;
+    }
+  }
+  rebuildStaticLightCache(state, content);
+  return state;
+}
+
+/** Backward-compatible aliases routing legacy migration calls cleanly into Rev 5.0 SimState. */
+export const migrateV3ToV4 = migrateV3ToV5;
+export const migrateV2ToV4 = migrateV2ToV5;
+export const migrateV1ToV4 = migrateV1ToV5;
+export const migrateV2ToV3 = migrateV2ToV5;
+export const migrateV1ToV3 = migrateV1ToV5;

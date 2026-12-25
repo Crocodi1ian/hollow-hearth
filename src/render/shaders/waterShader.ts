@@ -33,6 +33,8 @@ export function createOceanMaterial(
       uWindSpeed: uniforms.uWindSpeed,
       uRainIntensity: uniforms.uRainIntensity,
       uLightningFlash: uniforms.uLightningFlash,
+      uReduceFlashes: uniforms.uReduceFlashes,
+      uReducedMotion: uniforms.uReducedMotion,
       uNightFactor: uniforms.uNightFactor,
       uTideHeight: uniforms.uTideHeight,
       uWorldSize: uniforms.uWorldSize,
@@ -50,6 +52,7 @@ export function createOceanMaterial(
       uniform float uTime;
       uniform vec2 uWindDir;
       uniform float uWindSpeed;
+      uniform float uReducedMotion;
       uniform float uTideHeight;
       uniform vec2 uWorldSize;
       uniform sampler2D uElevTex;
@@ -69,10 +72,11 @@ export function createOceanMaterial(
         // Damp wave amplitude near shallow beaches so shoreline foam hugs gently without clipping sand
         float depthMask = smoothstep(0.15, 2.2, uTideHeight - seabed);
         vec2 windD = length(uWindDir) > 0.01 ? normalize(uWindDir) : vec2(0.7, 0.7);
-        float swellAmp = (0.055 + uWindSpeed * 0.13) * depthMask;
+        float motionScale = mix(1.0, 0.28, uReducedMotion);
+        float swellAmp = (0.055 + uWindSpeed * 0.13) * depthMask * mix(1.0, 0.45, uReducedMotion);
 
-        float phase1 = dot(wp4.xz, windD) * 0.55 - uTime * (1.35 + uWindSpeed * 1.4);
-        float phase2 = dot(wp4.xz, vec2(-windD.y, windD.x)) * 0.42 + uTime * 1.05;
+        float phase1 = dot(wp4.xz, windD) * 0.55 - uTime * (1.35 + uWindSpeed * 1.4) * motionScale;
+        float phase2 = dot(wp4.xz, vec2(-windD.y, windD.x)) * 0.42 + uTime * 1.05 * motionScale;
         float w1 = sin(phase1);
         float w2 = cos(phase2) * 0.55;
         float wave = (w1 + w2) * swellAmp;
@@ -90,6 +94,8 @@ export function createOceanMaterial(
       uniform float uWindSpeed;
       uniform float uRainIntensity;
       uniform float uLightningFlash;
+      uniform float uReduceFlashes;
+      uniform float uReducedMotion;
       uniform float uNightFactor;
       uniform float uTideHeight;
       uniform vec2 uWorldSize;
@@ -168,8 +174,9 @@ export function createOceanMaterial(
           col += lm.rgb * (0.45 + 0.95 * uNightFactor) * (0.55 + fresnel * 0.85);
         }
 
-        // Lightning glint
-        col += vec3(0.55, 0.72, 0.95) * uLightningFlash * (0.3 + fresnel * 0.5);
+        // Lightning glint (suppressed when uReduceFlashes == 1)
+        float safeFlash = uLightningFlash * (1.0 - uReduceFlashes);
+        col += vec3(0.55, 0.72, 0.95) * safeFlash * (0.3 + fresnel * 0.5);
 
         // Seamless distant horizon atmospheric blend so ocean skirt vanishes smoothly into sky
         float distCam = length(cameraPosition - vWorldPos);
@@ -186,7 +193,8 @@ export function createOceanMaterial(
 
 /**
  * Flowing Freshwater Stream & Meadow Pond Shader (`waterDepth > 0`).
- * Uses noise-perturbed smooth depth feathering so shorelines curve organically with ZERO blocky tile steps!
+ * Uses noise-perturbed smooth depth feathering so shorelines curve organically with ZERO blocky tile steps,
+ * plus glittering Frozen Stream Ice Bridges driven by `uChemTex.g` and warm fire/hearth reflections via `uChemTex.b`!
  */
 export function createFreshwaterMaterial(uniforms: LightingUniforms): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
@@ -195,9 +203,12 @@ export function createFreshwaterMaterial(uniforms: LightingUniforms): THREE.Shad
     uniforms: {
       uTime: uniforms.uTime,
       uRainIntensity: uniforms.uRainIntensity,
+      uFrostIntensity: uniforms.uFrostIntensity,
+      uReducedMotion: uniforms.uReducedMotion,
       uNightFactor: uniforms.uNightFactor,
       uWorldSize: uniforms.uWorldSize,
       uLightmapTex: uniforms.uLightmapTex,
+      uChemTex: uniforms.uChemTex,
       uSunDir: uniforms.uSunDir,
       uSunColor: uniforms.uSunColor,
       uFogColor: uniforms.uFogColor,
@@ -222,9 +233,12 @@ export function createFreshwaterMaterial(uniforms: LightingUniforms): THREE.Shad
     fragmentShader: /* glsl */ `
       uniform float uTime;
       uniform float uRainIntensity;
+      uniform float uFrostIntensity;
+      uniform float uReducedMotion;
       uniform float uNightFactor;
       uniform vec2 uWorldSize;
       uniform sampler2D uLightmapTex;
+      uniform sampler2D uChemTex;
       uniform vec3 uSunDir;
       uniform vec3 uSunColor;
       uniform vec3 uFogColor;
@@ -246,13 +260,23 @@ export function createFreshwaterMaterial(uniforms: LightingUniforms): THREE.Shad
         float shoreFeather = smoothstep(0.035, 0.22, effDepth);
         if (shoreFeather < 0.02) discard;
 
+        vec2 worldUV = clamp(wp / max(uWorldSize, vec2(1.0)), vec2(0.001), vec2(0.999));
+        vec4 chem = texture2D(uChemTex, worldUV);
+        float chemIce = clamp(chem.g, 0.0, 1.0);
+        float chemHeat = clamp(chem.b, 0.0, 1.0);
+
+        // Frozen Stream Ice Bridge crust masks (uChemTex.g >= 0.62 -> solid walkable ice bridge!)
+        float slushMask = smoothstep(0.24, 0.56, chemIce) * (1.0 - chemHeat * 0.65);
+        float solidIceMask = smoothstep(0.54, 0.72, chemIce) * (1.0 - chemHeat * 0.45);
+
+        float motionScale = mix(1.0, 0.25, uReducedMotion) * mix(1.0, 0.04, solidIceMask);
         vec2 flow = length(vFlowDir) > 0.01 ? normalize(vFlowDir) : vec2(0.0, 1.0);
-        vec2 uv1 = wp * 1.35 - flow * uTime * 1.45;
-        vec2 uv2 = wp * 2.30 - flow * uTime * 2.15 + vec2(3.7, 1.9);
+        vec2 uv1 = wp * 1.35 - flow * uTime * 1.45 * motionScale;
+        vec2 uv2 = wp * 2.30 - flow * uTime * 2.15 * motionScale + vec2(3.7, 1.9);
 
         float r1 = hhValueNoise(uv1);
         float r2 = hhValueNoise(uv2);
-        float streak = smoothstep(0.60, 0.90, (r1 + r2) * 0.5);
+        float streak = smoothstep(0.60, 0.90, (r1 + r2) * 0.5) * (1.0 - solidIceMask * 0.85);
 
         vec3 shallowStream = mix(vec3(0.14, 0.44, 0.54), vec3(0.04, 0.14, 0.24), uNightFactor);
         vec3 deepPond = mix(vec3(0.08, 0.26, 0.38), vec3(0.02, 0.08, 0.17), uNightFactor);
@@ -269,20 +293,38 @@ export function createFreshwaterMaterial(uniforms: LightingUniforms): THREE.Shad
         float spec = pow(max(dot(n, normalize(normalize(uSunDir) + viewDir)), 0.0), 40.0);
         col += uSunColor * spec * 0.72;
 
-        // Rain ripples on streams & meadow ponds
-        if (uRainIntensity > 0.05) {
-          vec2 cell = floor(wp * 2.6);
-          vec2 fr = fract(wp * 2.6) - 0.5;
-          float ph = fract(uTime * 1.9 + hhHash21(cell));
-          float ring = (1.0 - smoothstep(0.0, 0.055, abs(length(fr) - ph * 0.44))) * (1.0 - ph);
-          col += foamTint * ring * uRainIntensity * 0.55;
+        // Glittering Frozen Stream Ice Bridge visualization (crystalline facets + pale blue-white crust)
+        if (slushMask > 0.02) {
+          float iceFacet = hhValueNoise(wp * 5.2);
+          float iceVeins = smoothstep(0.58, 0.82, hhFbm3(wp * 2.4 + vec2(2.3, 6.1)));
+          float crystalGlint = pow(smoothstep(0.70, 0.96, hhValueNoise(wp * 9.6 + viewDir.xz * 1.4)), 2.0);
+          vec3 iceDay = mix(vec3(0.58, 0.84, 0.96), vec3(0.92, 0.98, 1.05), iceFacet * 0.48 + iceVeins * 0.52);
+          vec3 iceNight = mix(vec3(0.24, 0.46, 0.68), vec3(0.62, 0.82, 0.98), iceFacet * 0.45 + iceVeins * 0.55);
+          vec3 iceCol = mix(iceDay, iceNight, uNightFactor * 0.72);
+          // Crisp crystalline shore frost rim & specular glitter
+          float iceRim = smoothstep(0.04, 0.18, effDepth) * (1.0 - smoothstep(0.22, 0.46, effDepth));
+          iceCol += vec3(0.45, 0.72, 0.96) * (crystalGlint * 0.95 + iceRim * 0.35);
+          col = mix(col, iceCol, clamp(slushMask * 0.48 + solidIceMask * 0.50, 0.0, 0.95));
         }
 
-        vec2 worldUV = clamp(wp / max(uWorldSize, vec2(1.0)), vec2(0.001), vec2(0.999));
+        // Rain ripples on unfrozen streams & meadow ponds
+        if (uRainIntensity > 0.05 && solidIceMask < 0.75) {
+          vec2 cell = floor(wp * 2.6);
+          vec2 fr = fract(wp * 2.6) - 0.5;
+          float ph = fract(uTime * mix(1.9, 0.55, uReducedMotion) + hhHash21(cell));
+          float ring = (1.0 - smoothstep(0.0, 0.055, abs(length(fr) - ph * 0.44))) * (1.0 - ph);
+          col += foamTint * ring * uRainIntensity * 0.55 * (1.0 - solidIceMask);
+        }
+
         vec4 lm = texture2D(uLightmapTex, worldUV);
         col += lm.rgb * (0.35 + 0.85 * uNightFactor);
+        // Warm bonfire / brushfire shoreline reflection shimmer
+        if (chemHeat > 0.08) {
+          col += vec3(0.85, 0.36, 0.08) * smoothstep(0.08, 0.85, chemHeat) * 0.28;
+        }
 
-        float alpha = clamp((0.64 + effDepth * 0.22 + streak * 0.14) * shoreFeather, 0.0, 0.88);
+        float baseAlpha = (0.64 + effDepth * 0.22 + streak * 0.14);
+        float alpha = clamp(mix(baseAlpha, 0.95, solidIceMask) * shoreFeather, 0.0, 0.96);
         gl_FragColor = vec4(col, alpha);
       }
     `,
@@ -299,6 +341,7 @@ export function createWaterfallMaterial(uniforms: LightingUniforms): THREE.Shade
     side: THREE.DoubleSide,
     uniforms: {
       uTime: uniforms.uTime,
+      uReducedMotion: uniforms.uReducedMotion,
       uNightFactor: uniforms.uNightFactor,
       uSunColor: uniforms.uSunColor,
       uCavernBlend: uniforms.uCavernBlend,
@@ -316,6 +359,7 @@ export function createWaterfallMaterial(uniforms: LightingUniforms): THREE.Shade
     `,
     fragmentShader: /* glsl */ `
       uniform float uTime;
+      uniform float uReducedMotion;
       uniform float uNightFactor;
       uniform vec3 uSunColor;
       uniform float uCavernBlend;
@@ -328,9 +372,10 @@ export function createWaterfallMaterial(uniforms: LightingUniforms): THREE.Shade
       void main() {
         if (uCavernBlend > 0.015 && vWorldPos.y > mix(19.0, -4.5, uCavernBlend)) discard;
 
-        // Rapid downward frothy cascade streaks
-        float s1 = hhValueNoise(vec2(vUv.x * 8.0, vUv.y * 5.0 - uTime * 3.4));
-        float s2 = hhValueNoise(vec2(vUv.x * 14.0 + 3.1, vUv.y * 8.0 - uTime * 5.1));
+        // Rapid downward frothy cascade streaks (calmed cleanly under reducedMotion)
+        float wfSpeed = mix(1.0, 0.3, uReducedMotion);
+        float s1 = hhValueNoise(vec2(vUv.x * 8.0, vUv.y * 5.0 - uTime * 3.4 * wfSpeed));
+        float s2 = hhValueNoise(vec2(vUv.x * 14.0 + 3.1, vUv.y * 8.0 - uTime * 5.1 * wfSpeed));
         float streaks = smoothstep(0.32, 0.84, s1 * 0.6 + s2 * 0.4);
 
         // Bright foaming crest at top lip and misty plunge pool at bottom

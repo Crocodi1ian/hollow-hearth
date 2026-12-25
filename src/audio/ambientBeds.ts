@@ -25,6 +25,8 @@ export interface AmbientBedLevels {
   readonly streamFlowGain: number;
   readonly waterfallGain: number;
   readonly hearthGain: number;
+  readonly bonfireGain: number;
+  readonly brushfireGain: number;
   readonly fogDroneGain: number;
   readonly lastThunder: ThunderScheduleResult | null;
 }
@@ -33,6 +35,7 @@ export interface AmbientOneShotCallbacks {
   readonly onOwlHoot?: (time: number, pan: number) => void;
   readonly onCrowCaw?: (time: number, pan: number) => void;
   readonly onFishSplash?: (time: number, pan: number) => void;
+  readonly onBonfireCrackle?: (worldX: number, worldY: number) => void;
 }
 
 /**
@@ -110,6 +113,11 @@ export class AmbientBeds {
   private hearthFilter: BiquadFilterNode | null = null;
   private hearthGain: GainNode | null = null;
 
+  // Rev 5.0 Outdoor Bonfire & Brushfire proximity crackle bed
+  private fireBedSource: AudioBufferSourceNode | null = null;
+  private fireBedFilter: BiquadFilterNode | null = null;
+  private fireBedGain: GainNode | null = null;
+
   // Sea-Fog eerie dusk/night drone
   private fogDroneOsc: OscillatorNode | null = null;
   private fogDroneFilter: BiquadFilterNode | null = null;
@@ -117,6 +125,7 @@ export class AmbientBeds {
 
   // Ambient organic one-shot timers
   private crackleTimer = 0.45;
+  private bonfireCaptionTimer = 4.5;
   private dropletTimer = 0.65;
   private shutterTimer = 4.2;
   private owlTimer = 8.5;
@@ -135,6 +144,8 @@ export class AmbientBeds {
     streamFlowGain: 0.0001,
     waterfallGain: 0.0001,
     hearthGain: 0.0001,
+    bonfireGain: 0.0001,
+    brushfireGain: 0.0001,
     fogDroneGain: 0.0001,
     lastThunder: null,
   };
@@ -159,6 +170,7 @@ export class AmbientBeds {
     this.initOceanSurfBed();
     this.initWaterFlowBeds();
     this.initHearthBed();
+    this.initFireBed();
     this.initSeaFogDrone();
   }
 
@@ -439,6 +451,32 @@ export class AmbientBeds {
     }
   }
 
+  private initFireBed(): void {
+    try {
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.pinkNoise;
+      src.loop = true;
+
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.value = 460;
+      filter.Q.value = 1.1;
+
+      const gain = this.ctx.createGain();
+      gain.gain.value = 0.0001;
+
+      src.connect(filter);
+      filter.connect(gain);
+      gain.connect(this.surfaceDest);
+
+      this.fireBedSource = src;
+      this.fireBedFilter = filter;
+      this.fireBedGain = gain;
+    } catch {
+      // Safe fallback
+    }
+  }
+
   private initSeaFogDrone(): void {
     try {
       const osc = this.ctx.createOscillator();
@@ -508,6 +546,7 @@ export class AmbientBeds {
     startSource(this.waterfallSource, 0.91);
 
     startSource(this.hearthSource, 0.5);
+    startSource(this.fireBedSource, 0.87);
     startOsc(this.fogDroneOsc);
   }
 
@@ -596,11 +635,19 @@ export class AmbientBeds {
     setParamTarget(this.waterfallGain?.gain, waterfallTarget, now, 0.38);
     setParamTarget(this.waterfallFilter?.frequency, 520 + waterfallProx * 280, now, 0.45);
 
-    // 5. Cabin Hearth fireplace bed (warmer & cozier in rain/storm/frost, softly attenuated underground)
+    // 5. Cabin Hearth fireplace bed + Rev 5.0 Outdoor Bonfire & Brushfire proximity crackle bed
     const distToCabin = Math.hypot(cameraX - snapshot.cabinCenterX, cameraY - snapshot.cabinCenterY);
     const warmthNorm = clampNum(snapshot.cabinWarmth / 100, 0.12, 1);
     const hearthProx = clampNum(1 - distToCabin / 14, 0.05, 1);
-    const hearthPresence = onSurface ? warmthNorm * hearthProx : 0;
+    const { bonfireProx, bonfireX, bonfireY, brushfireProx } = this.sampleFireProximity(
+      snapshot,
+      cameraX,
+      cameraY,
+    );
+    const bonfireNightBoost = snapshot.activeEvent?.id === 'bonfire_music_night' ? 1.35 : 1.0;
+    const hearthPresence = onSurface
+      ? Math.max(warmthNorm * hearthProx, bonfireProx * 0.95 * bonfireNightBoost)
+      : 0;
     const cozyWeatherBoost =
       rainIntensity > 0.25 || frostIntensity > 0.35 || weatherId === 'thunderstorm' ? 1.24 : 1.0;
     const hearthLevel =
@@ -609,6 +656,23 @@ export class AmbientBeds {
         : 0.0001;
     setParamTarget(this.hearthGain?.gain, hearthLevel, now, 0.35);
     setParamTarget(this.hearthFilter?.frequency, 170 + warmthNorm * 130, now, 0.4);
+
+    const bonfireTarget =
+      ambienceEnabled && onSurface && bonfireProx > 0.02
+        ? (0.004 + bonfireProx * 0.05) * bonfireNightBoost
+        : 0.0001;
+    const brushfireTarget =
+      ambienceEnabled && onSurface && brushfireProx > 0.02
+        ? 0.008 + brushfireProx * 0.072
+        : 0.0001;
+    const fireBedTarget = Math.max(bonfireTarget, brushfireTarget);
+    setParamTarget(this.fireBedGain?.gain, fireBedTarget, now, 0.32);
+    setParamTarget(
+      this.fireBedFilter?.frequency,
+      brushfireProx > bonfireProx ? 620 + brushfireProx * 280 : 380 + bonfireProx * 140,
+      now,
+      0.38,
+    );
 
     // 6. Sea-Fog & Coastal Mist low drone
     const localSeaFog = grid.seaFogCurr?.[camIdx] ?? 0;
@@ -632,6 +696,8 @@ export class AmbientBeds {
       streamFlowGain: streamTarget,
       waterfallGain: waterfallTarget,
       hearthGain: hearthLevel,
+      bonfireGain: bonfireTarget,
+      brushfireGain: brushfireTarget,
       fogDroneGain: fogDroneLevel,
       lastThunder: this.levels.lastThunder,
     };
@@ -639,15 +705,26 @@ export class AmbientBeds {
     // 7. Organic ambient one-shots (surface only)
     if (!ambienceEnabled || !onSurface) return;
 
-    // Cabin hearth crackle pops
+    // Cabin hearth, bonfire & active brushfire crackle pops
     this.crackleTimer -= dt;
     if (this.crackleTimer <= 0) {
+      const intenseFire = brushfireProx > 0.2 || bonfireProx > 0.35;
       this.crackleTimer =
-        snapshot.cabinWarmth >= 70
-          ? this.rng.range(0.22, 0.68)
+        intenseFire || snapshot.cabinWarmth >= 70
+          ? this.rng.range(0.22, 0.65)
           : this.rng.range(0.55, 1.35);
-      if (hearthPresence > 0.2) {
-        this.playHearthCracklePop(now + 0.01, hearthPresence * cozyWeatherBoost);
+      const cracklePresence = Math.max(hearthPresence * cozyWeatherBoost, brushfireProx * 1.15);
+      if (cracklePresence > 0.2) {
+        this.playHearthCracklePop(now + 0.01, cracklePresence);
+      }
+    }
+
+    // Periodic bonfire crackle caption callback when camera is beside a lit bonfire
+    if (bonfireProx > 0.25 && bonfireX !== null && bonfireY !== null) {
+      this.bonfireCaptionTimer -= dt;
+      if (this.bonfireCaptionTimer <= 0) {
+        this.bonfireCaptionTimer = this.rng.range(5.5, 9.5);
+        callbacks.onBonfireCrackle?.(bonfireX, bonfireY);
       }
     }
 
@@ -802,6 +879,63 @@ export class AmbientBeds {
     return result;
   }
 
+  private sampleFireProximity(
+    snapshot: WorldSnapshot,
+    cameraX: number,
+    cameraY: number,
+  ): {
+    bonfireProx: number;
+    bonfireX: number | null;
+    bonfireY: number | null;
+    brushfireProx: number;
+  } {
+    let bonfireProx = 0;
+    let bonfireX: number | null = null;
+    let bonfireY: number | null = null;
+
+    if (snapshot.activeEvent?.id === 'bonfire_music_night') {
+      const fx = snapshot.activeEvent.focusX;
+      const fy = snapshot.activeEvent.focusY;
+      const d = Math.hypot(cameraX - fx, cameraY - fy);
+      bonfireProx = clampNum(1 - d / 18, 0.25, 1);
+      bonfireX = fx;
+      bonfireY = fy;
+    }
+
+    if (snapshot.buildings) {
+      for (const b of snapshot.buildings.values()) {
+        if (b.defId !== 'hearth_bonfire' || b.ruined || b.layer !== 0) continue;
+        const bx = b.tx + b.width * 0.5;
+        const by = b.ty + b.height * 0.5;
+        const d = Math.hypot(cameraX - bx, cameraY - by);
+        const prox = clampNum(1 - d / 14, 0, 1);
+        if (prox > bonfireProx) {
+          bonfireProx = prox;
+          bonfireX = bx;
+          bonfireY = by;
+        }
+      }
+    }
+
+    let brushfireProx = 0;
+    const chem = snapshot.chemistry;
+    if (chem && chem.activeFireCount > 0 && chem.width > 0) {
+      const count = Math.min(chem.activeFireCount, chem.activeFireIndices.length);
+      for (let i = 0; i < count; i++) {
+        const idx = chem.activeFireIndices[i];
+        const intensity = (chem.fire[idx] ?? 0) / 255;
+        if (intensity <= 0.02) continue;
+        const fx = (idx % chem.width) + 0.5;
+        const fy = Math.floor(idx / chem.width) + 0.5;
+        const d = Math.hypot(cameraX - fx, cameraY - fy);
+        const prox = clampNum(1 - d / 14, 0, 1) * intensity;
+        if (prox > brushfireProx) brushfireProx = prox;
+      }
+    }
+
+    return { bonfireProx, bonfireX, bonfireY, brushfireProx };
+  }
+
   private sampleWaterFlowProximity(
     snapshot: WorldSnapshot,
     cameraX: number,
@@ -942,6 +1076,7 @@ export class AmbientBeds {
       safeStop(this.streamLfo);
       safeStop(this.waterfallSource);
       safeStop(this.hearthSource);
+      safeStop(this.fireBedSource);
       safeStop(this.fogDroneOsc);
       this.loopsStarted = false;
     }
@@ -990,6 +1125,10 @@ export class AmbientBeds {
     safeDisconnect(this.hearthFilter);
     safeDisconnect(this.hearthGain);
 
+    safeDisconnect(this.fireBedSource);
+    safeDisconnect(this.fireBedFilter);
+    safeDisconnect(this.fireBedGain);
+
     safeDisconnect(this.fogDroneOsc);
     safeDisconnect(this.fogDroneFilter);
     safeDisconnect(this.fogDroneGain);
@@ -1029,6 +1168,9 @@ export class AmbientBeds {
     this.hearthSource = null;
     this.hearthFilter = null;
     this.hearthGain = null;
+    this.fireBedSource = null;
+    this.fireBedFilter = null;
+    this.fireBedGain = null;
     this.fogDroneOsc = null;
     this.fogDroneFilter = null;
     this.fogDroneGain = null;

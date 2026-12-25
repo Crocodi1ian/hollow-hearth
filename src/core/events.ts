@@ -4,9 +4,11 @@ import type {
   BuildingId,
   CavernBiomeId,
   CropId,
+  EmergentEventId,
   EnemyId,
   EntityId,
   JobId,
+  MoodletId,
   MoonModifier,
   ObstacleKind,
   OnboardingStepId,
@@ -16,8 +18,11 @@ import type {
   RecipeId,
   ResourceCost,
   ResourceId,
+  RumorKind,
+  SandboxRules,
   ShrineId,
   SpeechTopic,
+  TerraformToolId,
   WarmthTier,
   WeatherId,
   WildlifeId,
@@ -29,7 +34,7 @@ export type SimEventMap = {
     tx: number;
     ty: number;
     chunkIdx: number;
-    reason: 'till' | 'water' | 'path' | 'obstacle' | 'building';
+    reason: 'till' | 'water' | 'path' | 'obstacle' | 'building' | 'terraform';
     layer?: WorldLayer;
   };
   'obstacle:hit': {
@@ -221,6 +226,88 @@ export type SimEventMap = {
     layer: WorldLayer;
     kind: 'wildflower' | 'glowcap';
   };
+  // Rev 5.0 Systemic Chemistry, Sandbox, Moodlets, Rumors, Wishes, Events & Wildlife Taming
+  'chemistry:fireIgnited': {
+    tx: number;
+    ty: number;
+    cause: 'lightning' | 'gale_spark' | 'test';
+  };
+  'chemistry:fireExtinguished': {
+    tx: number;
+    ty: number;
+    by: 'rain' | 'stream' | 'pip' | 'villager' | 'player' | 'burnout';
+    villagerId?: EntityId;
+  };
+  'chemistry:iceChanged': {
+    tx: number;
+    ty: number;
+    frozen: boolean;
+  };
+  'chemistry:volunteerSprouted': {
+    tx: number;
+    ty: number;
+    kind: 'cinder_pumpkin' | 'cinder_apple' | 'glowcap_mushroom' | 'wildflower';
+    layer: WorldLayer;
+  };
+  'chemistry:windChime': {
+    wx: number;
+    wy: number;
+    windSpeed: number;
+    pitchIdx: number;
+  };
+  'sandbox:terraformed': {
+    tx: number;
+    ty: number;
+    tool: TerraformToolId;
+    waterChanged: boolean;
+  };
+  'sandbox:rulesChanged': {
+    rules: SandboxRules;
+  };
+  'villager:moodletGained': {
+    villagerId: EntityId;
+    moodletId: MoodletId;
+    label: string;
+    delta: number;
+  };
+  'villager:rumorShared': {
+    fromId: EntityId;
+    toId: EntityId;
+    rumorId: string;
+    kind: RumorKind;
+    tx: number;
+    ty: number;
+    layer: WorldLayer;
+  };
+  'villager:wishFulfilled': {
+    villagerId: EntityId;
+    wishId: string;
+    title: string;
+    wx: number;
+    wy: number;
+  };
+  'event:started': {
+    eventId: EmergentEventId;
+    label: string;
+    focusX: number;
+    focusY: number;
+  };
+  'event:ended': {
+    eventId: EmergentEventId;
+  };
+  'wildlife:befriended': {
+    wildlifeId: WildlifeId;
+    trust: number;
+    wx: number;
+    wy: number;
+  };
+  'wildlife:trinketDropped': {
+    wildlifeId: WildlifeId;
+    wx: number;
+    wy: number;
+    resourceId: ResourceId;
+    amount: number;
+  };
   'onboarding:advanced': { step: OnboardingStepId };
   'notice:feedback': {
     code:
@@ -230,7 +317,14 @@ export type SimEventMap = {
       | 'legacy_migrated'
       | 'lighthouse_victory'
       | 'cavern_discovered'
-      | 'weather_storm_warning';
+      | 'weather_storm_warning'
+      | 'brushfire_ignited'
+      | 'brushfire_doused'
+      | 'ice_bridge_formed'
+      | 'emergent_event_started'
+      | 'rumor_learned'
+      | 'wish_fulfilled'
+      | 'wildlife_trinket';
     severity: 'info' | 'good' | 'warn';
     param?: string;
   };

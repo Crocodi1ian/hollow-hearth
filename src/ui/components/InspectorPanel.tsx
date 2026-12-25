@@ -315,6 +315,7 @@ export function InspectorPanel(): JSX.Element {
           <span class="hh-tag hh-tag--mint">
             <Droplets size={12} /> {hydrationLabel}
           </span>
+          {crop.ashEnriched && <span class="hh-tag hh-tag--gold">Ash-Enriched (+40% growth)</span>}
           {crop.frostChilled && <span class="hh-tag hh-tag--warn">Highland Frost Chill (-15%)</span>}
         </div>
 
@@ -483,7 +484,7 @@ export function InspectorPanel(): JSX.Element {
     }
   }
 
-  // 7. FALLBACK TILE & TOPOGRAPHY INSPECTOR
+  // 7. FALLBACK TILE, TOPOGRAPHY & WORLD CHEMISTRY INSPECTOR
   return (
     <div class="hh-card" data-testid="inspector-fallback">
       <strong>
@@ -494,16 +495,53 @@ export function InspectorPanel(): JSX.Element {
             : 'Tap any Structure, Crop, Portal, or Villager'}
       </strong>
       {ctx ? (
-        <div class="hh-tag-row">
-          <span class="hh-tag hh-num">Elevation {ctx.elevationM.toFixed(1)}m</span>
-          <span class="hh-tag hh-num">Wetness {Math.round(ctx.wetnessPct)}%</span>
-          <span class="hh-tag hh-num">Temp {Math.round(ctx.temperatureC)}°C</span>
-          {ctx.layer === 0 && <span class="hh-tag hh-num">Miasma {Math.round(ctx.miasmaPct)}%</span>}
-        </div>
+        <>
+          <div class="hh-tag-row">
+            <span class="hh-tag hh-num">Elevation {ctx.elevationM.toFixed(1)}m</span>
+            <span class="hh-tag hh-num">Wetness {Math.round(ctx.wetnessPct)}%</span>
+            <span class="hh-tag hh-num">Temp {Math.round(ctx.temperatureC)}°C</span>
+            {ctx.layer === 0 && <span class="hh-tag hh-num">Miasma {Math.round(ctx.miasmaPct)}%</span>}
+          </div>
+          {ctx.chemistry && (
+            <div class="hh-tag-row" data-testid="inspector-chemistry-tags">
+              <span class="hh-tag hh-num">Fertility {Math.round(ctx.chemistry.fertilityPct)}%</span>
+              {ctx.chemistry.heatPct >= 15 && (
+                <span class="hh-tag hh-tag--gold hh-num">Warmth {Math.round(ctx.chemistry.heatPct)}%</span>
+              )}
+              {ctx.chemistry.ashPct >= 10 && (
+                <span class="hh-tag hh-tag--gold hh-num">Ash-Enriched (+40%)</span>
+              )}
+              {ctx.chemistry.aromaPct >= 15 && (
+                <span class="hh-tag hh-tag--mint hh-num">Bakery Aroma</span>
+              )}
+              {ctx.chemistry.isFrozenIce && (
+                <span class="hh-tag hh-tag--mint">Walkable Frozen Ice</span>
+              )}
+              {ctx.chemistry.fireIntensity > 0 && (
+                <span class="hh-tag hh-tag--warn">Active Brushfire!</span>
+              )}
+            </div>
+          )}
+          {ctx.chemistry && ctx.chemistry.fireIntensity > 0 && (
+            <div class="hh-btn-row">
+              <button
+                type="button"
+                class="hh-btn hh-btn--primary hh-btn--sm"
+                onClick={() => {
+                  callbacks.onUiClick();
+                  callbacks.onDispatch({ type: 'DOUSE_FIRE', tx: ctx.tx, ty: ctx.ty });
+                }}
+              >
+                <Droplets size={14} />
+                Douse Brushfire
+              </button>
+            </div>
+          )}
+        </>
       ) : (
         <p class="hh-muted-note">
           Inspect buildings to upgrade, repair, or install Crystal Lenses; tap Cave Portals to dive
-          into subterranean crystal tunnels.
+          into subterranean crystal tunnels; tap burning tiles to douse brushfires into rich ash soil.
         </p>
       )}
     </div>

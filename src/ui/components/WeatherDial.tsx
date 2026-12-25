@@ -1,5 +1,8 @@
 import type { JSX } from 'preact';
+import { useRef } from 'preact/hooks';
 import { useHud } from '../context.ts';
+import { useFloatingPopover } from '../hooks/useFloatingPopover.ts';
+import { useFocusTrap } from '../hooks/useFocusTrap.ts';
 import {
   Droplets,
   Gauge,
@@ -13,17 +16,39 @@ import { formatWindCompass } from '../store.ts';
 
 /**
  * Live Weather & Wind Compass Dial inside the Top-Left pod.
- * Clicking opens a crisp 24-hour Barometer Forecast popover whose backdrop
- * stops pointer propagation so dismissing NEVER leaks clicks onto the 3D world!
+ * Uses `@floating-ui/dom` (respecting foldable viewport segments!) + `focus-trap`
+ * so the 24-hour Barometer Forecast never clips off-screen, leaks focus, or straddles a hinge!
  */
 export function WeatherDial(): JSX.Element {
   const { content, store, callbacks } = useHud();
   const weather = store.weatherSignal.value;
   const open = store.barometerOpenSignal.value;
+  const metrics = store.viewportMetricsSignal.value;
   const def = content.weathers.get(weather.current);
   const nextDef = content.weathers.get(weather.forecastNext);
   const windDir = formatWindCompass(weather.windAngle);
   const tempC = Math.round(weather.temperatureC);
+
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
+
+  useFloatingPopover({
+    open,
+    anchorRef: triggerRef,
+    floatingRef: popoverRef,
+    placement: 'bottom-start',
+    offsetPx: 8,
+    segments: metrics.segments,
+  });
+
+  useFocusTrap({
+    active: open,
+    containerRef: popoverRef,
+    onDeactivate: () => store.setBarometerOpen(false),
+    allowOutsideClick: true,
+    escapeDeactivates: true,
+    returnFocusOnDeactivate: true,
+  });
 
   const trendLabel =
     weather.pressureTrend > 0
@@ -41,6 +66,7 @@ export function WeatherDial(): JSX.Element {
   return (
     <div class="hh-weather-anchor">
       <button
+        ref={triggerRef}
         type="button"
         class={open ? 'hh-weather-dial is-active' : 'hh-weather-dial'}
         aria-expanded={open}
@@ -70,6 +96,8 @@ export function WeatherDial(): JSX.Element {
             onClick={stopBackdrop}
           />
           <div
+            ref={popoverRef}
+            tabIndex={-1}
             class="hh-popover hh-barometer-popover hh-interactive"
             role="dialog"
             aria-label="24-Hour Weather Barometer Forecast"
@@ -122,7 +150,9 @@ export function WeatherDial(): JSX.Element {
                 <span class="hh-baro-k">Humidity / Tide</span>
                 <strong class="hh-baro-v hh-num">
                   {Math.round(weather.humidity * 100)}% ·{' '}
-                  {weather.tideHeight >= 0 ? `+${weather.tideHeight.toFixed(2)}m` : `${weather.tideHeight.toFixed(2)}m`}
+                  {weather.tideHeight >= 0
+                    ? `+${weather.tideHeight.toFixed(2)}m`
+                    : `${weather.tideHeight.toFixed(2)}m`}
                 </strong>
               </div>
             </div>
@@ -144,24 +174,26 @@ export function WeatherDial(): JSX.Element {
 
             <div class="hh-baro-effects">
               {def.autoWatersCrops && (
-                <span class="hh-chip hh-chip--mint">Rain auto-waters outdoor crops</span>
+                <span class="hh-chip hh-chip--mint">Rain auto-waters crops &amp; douses fire</span>
               )}
               {def.triggersShelter && (
                 <span class="hh-chip hh-chip--warn">Villagers shelter indoors &amp; in caves</span>
               )}
               {def.windmillEmberMult > 1.2 && (
                 <span class="hh-chip hh-chip--gold">
-                  Windmills {def.windmillEmberMult.toFixed(1)}× Embers
+                  Windmills {def.windmillEmberMult.toFixed(1)}× Embers · Wind chimes sing
                 </span>
               )}
               {def.frostIntensity > 0.3 && (
-                <span class="hh-chip hh-chip--ice">Frostleaf Mint 2× yield · Warm highland crops</span>
+                <span class="hh-chip hh-chip--ice">
+                  Streams freeze into walkable Ice Bridges · Frostleaf Mint 2×
+                </span>
               )}
               {!def.autoWatersCrops &&
                 !def.triggersShelter &&
                 def.windmillEmberMult <= 1.2 &&
                 def.frostIntensity <= 0.3 && (
-                  <span class="hh-chip hh-chip--gold">Clear skies · Ideal tending &amp; exploration</span>
+                  <span class="hh-chip hh-chip--gold">Clear skies · Ideal tending &amp; sculpting</span>
                 )}
             </div>
           </div>

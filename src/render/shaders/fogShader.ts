@@ -32,6 +32,8 @@ export function createMiasmaCloudMaterial(
       uWindDir: uniforms.uWindDir,
       uWindSpeed: uniforms.uWindSpeed,
       uLightningFlash: uniforms.uLightningFlash,
+      uReduceFlashes: uniforms.uReduceFlashes,
+      uReducedMotion: uniforms.uReducedMotion,
       uNightFactor: uniforms.uNightFactor,
       uWorldSize: uniforms.uWorldSize,
       uFieldTex: uniforms.uFieldTex,
@@ -47,6 +49,7 @@ export function createMiasmaCloudMaterial(
     },
     vertexShader: /* glsl */ `
       uniform float uTime;
+      uniform float uReducedMotion;
       uniform float uLayerHeight;
 
       varying vec3 vWorldPos;
@@ -54,7 +57,8 @@ export function createMiasmaCloudMaterial(
       void main() {
         vec4 wp4 = modelMatrix * vec4(position, 1.0);
         // Gentle slow vertical billowing so mist sheets feel volumetric
-        float billow = sin(wp4.x * 0.14 + uTime * 0.35) * cos(wp4.z * 0.13 - uTime * 0.28) * 0.65;
+        float mScale = mix(1.0, 0.22, uReducedMotion);
+        float billow = sin(wp4.x * 0.14 + uTime * 0.35 * mScale) * cos(wp4.z * 0.13 - uTime * 0.28 * mScale) * 0.65 * mix(1.0, 0.4, uReducedMotion);
         wp4.y = uLayerHeight + billow;
         vWorldPos = wp4.xyz;
         gl_Position = projectionMatrix * viewMatrix * wp4;
@@ -65,6 +69,8 @@ export function createMiasmaCloudMaterial(
       uniform vec2 uWindDir;
       uniform float uWindSpeed;
       uniform float uLightningFlash;
+      uniform float uReduceFlashes;
+      uniform float uReducedMotion;
       uniform float uNightFactor;
       uniform vec2 uWorldSize;
       uniform sampler2D uFieldTex;
@@ -100,7 +106,7 @@ export function createMiasmaCloudMaterial(
 
         // Parallax counter-drifting volumetric wispy clouds
         vec2 windD = length(uWindDir) > 0.01 ? normalize(uWindDir) : vec2(0.75, 0.45);
-        vec2 drift = windD * uTime * uDriftSpeed * (0.65 + uWindSpeed * 0.9);
+        vec2 drift = windD * uTime * uDriftSpeed * (0.65 + uWindSpeed * 0.9) * mix(1.0, 0.22, uReducedMotion);
         float c1 = hhFbm3(wp * uNoiseScale + drift);
         float c2 = hhFbm3(wp * (uNoiseScale * 1.75) - drift * 0.65 + vec2(11.3, 6.7));
         float cloud = smoothstep(0.22, 0.82, c1 * 0.65 + c2 * 0.35);
@@ -110,7 +116,7 @@ export function createMiasmaCloudMaterial(
         float edgeGlow = clamp(field.a * 0.9 + lm.a * 0.75, 0.0, 1.0);
         vec3 col = mix(uMiasmaColor, uMiasmaWispColor, cloud);
         col += lm.rgb * (0.45 + 0.55 * uNightFactor) * 0.85;
-        col += vec3(0.55, 0.72, 1.0) * uLightningFlash * (0.55 + cloud * 0.55);
+        col += vec3(0.55, 0.72, 1.0) * uLightningFlash * (1.0 - uReduceFlashes) * (0.55 + cloud * 0.55);
 
         // Soft outer border feathering so mist never clips in a harsh square over the ocean
         float edgeFeather =
@@ -154,6 +160,8 @@ export function createSeaFogMaterial(
       uWindDir: uniforms.uWindDir,
       uWindSpeed: uniforms.uWindSpeed,
       uLightningFlash: uniforms.uLightningFlash,
+      uReduceFlashes: uniforms.uReduceFlashes,
+      uReducedMotion: uniforms.uReducedMotion,
       uWorldSize: uniforms.uWorldSize,
       uFieldTex: uniforms.uFieldTex,
       uLightmapTex: uniforms.uLightmapTex,
@@ -164,11 +172,13 @@ export function createSeaFogMaterial(
     },
     vertexShader: /* glsl */ `
       uniform float uTime;
+      uniform float uReducedMotion;
       varying vec3 vWorldPos;
 
       void main() {
         vec4 wp4 = modelMatrix * vec4(position, 1.0);
-        float surge = sin(wp4.x * 0.22 + uTime * 0.85) * cos(wp4.z * 0.2 + uTime * 0.65) * 0.34;
+        float mScale = mix(1.0, 0.25, uReducedMotion);
+        float surge = sin(wp4.x * 0.22 + uTime * 0.85 * mScale) * cos(wp4.z * 0.2 + uTime * 0.65 * mScale) * 0.34 * mix(1.0, 0.4, uReducedMotion);
         wp4.y = 1.95 + surge;
         vWorldPos = wp4.xyz;
         gl_Position = projectionMatrix * viewMatrix * wp4;
@@ -179,6 +189,8 @@ export function createSeaFogMaterial(
       uniform vec2 uWindDir;
       uniform float uWindSpeed;
       uniform float uLightningFlash;
+      uniform float uReduceFlashes;
+      uniform float uReducedMotion;
       uniform vec2 uWorldSize;
       uniform sampler2D uFieldTex;
       uniform sampler2D uLightmapTex;
@@ -211,7 +223,7 @@ export function createSeaFogMaterial(
         if (seaFog < 0.03) discard;
 
         vec2 windD = length(uWindDir) > 0.01 ? normalize(uWindDir) : vec2(0.8, 0.35);
-        vec2 advect = windD * uTime * (0.55 + uWindSpeed * 1.25);
+        vec2 advect = windD * uTime * (0.55 + uWindSpeed * 1.25) * mix(1.0, 0.24, uReducedMotion);
         float w1 = hhFbm3(wp * 0.16 - advect);
         float w2 = hhValueNoise(wp * 0.34 - advect * 1.4 + vec2(7.1, 13.4));
         float tendrils = smoothstep(0.20, 0.85, w1 * 0.7 + w2 * 0.3);
@@ -222,7 +234,7 @@ export function createSeaFogMaterial(
         float recoilRim = smoothstep(0.14, 0.45, field.a) * (1.0 - smoothstep(0.45, 0.75, field.a));
         vec4 lm = texture2D(uLightmapTex, worldUV);
         col += vec3(0.14, 0.48, 0.46) * recoilRim + lm.rgb * 0.42;
-        col += vec3(0.55, 0.88, 1.0) * uLightningFlash * 0.45;
+        col += vec3(0.55, 0.88, 1.0) * uLightningFlash * (1.0 - uReduceFlashes) * 0.45;
 
         float alpha = clamp(seaFog * (0.42 + tendrils * 0.58) * 0.60 * valleyMask * (1.0 - uCavernBlend * 2.2), 0.0, 0.58);
         if (alpha < 0.01) discard;

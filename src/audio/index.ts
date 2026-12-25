@@ -14,6 +14,24 @@ export {
   type AudioCueTrace,
 } from './audioUtils.ts';
 export {
+  CAPTION_DEDUP_MS,
+  CAPTION_MAX_PER_WINDOW,
+  CAPTION_WINDOW_MS,
+  COMPASS_BEARINGS,
+  COMPASS_CENTER_RADIUS_TILES,
+  compassToSoundBearing,
+  computeCompassBearing,
+  computeSoundBearingFromPan,
+  extractEventWorldCoords,
+  mapSimEventToCaptionSpec,
+  SoundCaptionBridge,
+  type CaptionCueSpec,
+  type CompassBearing,
+  type EmitCaptionInput,
+  type SpatialSoundCaptionEvent,
+  type WorldPoint2D,
+} from './captions.ts';
+export {
   CAVERN_IR_DURATION_SEC,
   CAVERN_IR_SEED,
   CAVERN_OCCLUSION_HZ,

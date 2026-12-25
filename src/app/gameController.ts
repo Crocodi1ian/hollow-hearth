@@ -5,26 +5,38 @@ import type { GameCommand } from '../core/commands.ts';
 import type { SimEvent } from '../core/events.ts';
 import type {
   ActionReason,
+  ActiveInputModality,
   BuildingCategory,
   BuildingId,
   CommandResult,
+  EmergentEventId,
+  SandboxRules,
   SimSpeed,
   WeatherId,
   WorldLayer,
 } from '../core/types.ts';
 import type { MigratedSourceVersion } from '../persistence/codec.ts';
 import type { SaveManager } from '../persistence/saveManager.ts';
-import { InputManager, isEditableElement } from '../platform/inputManager.ts';
-import type {
-  DrawerKind,
-  HudActionCallbacks,
-  InputAction,
-  InteractionMode,
-  IPlatformAdapter,
-  MinimapMode,
-  ProjectedScreenPoint,
-  UserPrefs,
-  ViewportProfile,
+import { InputManager, isEditableElement, isInteractiveControl } from '../platform/inputManager.ts';
+import {
+  clampUiScalePct,
+  uiScalePctToPref,
+} from '../platform/storage.ts';
+import {
+  DEFAULT_ACCESSIBILITY_PREFS,
+  type AccessibilityPrefs,
+  type DrawerKind,
+  type GovernorTelemetry,
+  type HudActionCallbacks,
+  type InputAction,
+  type InteractionMode,
+  type IPlatformAdapter,
+  type MinimapMode,
+  type ProjectedScreenPoint,
+  type SoundCaptionEvent,
+  type UserPrefs,
+  type ViewportMetrics,
+  type ViewportProfile,
 } from '../platform/types.ts';
 import {
   createGameRenderer3D,
@@ -33,7 +45,7 @@ import {
   type GameRenderer3D,
   type GameRenderer3DPerfStats,
 } from '../render/index.ts';
-import type { SimulationEngine } from '../sim/engine.ts';
+import { igniteBrushfire, type SimulationEngine } from '../sim/index.ts';
 import type { NewGameOptions, SimState } from '../sim/types.ts';
 import {
   mountHud,
@@ -41,18 +53,41 @@ import {
   type EdgeThreatIndicator,
   type InspectorTileContext,
   type MountedHud,
+  type SoundCaptionItem,
   type WorldCalloutItem,
 } from '../ui/index.ts';
 import {
   BIOME_INDEX_TO_ID,
   CAVERN_BIOME_INDEX_TO_ID,
   TerrainId,
+  TILE_FLAG_FROZEN_ICE,
   TILE_FLAG_TILLED,
 } from '../world/types.ts';
+
+export interface SnapshotSummary {
+  readonly tick: number;
+  readonly day: number;
+  readonly phase: string;
+  readonly activeLayer: WorldLayer;
+  readonly terrainVersion: number;
+  readonly waterVersion: number;
+  readonly chemistryVersion: number;
+  readonly activeFireCount: number;
+  readonly frozenTileCount: number;
+  readonly wildlifeCount: number;
+  readonly villagersCount: number;
+  readonly buildingsCount: number;
+  readonly cropsCount: number;
+  readonly activeEventId: EmergentEventId | null;
+}
 
 export interface HollowHearthDebugApi {
   getPerfStats(): GameRenderer3DPerfStats;
   getPerf(): GameRenderer3DPerfStats;
+  getGovernorTelemetry(): GovernorTelemetry | null;
+  getViewportMetrics(): ViewportMetrics;
+  getViewportProfile(): ViewportProfile;
+  getSnapshotSummary(): SnapshotSummary;
   getStateSummary(): {
     day: number;
     phase: string;
@@ -81,11 +116,16 @@ export interface HollowHearthDebugApi {
     buildingsCount: number;
     cropsCount: number;
     enemiesCount: number;
+    activeFireCount: number;
+    frozenTileCount: number;
+    activeEventId: EmergentEventId | null;
     onboardingStep: string;
     showTitle: boolean;
     activeDrawer: DrawerKind;
     mode: InteractionMode;
     viewportTier: string;
+    foldPosture: string;
+    uiScalePct: number;
     perf: GameRenderer3DPerfStats;
   };
   getEngine(): SimulationEngine;
@@ -93,9 +133,14 @@ export interface HollowHearthDebugApi {
   getViewModel(): ReturnType<SimulationEngine['getUiViewModel']>;
   getUiStore(): UiSignalStore;
   getRenderer(): GameRenderer3D;
-  getViewportProfile(): ViewportProfile;
   setWeatherOverride(weatherId: WeatherId | null): CommandResult;
   setActiveLayer(layer: WorldLayer, portalId?: number): CommandResult;
+  setSandboxRules(patch: Partial<SandboxRules>): CommandResult;
+  triggerEvent(eventId: EmergentEventId | null): CommandResult;
+  igniteTestFire(tx?: number, ty?: number): boolean;
+  setUiScalePct(pct: number): void;
+  setA11yPrefs(patch: Partial<AccessibilityPrefs>): void;
+  getCaptions(): readonly SoundCaptionItem[];
   focusPortal(portalId?: number): boolean;
   dispatch(cmd: GameCommand): CommandResult;
   stepTicks(ticks: number): void;
@@ -138,6 +183,8 @@ const FAILURE_TOASTS: Partial<Record<ActionReason, string>> = {
   tier_locked: 'Reclaim more of the island to unlock this tier.',
   occupied: 'That tile is already occupied.',
   invalid_terrain: 'Cannot build or plant on that terrain.',
+  too_steep: 'That slope is too steep — smooth it with Smooth Terrace [L] first.',
+  protected_landmark: 'Cannot terraform directly over the Cabin, Shrines, Buildings, or Ocean Moat.',
   no_seeds: 'Out of seeds — tap the + button on a seed card to buy more.',
   cooldown: 'Hearth Spark is still recharging.',
   already_done_today: 'Already tended today — check back tomorrow morning.',
@@ -149,8 +196,12 @@ const FAILURE_TOASTS: Partial<Record<ActionReason, string>> = {
   max_level: 'Already upgraded to maximum level.',
   cannot_salvage_civic: 'Cabin Hearth and Grand Lighthouse are permanent island landmarks.',
   wrong_layer: 'Switch between Surface and Caverns [V] to build that structure.',
-  requires_water: 'Timber Footbridges must be placed on freshwater stream tiles.',
+  requires_water: 'Bridges and Stepping Fords must be placed on freshwater stream or pond tiles.',
   portal_undiscovered: 'Explore nearer to a cliffside Cave Mouth to discover the caverns first.',
+  no_fire_here: 'No active brushfire on that tile.',
+  peddler_absent: 'The Wandering Peddler is not moored at the island right now.',
+  no_rumor_available: 'No new island whispers from this villager yet — check back later.',
+  invalid_offer: 'That trade offer is no longer available.',
 };
 
 function formatNoticeCode(
@@ -161,7 +212,14 @@ function formatNoticeCode(
     | 'legacy_migrated'
     | 'lighthouse_victory'
     | 'cavern_discovered'
-    | 'weather_storm_warning',
+    | 'weather_storm_warning'
+    | 'brushfire_ignited'
+    | 'brushfire_doused'
+    | 'ice_bridge_formed'
+    | 'emergent_event_started'
+    | 'rumor_learned'
+    | 'wish_fulfilled'
+    | 'wildlife_trinket',
   param?: string,
 ): string {
   switch (code) {
@@ -172,7 +230,7 @@ function formatNoticeCode(
         ? `${param} arrived at the Ferry Pier! Open Town [T] to welcome.`
         : 'A newcomer arrived at the Ferry Pier!';
     case 'legacy_migrated':
-      return 'Migrated your previous Homestead cleanly into Hollow Hearth Rev 4.0!';
+      return 'Migrated your previous Homestead cleanly into Hollow Hearth Rev 5.0!';
     case 'lighthouse_victory':
       return 'The Grand Harbor Lighthouse blazes across Hollow Hearth!';
     case 'cavern_discovered':
@@ -181,6 +239,20 @@ function formatNoticeCode(
         : 'Discovered a hillside Cave Mouth! Press [V] to enter the caverns.';
     case 'weather_storm_warning':
       return 'Autumn Thunderstorm rolling in — villagers are donning cloaks and taking shelter.';
+    case 'brushfire_ignited':
+      return 'A dry brushfire sparked! Douse it or let Rain & Villager Bucket Brigades enrich the soil.';
+    case 'brushfire_doused':
+      return 'Brushfire doused — leaving Ash-Enriched Soil (+40% crop growth)!';
+    case 'ice_bridge_formed':
+      return 'Frost has frozen shallow streams into glittering walkable Ice Bridges!';
+    case 'emergent_event_started':
+      return param ? `Island Event: ${param}!` : 'A spontaneous autumn gathering has begun!';
+    case 'rumor_learned':
+      return param ? `Learned Rumor: ${param}` : 'Learned a new island rumor — pinned on your Minimap!';
+    case 'wish_fulfilled':
+      return param ? `Villager Wish Fulfilled: ${param}!` : 'A villager wish was joyfully fulfilled!';
+    case 'wildlife_trinket':
+      return param ? `Befriended wildlife left a gift: ${param}!` : 'Befriended crows dropped a gleaming trinket!';
     default:
       return FAILURE_TOASTS[code] ?? (param ? `${param}` : 'Homestead updated.');
   }
@@ -192,10 +264,44 @@ function supportsSetTouchActive(
   return typeof (platform as { setTouchActive?: unknown }).setTouchActive === 'function';
 }
 
+function supportsSetActiveInput(
+  platform: IPlatformAdapter,
+): platform is IPlatformAdapter & { setActiveInput(modality: ActiveInputModality): void } {
+  return typeof (platform as { setActiveInput?: unknown }).setActiveInput === 'function';
+}
+
+function supportsObserveElement(
+  platform: IPlatformAdapter,
+): platform is IPlatformAdapter & { observeViewportElement(el: Element | null): void } {
+  return typeof (platform as { observeViewportElement?: unknown }).observeViewportElement === 'function';
+}
+
+function supportsMinimapPref(
+  platform: IPlatformAdapter,
+): platform is IPlatformAdapter & {
+  getUserMinimapPref(): boolean;
+  setUserMinimapPref(open: boolean): void;
+} {
+  return (
+    typeof (platform as { getUserMinimapPref?: unknown }).getUserMinimapPref === 'function' &&
+    typeof (platform as { setUserMinimapPref?: unknown }).setUserMinimapPref === 'function'
+  );
+}
+
+function computeCompass8(wx: number, wy: number, cx: number, cy: number): string | undefined {
+  const dx = wx - cx;
+  const dy = wy - cy;
+  if (Math.hypot(dx, dy) < 2.5) return undefined;
+  const dirs = ['E', 'SE', 'S', 'SW', 'W', 'NW', 'N', 'NE'] as const;
+  const angle = ((Math.atan2(dy, dx) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+  return dirs[Math.round((angle / (Math.PI * 2)) * 8) % 8];
+}
+
 /**
- * Slim Rev 4.0 App-Layer Orchestrator connecting the headless 60 Hz SimulationEngine,
- * Three.js GameRenderer3D, 5-mode MinimapRenderer, modular Web Audio SoundEngine,
- * cached-bounds InputManager, SaveManager (HH4), and Preact 11 + Signals HUD.
+ * Rev 5.0 App-Layer Orchestrator connecting the headless 60 Hz SimulationEngine,
+ * Three.js GameRenderer3D + AdaptivePerfGovernor, 6-mode MinimapRenderer,
+ * Web Audio SoundEngine + Visual Sound Captions, InputManager, SaveManager (HH5),
+ * and Zero-Tier Fluid Preact 11 + Signals HUD.
  */
 export class GameController {
   private readonly content: ContentRegistries;
@@ -206,6 +312,7 @@ export class GameController {
 
   private engine: SimulationEngine;
   private prefs: UserPrefs;
+  private viewportMetrics: ViewportMetrics;
   private viewportProfile: ViewportProfile;
   private hasSavedGame: boolean;
   private pendingMigrationNotice?: MigratedSourceVersion;
@@ -221,6 +328,7 @@ export class GameController {
 
   private readonly projScratch: ProjectedScreenPoint = { sx: 0, sy: 0, visible: false };
   private lastOverlaySyncMs = 0;
+  private lastTelemetrySyncMs = 0;
 
   private rafId: number | null = null;
   private lastFrameMs = 0;
@@ -230,17 +338,16 @@ export class GameController {
   private saveEpoch = 0;
   private lastDraggedTileKey = '';
   private lastDragAtMs = 0;
-  private lastWasCompact = false;
   private lastViewportUnsub: (() => void) | null = null;
   private lastStoreUnsub: (() => void) | null = null;
+  private lastCaptionUnsub: (() => void) | null = null;
 
   private readonly onWindowKeyDown = (ev: KeyboardEvent): void => {
     if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
-    if (isEditableElement(ev.target)) return;
+    if (isEditableElement(ev.target) || isInteractiveControl(ev.target)) return;
     const ui = this.store.getState();
     if (ui.showTitle || ui.newIslandModalOpen) return;
 
-    // Note: Q / E are 3D Orbital Yaw handled by InputManager! 1..8 select unlocked dock slots.
     if (ev.key >= '1' && ev.key <= '8') {
       const idx = Number(ev.key) - 1;
       this.soundEngine.unlock();
@@ -270,17 +377,33 @@ export class GameController {
     this.createEngineFromState = deps.createEngineFromState;
 
     this.prefs = this.platform.loadPrefs();
+    this.viewportMetrics = this.platform.getViewportMetrics();
     this.viewportProfile = this.platform.getViewportProfile();
-    this.lastWasCompact = this.viewportProfile.isCompact;
+
+    const savedMinimapPref = supportsMinimapPref(this.platform)
+      ? this.platform.getUserMinimapPref()
+      : true;
 
     this.store = new UiSignalStore({
       showTitle: true,
       activeLayer: this.engine.getState().activeLayer,
-      minimapOpen: !this.viewportProfile.isCompact,
+      minimapOpen: savedMinimapPref,
+      userMinimapPref: savedMinimapPref,
     });
 
+    if (supportsMinimapPref(this.platform)) {
+      const plat = this.platform;
+      this.store.setMinimapPrefSyncHandler((open) => plat.setUserMinimapPref(open));
+    }
+
     this.soundEngine = new SoundEngine(this.prefs.audio);
+    this.lastCaptionUnsub = this.soundEngine.onCaption((ev) => this.handleSoundCaption(ev));
+
     this.hud = mountHud(deps.rootEl, this.content, this.store, this.createHudCallbacks());
+    if (supportsObserveElement(this.platform)) {
+      this.platform.observeViewportElement(this.hud.getShellElement());
+    }
+
     this.renderer = createGameRenderer3D(this.hud.getGameCanvas(), this.content);
     this.minimapRenderer = new MinimapRenderer(this.hud.getMinimapCanvas(), this.content);
     this.minimapRenderer.setMode(this.store.getState().minimapMode);
@@ -316,6 +439,11 @@ export class GameController {
           }
           this.applyCurrentViewport();
         },
+        onInputModalityChange: (modality) => {
+          if (supportsSetActiveInput(this.platform)) {
+            this.platform.setActiveInput(modality);
+          }
+        },
         onFirstGestureUnlockAudio: () => {
           this.soundEngine.unlock();
           void this.platform.requestWakeLock();
@@ -328,15 +456,16 @@ export class GameController {
 
     this.syncRendererWorldBounds(true);
     this.renderer.setTitleShowcaseMode(true);
+    this.applyRendererPrefs();
     this.applyCurrentViewport();
 
-    this.lastViewportUnsub = this.platform.onViewportChange((profile) => {
-      const enteredCompact = profile.isCompact && !this.lastWasCompact;
-      this.lastWasCompact = profile.isCompact;
-      this.viewportProfile = profile;
-      if (enteredCompact && this.store.getState().minimapOpen) {
-        this.store.toggleMinimap(false);
-      }
+    // Continuous zero-tier viewport metrics observer (NEVER mutates userMinimapPref on narrow morph!)
+    this.lastViewportUnsub = this.platform.onViewportMetricsChange((metrics) => {
+      this.viewportMetrics = metrics;
+      this.viewportProfile = this.platform.getViewportProfile();
+      // Sync live OS reducedMotion/highContrast reflected by WebPlatformAdapter (A11Y-6)
+      this.prefs = this.platform.loadPrefs();
+      this.applyRendererPrefs();
       this.inputManager.invalidateStageRect();
       this.applyCurrentViewport();
     });
@@ -352,7 +481,7 @@ export class GameController {
       if (state.showTitle !== prevTitle) {
         this.renderer.setTitleShowcaseMode(state.showTitle);
       }
-      if (state.mode !== 'build') {
+      if (state.mode !== 'build' && state.mode !== 'terraform') {
         this.lastDraggedTileKey = '';
       }
       if (
@@ -379,8 +508,18 @@ export class GameController {
       document.addEventListener('visibilitychange', this.onVisibilityChange);
     }
 
-    // Immediate initial flush so Title Screen & HUD have live stats on frame 0
     this.hud.syncViewModel(this.engine.getUiViewModel(), this.hasSavedGame, true);
+  }
+
+  openNewIslandStudio(): void {
+    this.store.setTitleVisible(true);
+    this.store.setNewIslandModalOpen(true);
+  }
+
+  notifyPwaUpdateAvailable(applyUpdate: () => Promise<void>): void {
+    this.store.setPwaUpdateHandler(applyUpdate);
+    this.store.setPwaUpdateReady(true);
+    this.store.announce('A new Hollow Hearth update is ready. Save and reload when convenient.', 'polite');
   }
 
   start(): void {
@@ -407,6 +546,8 @@ export class GameController {
     this.lastViewportUnsub = null;
     this.lastStoreUnsub?.();
     this.lastStoreUnsub = null;
+    this.lastCaptionUnsub?.();
+    this.lastCaptionUnsub = null;
 
     if (typeof window !== 'undefined') {
       window.removeEventListener('keydown', this.onWindowKeyDown);
@@ -426,6 +567,28 @@ export class GameController {
     return {
       getPerfStats: () => this.renderer.getPerfStats(),
       getPerf: () => this.renderer.getPerfStats(),
+      getGovernorTelemetry: () => this.renderer.getGovernorTelemetry?.() ?? null,
+      getViewportMetrics: () => this.viewportMetrics,
+      getViewportProfile: () => this.viewportProfile,
+      getSnapshotSummary: () => {
+        const snap = this.engine.getSnapshot();
+        return {
+          tick: snap.tick,
+          day: snap.day,
+          phase: snap.phase,
+          activeLayer: snap.activeLayer,
+          terrainVersion: snap.terrainVersion,
+          waterVersion: snap.waterVersion,
+          chemistryVersion: snap.chemistryVersion,
+          activeFireCount: snap.chemistry.activeFireCount,
+          frozenTileCount: snap.chemistry.frozenTileCount,
+          wildlifeCount: snap.wildlife.size,
+          villagersCount: snap.villagers.size,
+          buildingsCount: snap.buildings.size,
+          cropsCount: snap.crops.size,
+          activeEventId: snap.activeEvent?.id ?? null,
+        };
+      },
       getStateSummary: () => {
         const vm = this.engine.getUiViewModel();
         const st = this.engine.getState();
@@ -462,11 +625,16 @@ export class GameController {
           buildingsCount: st.buildings.size,
           cropsCount: st.crops.size,
           enemiesCount: st.enemies.size,
+          activeFireCount: vm.activeFireCount,
+          frozenTileCount: vm.frozenTileCount,
+          activeEventId: vm.activeEvent?.id ?? null,
           onboardingStep: vm.onboarding.step,
           showTitle: ui.showTitle,
           activeDrawer: ui.activeDrawer,
           mode: ui.mode,
           viewportTier: this.viewportProfile.layoutTier,
+          foldPosture: this.viewportMetrics.foldPosture,
+          uiScalePct: this.prefs.a11y.uiScalePct,
           perf: this.renderer.getPerfStats(),
         };
       },
@@ -475,10 +643,45 @@ export class GameController {
       getViewModel: () => this.engine.getUiViewModel(),
       getUiStore: () => this.store,
       getRenderer: () => this.renderer,
-      getViewportProfile: () => this.viewportProfile,
       setWeatherOverride: (weatherId) =>
         this.dispatchCommand({ type: 'SET_WEATHER_OVERRIDE', weatherId }),
       setActiveLayer: (layer, portalId) => this.switchLayer(layer, portalId),
+      setSandboxRules: (patch) =>
+        this.dispatchCommand({ type: 'SET_SANDBOX_RULES', patch }),
+      triggerEvent: (eventId) =>
+        this.dispatchCommand({ type: 'SET_ACTIVE_EVENT_DEBUG', eventId }),
+      igniteTestFire: (tx, ty) => {
+        const st = this.engine.getState();
+        const targetTx = tx ?? Math.min(st.world.grid.width - 7, st.world.cabinAnchor.tx + 6);
+        const targetTy = ty ?? Math.min(st.world.grid.height - 7, st.world.cabinAnchor.ty + 2);
+        const ok = igniteBrushfire(st, this.engine.bus, targetTx, targetTy, 'test');
+        this.drainAndRouteEvents();
+        this.hud.syncViewModel(this.engine.getUiViewModel(), this.hasSavedGame, true);
+        return ok;
+      },
+      setUiScalePct: (pct) => {
+        const clamped = clampUiScalePct(pct);
+        this.updatePrefs({
+          a11y: { ...this.prefs.a11y, uiScalePct: clamped },
+          uiScalePref: uiScalePctToPref(clamped),
+        });
+      },
+      setA11yPrefs: (patch) => {
+        const nextA11y: AccessibilityPrefs = {
+          ...this.prefs.a11y,
+          ...patch,
+          uiScalePct:
+            patch.uiScalePct !== undefined
+              ? clampUiScalePct(patch.uiScalePct)
+              : this.prefs.a11y.uiScalePct,
+        };
+        this.updatePrefs({
+          a11y: nextA11y,
+          reducedMotion: nextA11y.reducedMotion,
+          uiScalePref: uiScalePctToPref(nextA11y.uiScalePct),
+        });
+      },
+      getCaptions: () => this.store.captionHistorySignal.peek(),
       focusPortal: (portalId) => {
         const portals = this.engine.getState().world.portals;
         const target =
@@ -515,25 +718,36 @@ export class GameController {
     };
   }
 
+  private handleSoundCaption(ev: SoundCaptionEvent): void {
+    const rawCompass = (ev as SoundCaptionEvent & { compass?: string }).compass;
+    let compassDir: string | undefined =
+      typeof rawCompass === 'string' && rawCompass.length > 0 && rawCompass !== 'CENTER'
+        ? rawCompass
+        : undefined;
+    if (!compassDir && typeof ev.worldX === 'number' && typeof ev.worldY === 'number') {
+      const camVp = this.renderer.getCamera().getViewport();
+      compassDir = computeCompass8(ev.worldX, ev.worldY, camVp.x, camVp.y);
+    }
+    this.store.pushSoundCaption(ev, compassDir);
+  }
+
   private frame(dt: number, nowMs: number): void {
-    // 1. Poll W3C Gamepad API smoothly at display refresh rate
     this.inputManager.pollGamepad(dt);
 
-    // 2. Advance fixed 60 Hz simulation when not paused or blocked
     const state = this.engine.getState();
-    const simPaused = state.paused || this.store.isBlockingDrawerOpen();
+    const pauseForDrawer =
+      this.prefs.a11y.pauseOnDrawer && this.store.activeDrawerSignal.peek() !== 'none';
+    const simPaused = state.paused || this.store.isBlockingDrawerOpen() || pauseForDrawer;
     const alpha = this.timestep.step(dt, simPaused, state.speed, () => {
       this.engine.stepTick();
     });
 
-    // 3. Drain discrete simulation events -> 3D VFX, Audio, Toasts, Haptics, Auto-Saves
     const hadEvents = this.drainAndRouteEvents();
 
-    // 4. Render Three.js 3D Stylized Diorama + 5-Mode Minimap (only when visible)
     const snapshot = this.engine.getSnapshot();
     const overlay = this.store.getOverlayState(
       this.prefs.qualityTier,
-      this.prefs.reducedMotion,
+      this.prefs.a11y.reducedMotion,
       this.prefs.renderQuality,
     );
     this.renderer.render(snapshot, alpha, overlay, dt);
@@ -544,57 +758,79 @@ export class GameController {
       this.minimapRenderer.render(snapshot, camVp);
     }
 
-    // 5. Update adaptive Web Audio weather, music, surf & cavern acoustics
     this.soundEngine.updateAmbience(snapshot, dt, camVp.x, camVp.y);
-
-    // 6. 10 Hz batched Preact Signals flush (immediate on discrete events!)
     this.hud.syncViewModel(this.engine.getUiViewModel(), this.hasSavedGame, hadEvents);
 
-    // 7. 10 Hz diegetic 3D world callouts & HUD-safe off-screen threat indicators
     if (nowMs - this.lastOverlaySyncMs >= 100 && !this.store.showTitleSignal.peek()) {
       this.lastOverlaySyncMs = nowMs;
       this.syncProjectedOverlays(state);
     }
+
+    if (nowMs - this.lastTelemetrySyncMs >= 500) {
+      this.lastTelemetrySyncMs = nowMs;
+      const telemetry = this.renderer.getGovernorTelemetry?.() ?? null;
+      if (telemetry) {
+        this.store.setGovernorTelemetry(telemetry);
+      }
+    }
   }
 
   private syncProjectedOverlays(state: SimState): void {
-    const vp = this.viewportProfile;
+    const vpW = this.viewportMetrics.inlineSize;
+    const vpH = this.viewportMetrics.blockSize;
     const margins = this.hud.getHudSafeMargins();
     const callouts: WorldCalloutItem[] = [];
     const activeLayer = state.activeLayer;
 
-    // Discovered Cave Portals -> clickable diegetic 3D callout ("Enter Crystal Cave (V)")
+    const pushClampedCallout = (item: Omit<WorldCalloutItem, 'x' | 'y'>, sx: number, sy: number): void => {
+      // BUG-3 FIX: account for pill half-width so long labels NEVER clip off left/right screen edges!
+      const estHalfW = Math.max(76, Math.round(item.label.length * 4.2 + 28));
+      const minX = Math.max(margins.left, estHalfW + 12);
+      const maxX = Math.max(minX, Math.min(vpW - margins.right, vpW - estHalfW - 12));
+      const minY = margins.top + 16;
+      const maxY = Math.max(minY, vpH - margins.bottom);
+      if (
+        sx >= margins.left - 32 &&
+        sx <= vpW - margins.right + 32 &&
+        sy >= minY - 24 &&
+        sy <= maxY + 24
+      ) {
+        callouts.push({
+          ...item,
+          x: Math.max(minX, Math.min(maxX, sx)),
+          y: Math.max(minY, Math.min(maxY, sy)),
+        });
+      }
+    };
+
+    // Discovered Cave Portals
     for (const portal of state.world.portals) {
       if (!portal.discovered || callouts.length >= 6) continue;
       const wx = activeLayer === 1 ? portal.cavernTx + 0.5 : portal.surfaceTx + 0.5;
       const wy = activeLayer === 1 ? portal.cavernTy + 0.5 : portal.surfaceTy + 0.5;
       const wz = state.world.sampleElevation(wx, wy, activeLayer) + 1.9;
       this.renderer.projectWorldToScreen(wx, wy, wz, this.projScratch);
-      if (
-        this.projScratch.visible &&
-        this.projScratch.sx >= margins.left &&
-        this.projScratch.sx <= vp.cssWidth - margins.right &&
-        this.projScratch.sy >= margins.top &&
-        this.projScratch.sy <= vp.cssHeight - margins.bottom
-      ) {
-        callouts.push({
-          id: `portal-${portal.id}`,
-          kind: 'portal',
-          label: activeLayer === 1 ? 'Exit to Surface (V)' : `Enter ${portal.name} (V)`,
-          x: this.projScratch.sx,
-          y: this.projScratch.sy,
-          wx,
-          wy,
-          layer: activeLayer,
-          portalId: portal.id,
-          accent: 'teal',
-        });
+      if (this.projScratch.visible) {
+        pushClampedCallout(
+          {
+            id: `portal-${portal.id}`,
+            kind: 'portal',
+            label: activeLayer === 1 ? 'Exit to Surface (V)' : `Enter ${portal.name} (V)`,
+            wx,
+            wy,
+            layer: activeLayer,
+            portalId: portal.id,
+            accent: 'teal',
+          },
+          this.projScratch.sx,
+          this.projScratch.sy,
+        );
       }
     }
 
-    // Discovered Uncleansed Shrines on active layer -> diegetic cleanse badge
+    // Discovered Uncleansed Shrines
     for (const sh of state.shrines.values()) {
-      if (!sh.discovered || sh.cleansed || sh.layer !== activeLayer || callouts.length >= 10) {
+      if (!sh.discovered || sh.cleansed || sh.layer !== activeLayer || callouts.length >= 9) {
         continue;
       }
       const def = this.content.shrines.get(sh.shrineId);
@@ -603,98 +839,170 @@ export class GameController {
       const wy = sh.ty + 0.5;
       const wz = state.world.sampleElevation(wx, wy, activeLayer) + 2.4;
       this.renderer.projectWorldToScreen(wx, wy, wz, this.projScratch);
-      if (
-        this.projScratch.visible &&
-        this.projScratch.sx >= margins.left &&
-        this.projScratch.sx <= vp.cssWidth - margins.right &&
-        this.projScratch.sy >= margins.top &&
-        this.projScratch.sy <= vp.cssHeight - margins.bottom
-      ) {
-        callouts.push({
-          id: `shrine-${sh.shrineId}`,
-          kind: 'shrine',
-          label: `Cleanse ${def.label}`,
-          x: this.projScratch.sx,
-          y: this.projScratch.sy,
-          wx,
-          wy,
-          layer: activeLayer,
-          shrineId: sh.shrineId,
-          accent: sh.layer === 1 ? 'violet' : 'amber',
-        });
+      if (this.projScratch.visible) {
+        pushClampedCallout(
+          {
+            id: `shrine-${sh.shrineId}`,
+            kind: 'shrine',
+            label: `Cleanse ${def.label}`,
+            wx,
+            wy,
+            layer: activeLayer,
+            shrineId: sh.shrineId,
+            accent: sh.layer === 1 ? 'violet' : 'amber',
+          },
+          this.projScratch.sx,
+          this.projScratch.sy,
+        );
       }
     }
 
-    // Active Onboarding World Pointer
+    // Active Emergent Event Callout on Surface
+    if (state.activeEvent && activeLayer === 0 && callouts.length < 11) {
+      const ev = state.activeEvent;
+      const wz = state.world.sampleElevation(ev.focusX, ev.focusY, 0) + 2.3;
+      this.renderer.projectWorldToScreen(ev.focusX, ev.focusY, wz, this.projScratch);
+      if (this.projScratch.visible) {
+        pushClampedCallout(
+          {
+            id: `event-${ev.id}`,
+            kind: 'event',
+            label: ev.label,
+            wx: ev.focusX,
+            wy: ev.focusY,
+            layer: 0,
+            accent: 'amber',
+          },
+          this.projScratch.sx,
+          this.projScratch.sy,
+        );
+      }
+    }
+
+    // Onboarding Pointer
     const obPtr = state.cachedOnboardingPointer;
     if (obPtr && (obPtr.layer ?? 0) === activeLayer && callouts.length < 12) {
       const wz = state.world.sampleElevation(obPtr.wx, obPtr.wy, activeLayer) + 1.8;
       this.renderer.projectWorldToScreen(obPtr.wx, obPtr.wy, wz, this.projScratch);
-      if (
-        this.projScratch.visible &&
-        this.projScratch.sx >= margins.left &&
-        this.projScratch.sx <= vp.cssWidth - margins.right &&
-        this.projScratch.sy >= margins.top &&
-        this.projScratch.sy <= vp.cssHeight - margins.bottom
-      ) {
-        callouts.push({
-          id: 'onboarding-ptr',
-          kind: 'onboarding',
-          label: obPtr.labelKey,
-          x: this.projScratch.sx,
-          y: this.projScratch.sy,
-          wx: obPtr.wx,
-          wy: obPtr.wy,
-          layer: activeLayer,
-          accent: 'amber',
-        });
+      if (this.projScratch.visible) {
+        pushClampedCallout(
+          {
+            id: 'onboarding-ptr',
+            kind: 'onboarding',
+            label: obPtr.labelKey,
+            wx: obPtr.wx,
+            wy: obPtr.wy,
+            layer: activeLayer,
+            accent: 'amber',
+          },
+          this.projScratch.sx,
+          this.projScratch.sy,
+        );
       }
     }
 
     this.store.setWorldCallouts(callouts);
 
-    // Dynamically Clamped Off-Screen Threat Indicators (ZERO HUD collision!)
+    // BUG-4 FIX: Cluster nearby off-screen "Sea-Fog Foe" indicators & enforce vertical separation!
     const threats: EdgeThreatIndicator[] = [];
     if (activeLayer === 0 && state.enemies.size > 0) {
-      const cx = vp.cssWidth * 0.5;
-      const cy = vp.cssHeight * 0.5;
-      const minX = margins.left + 64;
-      const maxX = Math.max(minX + 20, vp.cssWidth - margins.right - 64);
-      const minY = margins.top + 20;
-      const maxY = Math.max(minY + 20, vp.cssHeight - margins.bottom - 20);
+      const cx = vpW * 0.5;
+      const cy = vpH * 0.5;
+      const minX = margins.left + 72;
+      const maxX = Math.max(minX + 20, vpW - margins.right - 72);
+      const minY = margins.top + 24;
+      const maxY = Math.max(minY + 20, vpH - margins.bottom - 24);
 
-      let count = 0;
+      interface ThreatCluster {
+        id: string;
+        kind: 'enemy' | 'boss';
+        label: string;
+        count: number;
+        x: number;
+        y: number;
+        angleRad: number;
+        wx: number;
+        wy: number;
+      }
+
+      const clusters: ThreatCluster[] = [];
+
       for (const e of state.enemies.values()) {
-        if (count >= 4) break;
         const wz = state.world.sampleElevation(e.x, e.y, 0) + 1.0;
         this.renderer.projectWorldToScreen(e.x, e.y, wz, this.projScratch);
         const onScreen =
           this.projScratch.visible &&
           this.projScratch.sx >= 24 &&
-          this.projScratch.sx <= vp.cssWidth - 24 &&
+          this.projScratch.sx <= vpW - 24 &&
           this.projScratch.sy >= 24 &&
-          this.projScratch.sy <= vp.cssHeight - 24;
+          this.projScratch.sy <= vpH - 24;
         if (onScreen) continue;
 
-        const dx = (this.projScratch.visible ? this.projScratch.sx : cx + (e.x - state.world.cabinAnchor.tx) * 20) - cx;
-        const dy = (this.projScratch.visible ? this.projScratch.sy : cy + (e.y - state.world.cabinAnchor.ty) * 20) - cy;
+        const dx =
+          (this.projScratch.visible
+            ? this.projScratch.sx
+            : cx + (e.x - state.world.cabinAnchor.tx) * 20) - cx;
+        const dy =
+          (this.projScratch.visible
+            ? this.projScratch.sy
+            : cy + (e.y - state.world.cabinAnchor.ty) * 20) - cy;
         const angleRad = Math.atan2(dy, dx);
         const def = this.content.enemies.get(e.defId);
 
-        const x = Math.max(minX, Math.min(maxX, cx + Math.cos(angleRad) * (vp.cssWidth * 0.45)));
-        const y = Math.max(minY, Math.min(maxY, cy + Math.sin(angleRad) * (vp.cssHeight * 0.45)));
+        const x = Math.max(minX, Math.min(maxX, cx + Math.cos(angleRad) * (vpW * 0.45)));
+        const y = Math.max(minY, Math.min(maxY, cy + Math.sin(angleRad) * (vpH * 0.45)));
 
-        threats.push({
-          id: `threat-${e.id}`,
-          kind: def.isBoss ? 'boss' : 'enemy',
-          label: def.isBoss ? def.label : 'Sea-Fog Foe',
-          x,
-          y,
-          angleRad,
-          wx: e.x,
-          wy: e.y,
-        });
-        count++;
+        if (!def.isBoss) {
+          const nearby = clusters.find(
+            (c) => c.kind === 'enemy' && Math.hypot(c.x - x, c.y - y) <= 56,
+          );
+          if (nearby) {
+            nearby.count++;
+            nearby.label = `${nearby.count}× Sea-Fog Foes`;
+            continue;
+          }
+        }
+
+        if (clusters.length < 5) {
+          clusters.push({
+            id: def.isBoss ? `threat-boss-${e.id}` : `threat-cluster-${e.id}`,
+            kind: def.isBoss ? 'boss' : 'enemy',
+            label: def.isBoss ? def.label : 'Sea-Fog Foe',
+            count: 1,
+            x,
+            y,
+            angleRad,
+            wx: e.x,
+            wy: e.y,
+          });
+        }
+      }
+
+      // Greedy vertical de-overlap pass (minimum 40px vertical spacing for pills on similar X!)
+      clusters.sort((a, b) => a.y - b.y);
+      const minSepY = 40;
+      for (let i = 1; i < clusters.length; i++) {
+        for (let j = 0; j < i; j++) {
+          if (Math.abs(clusters[i].x - clusters[j].x) < 130) {
+            const dy = clusters[i].y - clusters[j].y;
+            if (dy < minSepY) {
+              clusters[i].y = Math.min(maxY, clusters[j].y + minSepY);
+            }
+          }
+        }
+      }
+      // Pull back upward if bottom-most pill hit maxY ceiling
+      for (let i = clusters.length - 2; i >= 0; i--) {
+        if (
+          Math.abs(clusters[i + 1].x - clusters[i].x) < 130 &&
+          clusters[i + 1].y - clusters[i].y < minSepY
+        ) {
+          clusters[i].y = Math.max(minY, clusters[i + 1].y - minSepY);
+        }
+      }
+
+      for (const c of clusters) {
+        threats.push(c);
       }
     }
     this.store.setThreatIndicators(threats);
@@ -727,6 +1035,9 @@ export class GameController {
         case 'villager:joined':
         case 'pet:adopted':
         case 'cavern:portalDiscovered':
+        case 'sandbox:terraformed':
+        case 'sandbox:rulesChanged':
+        case 'villager:wishFulfilled':
           needsDebouncedSave = true;
           break;
       }
@@ -745,14 +1056,7 @@ export class GameController {
     switch (ev.type) {
       case 'notice:feedback': {
         const p = ev.payload as {
-          code:
-            | ActionReason
-            | 'lantern_night'
-            | 'ferry_arrived'
-            | 'legacy_migrated'
-            | 'lighthouse_victory'
-            | 'cavern_discovered'
-            | 'weather_storm_warning';
+          code: Parameters<typeof formatNoticeCode>[0];
           severity: 'info' | 'good' | 'warn';
           param?: string;
         };
@@ -768,6 +1072,10 @@ export class GameController {
         };
         this.store.setActiveLayer(p.layer);
         this.renderer.transitionToLayer(p.layer, { wx: p.focusX, wy: p.focusY });
+        this.store.announce(
+          p.layer === 1 ? 'Entered Subterranean Caverns.' : 'Returned to Surface Island.',
+          'polite',
+        );
         break;
       }
       case 'cavern:portalDiscovered': {
@@ -788,8 +1096,64 @@ export class GameController {
         } else if (p.next === 'autumn_drizzle') {
           this.hud.showToast(`${def.label} — rain is watering outdoor crops!`, 'info');
         } else if (p.next === 'moonlit_frost') {
-          this.hud.showToast(`${def.label} settles over highland peaks.`, 'info');
+          this.hud.showToast(
+            `${def.label} settles in — shallow streams freeze into walkable Ice Bridges!`,
+            'info',
+          );
         }
+        break;
+      }
+      case 'chemistry:fireIgnited': {
+        this.platform.haptics.impact('medium');
+        this.hud.showToast(
+          'A dry brushfire sparked! Douse it or let Bucket Brigades leave Ash-Enriched Soil.',
+          'warn',
+        );
+        break;
+      }
+      case 'chemistry:fireExtinguished': {
+        const p = ev.payload as { by: string };
+        if (p.by === 'player' || p.by === 'villager' || p.by === 'pip') {
+          this.platform.haptics.impact('light');
+          this.hud.showToast('Brushfire doused — Ash-Enriched Soil (+40% growth) remains!', 'good');
+        }
+        break;
+      }
+      case 'event:started': {
+        const p = ev.payload as { label: string };
+        this.platform.haptics.impact('medium');
+        this.hud.showToast(`Spontaneous Event: ${p.label}!`, 'good');
+        break;
+      }
+      case 'villager:wishFulfilled': {
+        const p = ev.payload as { title: string };
+        this.platform.haptics.impact('medium');
+        this.hud.showToast(`Heart's Wish Fulfilled: ${p.title}!`, 'good');
+        break;
+      }
+      case 'villager:rumorShared': {
+        this.store.announce('A villager shared an island rumor pinned on your Minimap.', 'polite');
+        break;
+      }
+      case 'wildlife:befriended': {
+        const p = ev.payload as { wildlifeId: string; trust: number };
+        const def = this.content.wildlife.tryGet(p.wildlifeId);
+        if (def) {
+          this.hud.showToast(`${def.label} trust grew to ${Math.round(p.trust)}%!`, 'good');
+        }
+        break;
+      }
+      case 'wildlife:trinketDropped': {
+        const p = ev.payload as { resourceId: string; amount: number };
+        const rDef = this.content.resources.tryGet(p.resourceId);
+        this.hud.showToast(
+          `Befriended crows dropped +${p.amount} ${rDef?.label ?? p.resourceId}!`,
+          'good',
+        );
+        break;
+      }
+      case 'sandbox:terraformed': {
+        this.platform.haptics.impact('light');
         break;
       }
       case 'shrine:discovered': {
@@ -934,7 +1298,6 @@ export class GameController {
 
   private switchLayer(targetLayer: WorldLayer, portalId?: number): CommandResult {
     const st = this.engine.getState();
-    // Auto-discover the nearest portal if the player toggles into Caverns for the first time
     if (targetLayer === 1 && st.discoveredPortalsCount === 0 && st.world.portals.length > 0) {
       const firstPortal = portalId
         ? st.world.portals.find((p) => p.id === portalId) ?? st.world.portals[0]
@@ -967,6 +1330,12 @@ export class GameController {
       }
     }
 
+    // BUG-1 FIX: Immediately persist clean Day morning state when dismissing Dawn Summary!
+    if (res.ok && cmd.type === 'DISMISS_DAWN_SUMMARY') {
+      void this.flushSaveNow();
+      this.store.announce(`Day ${this.engine.getState().day} morning begins.`, 'polite');
+    }
+
     this.drainAndRouteEvents();
 
     if (!res.ok) {
@@ -991,6 +1360,9 @@ export class GameController {
       case 'CLEAR_OBSTACLE':
       case 'FORAGE_CAVERN_NODE':
       case 'PLACE_BUILDING':
+      case 'TERRAFORM_TILE':
+      case 'LEAVE_WILDLIFE_OFFERING':
+      case 'DOUSE_FIRE':
       case 'PET_COMPANION':
       case 'TREAT_COMPANION':
       case 'ADOPT_PET':
@@ -1012,7 +1384,7 @@ export class GameController {
       const fromVer = this.pendingMigrationNotice;
       this.pendingMigrationNotice = undefined;
       this.hud.showToast(
-        `Migrated your Rev ${fromVer}.0 Homestead cleanly into Hollow Hearth Rev 4.0!`,
+        `Migrated your Rev ${fromVer}.0 Homestead cleanly into Hollow Hearth Rev 5.0!`,
         'good',
       );
     }
@@ -1108,10 +1480,33 @@ export class GameController {
     this.hud.syncViewModel(this.engine.getUiViewModel(), this.hasSavedGame, true);
   }
 
+  private applyRendererPrefs(): void {
+    const a11y = this.prefs.a11y ?? DEFAULT_ACCESSIBILITY_PREFS;
+    this.renderer.setPerformanceMode?.(this.prefs.performanceMode);
+    this.renderer.setAccessibilityVisuals?.({
+      reducedMotion: a11y.reducedMotion,
+      screenShake: a11y.screenShake,
+      reduceFlashes: a11y.reduceFlashes,
+      colorVisionMode: a11y.colorVisionMode,
+      highContrast: a11y.highContrast,
+    });
+  }
+
   private updatePrefs(partial: Partial<UserPrefs>): void {
+    const nextA11y: AccessibilityPrefs = {
+      ...DEFAULT_ACCESSIBILITY_PREFS,
+      ...this.prefs.a11y,
+      ...(partial.a11y ?? {}),
+    };
+    if (partial.reducedMotion !== undefined && partial.a11y?.reducedMotion === undefined) {
+      nextA11y.reducedMotion = partial.reducedMotion;
+    }
+
     this.prefs = {
       ...this.prefs,
       ...partial,
+      a11y: nextA11y,
+      reducedMotion: nextA11y.reducedMotion,
       audio: partial.audio ? { ...this.prefs.audio, ...partial.audio } : this.prefs.audio,
     };
 
@@ -1127,14 +1522,16 @@ export class GameController {
       this.store.setPhotoMode(false);
     }
 
+    this.applyRendererPrefs();
+    this.viewportMetrics = this.platform.getViewportMetrics();
     this.viewportProfile = this.platform.getViewportProfile();
     this.applyCurrentViewport();
   }
 
   private applyCurrentViewport(): void {
-    this.hud.applyViewport(this.viewportProfile, this.prefs);
+    this.hud.applyViewport(this.viewportMetrics, this.prefs);
     this.renderer.resize(
-      this.viewportProfile,
+      this.viewportMetrics,
       this.prefs.qualityTier,
       this.prefs.renderQuality,
     );
@@ -1151,10 +1548,6 @@ export class GameController {
     }
   }
 
-  /**
-   * Zero-reflow coordinate picking using InputManager's cached ResizeObserver stage rect
-   * + DioramaCamera3D's O(1) analytical heightfield picker.
-   */
   private screenToWorld(clientX: number, clientY: number): {
     sx: number;
     sy: number;
@@ -1194,6 +1587,7 @@ export class GameController {
     const idx = state.world.tileIndex(tx, ty);
     const grid = state.world.grid;
     const cavern = state.world.cavern;
+    const chem = state.chemistry;
 
     const portalId = layer === 1 ? cavern.portalAt[idx] : grid.cavePortalAt[idx];
     const portal = portalId > 0 ? state.world.portals.find((p) => p.id === portalId) : undefined;
@@ -1223,6 +1617,7 @@ export class GameController {
         streamFed,
         selfHydrating: Boolean(def.selfHydrating),
         frostChilled,
+        ashEnriched: layer === 0 && (chem.ash[idx] ?? 0) >= 0.15,
         ready: cropEntity.growth >= def.growthDays && cropEntity.perennialCooldown <= 0,
         perennialCooldown: cropEntity.perennialCooldown,
       };
@@ -1230,8 +1625,11 @@ export class GameController {
 
     const biomeLabel =
       layer === 1
-        ? this.content.cavernBiomes.get(CAVERN_BIOME_INDEX_TO_ID[cavern.biomeIndex[idx]] ?? 'solid_rock').label
-        : this.content.biomes.get(BIOME_INDEX_TO_ID[grid.biomeIndex[idx]] ?? 'whispering_pine_woods').label;
+        ? this.content.cavernBiomes.get(
+            CAVERN_BIOME_INDEX_TO_ID[cavern.biomeIndex[idx]] ?? 'solid_rock',
+          ).label
+        : this.content.biomes.get(BIOME_INDEX_TO_ID[grid.biomeIndex[idx]] ?? 'whispering_pine_woods')
+            .label;
 
     return {
       tx,
@@ -1243,6 +1641,18 @@ export class GameController {
       wetnessPct: layer === 1 ? (cavern.waterDepth[idx] > 0 ? 100 : 40) : grid.wetness[idx] * 100,
       temperatureC: layer === 1 ? 12 : grid.temperature[idx],
       miasmaPct: layer === 1 ? 0 : grid.islandMiasma[idx] * 100,
+      chemistry:
+        layer === 0
+          ? {
+              heatPct: (chem.heat[idx] ?? 0) * 100,
+              ashPct: (chem.ash[idx] ?? 0) * 100,
+              fertilityPct: (chem.fertility[idx] ?? 0) * 100,
+              aromaPct: (chem.aroma[idx] ?? 0) * 100,
+              icePct: ((chem.ice[idx] ?? 0) / 255) * 100,
+              fireIntensity: chem.fire[idx] ?? 0,
+              isFrozenIce: ((chem.iceMask[idx] ?? 0) & TILE_FLAG_FROZEN_ICE) !== 0,
+            }
+          : undefined,
       crop: cropInfo,
       portal,
     };
@@ -1258,7 +1668,6 @@ export class GameController {
 
     const { sx, sy, wx, wy, tx, ty } = this.screenToWorld(clientX, clientY);
 
-    // 1. Off-screen edge indicator hit-test
     const edgeTarget = this.renderer.hitTestEdgeIndicator(sx, sy);
     if (edgeTarget) {
       this.soundEngine.playUiClick();
@@ -1273,10 +1682,41 @@ export class GameController {
     const ui = this.store.getState();
     const layer = state.activeLayer;
 
-    // 2. Build mode placement (strictly layer-aware; locked builds can never enter build mode!)
+    // 1. Rev 5.0 Terraforming & Douse Fire Mode
+    if (ui.mode === 'terraform') {
+      if (this.store.douseToolActiveSignal.peek()) {
+        this.dispatchCommand({ type: 'DOUSE_FIRE', tx, ty });
+        this.store.setInspectorContext(this.buildTileInspectorContext(tx, ty));
+        return;
+      }
+      if (ui.selectedTerraformTool) {
+        this.dispatchCommand({
+          type: 'TERRAFORM_TILE',
+          tool: ui.selectedTerraformTool,
+          tx,
+          ty,
+          groveKind: ui.selectedTerraformTool === 'plant_grove' ? ui.selectedGroveKind : undefined,
+        });
+        this.store.setInspectorContext(this.buildTileInspectorContext(tx, ty));
+        return;
+      }
+    }
+
+    // 2. Rev 5.0 Leave Wildlife Offering Mode
+    if (ui.mode === 'offering') {
+      this.dispatchCommand({
+        type: 'LEAVE_WILDLIFE_OFFERING',
+        tx,
+        ty,
+        resourceId: ui.selectedOfferingResource ?? 'cinder_pumpkin',
+      });
+      return;
+    }
+
+    // 3. Build mode placement (Creative Free-Build unlocks all tiers!)
     if (ui.mode === 'build' && ui.selectedBuildId) {
       const def = this.content.buildings.get(ui.selectedBuildId);
-      if (def.unlockTier > state.reclamationTier) {
+      if (!state.sandboxRules.creativeFreeBuild && def.unlockTier > state.reclamationTier) {
         this.store.selectBuild(null);
         return;
       }
@@ -1293,7 +1733,7 @@ export class GameController {
       return;
     }
 
-    // 3. Night combat priority (Surface layer only — caverns are safe sanctuaries)
+    // 4. Night combat priority (Surface layer only)
     if (
       layer === 0 &&
       state.phase === 'night' &&
@@ -1315,7 +1755,14 @@ export class GameController {
     const grid = state.world.grid;
     const cavern = state.world.cavern;
 
-    // 4. Collectible Drops
+    // 4b. Clicking an active brushfire tile directly in Tend mode immediately douses it!
+    if (layer === 0 && state.chemistry.fire[idx] > 0) {
+      this.dispatchCommand({ type: 'DOUSE_FIRE', tx, ty });
+      this.store.setInspectorContext(this.buildTileInspectorContext(tx, ty));
+      return;
+    }
+
+    // 5. Collectible Drops
     if (state.drops.size > 0) {
       const dropRes = this.engine.dispatch({ type: 'COLLECT_DROPS', wx, wy, radius: 2.6 });
       if (dropRes.ok) {
@@ -1325,7 +1772,7 @@ export class GameController {
       }
     }
 
-    // 5. Cave Portal Hit-Test (discover + inspect or enter cavern!)
+    // 6. Cave Portal Hit-Test
     const portalId = layer === 1 ? cavern.portalAt[idx] : grid.cavePortalAt[idx];
     if (portalId > 0) {
       const portal = state.world.portals.find((p) => p.id === portalId);
@@ -1340,7 +1787,7 @@ export class GameController {
       }
     }
 
-    // 6. Adopted Pets on current layer
+    // 7. Adopted Pets on current layer
     for (const pet of state.pets.values()) {
       if (!pet.adopted || pet.layer !== layer) continue;
       if (Math.hypot(pet.x - wx, pet.y - wy) <= 0.9) {
@@ -1350,7 +1797,7 @@ export class GameController {
       }
     }
 
-    // 7. Outdoor Villagers on current layer
+    // 8. Outdoor Villagers on current layer
     for (const v of state.villagers.values()) {
       if (v.indoors || v.layer !== layer) continue;
       if (Math.hypot(v.x - wx, v.y - wy) <= 0.9) {
@@ -1366,7 +1813,7 @@ export class GameController {
       }
     }
 
-    // 8. Shrines (Surface or Subterranean Deepheart Sanctum!)
+    // 9. Shrines
     const shrineEntityId = layer === 1 ? cavern.shrineAt[idx] : grid.shrineAt[idx];
     if (shrineEntityId !== 0) {
       for (const sh of state.shrines.values()) {
@@ -1387,7 +1834,7 @@ export class GameController {
       }
     }
 
-    // 9. Buildings on active layer
+    // 10. Buildings on active layer
     const bId = layer === 1 ? cavern.buildingAt[idx] : grid.buildingAt[idx];
     if (bId !== 0) {
       const building = state.buildings.get(bId);
@@ -1402,7 +1849,7 @@ export class GameController {
       }
     }
 
-    // 10. Obstacles / Cavern Nodes
+    // 11. Obstacles / Cavern Nodes
     const obsId = layer === 1 ? cavern.obstacleAt[idx] : grid.obstacleAt[idx];
     if (obsId !== 0) {
       if (layer === 1) {
@@ -1413,7 +1860,7 @@ export class GameController {
       return;
     }
 
-    // 11. Cozy 0-energy Farming (Surface crops or Cavern Glowcap Shrooms)
+    // 12. Cozy 0-energy Farming
     const cropId = layer === 1 ? cavern.cropAt[idx] : grid.cropAt[idx];
     if (cropId !== 0) {
       this.store.selectEntity(cropId, 'crop');
@@ -1444,6 +1891,23 @@ export class GameController {
     this.lastDraggedTileKey = tileKey;
 
     const ui = this.store.getState();
+
+    // Smooth drag-sculpting for elevation/water brushes
+    if (
+      ui.mode === 'terraform' &&
+      ui.selectedTerraformTool &&
+      ui.selectedTerraformTool !== 'plant_grove'
+    ) {
+      this.engine.dispatch({
+        type: 'TERRAFORM_TILE',
+        tool: ui.selectedTerraformTool,
+        tx,
+        ty,
+      });
+      this.drainAndRouteEvents();
+      this.hud.syncViewModel(this.engine.getUiViewModel(), this.hasSavedGame, true);
+      return;
+    }
 
     // Paint-placing Cobblestone Paths or Briar Walls
     if (
@@ -1522,7 +1986,6 @@ export class GameController {
       return;
     }
 
-    // STRICTLY ISOLATED signal update: NEVER re-renders TopBar, DockBar, or Drawers!
     this.store.setHoveredTile({ tx, ty });
     const chip = this.computeCursorChipText(wx, wy, tx, ty);
     this.hud.updateCursorChip(chip, clientX, clientY);
@@ -1536,9 +1999,26 @@ export class GameController {
     const cavern = state.world.cavern;
     const idx = state.world.tileIndex(tx, ty);
 
+    if (ui.mode === 'terraform') {
+      if (this.store.douseToolActiveSignal.peek()) {
+        return layer === 0 && state.chemistry.fire[idx] > 0
+          ? 'Douse Brushfire (Leaves Ash Soil)'
+          : 'Select a burning brushfire tile';
+      }
+      if (ui.selectedTerraformTool) {
+        const tDef = this.content.terraformTools.get(ui.selectedTerraformTool);
+        return layer === 1 ? `${tDef.label} — Surface Layer Only [V]` : `${tDef.label}`;
+      }
+    }
+
+    if (ui.mode === 'offering') {
+      const rDef = this.content.resources.tryGet(ui.selectedOfferingResource ?? 'cinder_pumpkin');
+      return `Leave ${rDef?.shortLabel ?? 'Food'} Offering`;
+    }
+
     if (ui.mode === 'build' && ui.selectedBuildId) {
       const def = this.content.buildings.get(ui.selectedBuildId);
-      if (def.unlockTier > state.reclamationTier) {
+      if (!state.sandboxRules.creativeFreeBuild && def.unlockTier > state.reclamationTier) {
         return `${def.label} — Locked until Tier ${def.unlockTier}`;
       }
       const evalRes = evaluateBuildGhostFootprint(
@@ -1557,27 +2037,30 @@ export class GameController {
           ? 'Still in Ancient Miasma'
           : evalRes.reason === 'occupied'
             ? 'Tile Occupied'
-            : evalRes.reason === 'wrong_layer'
-              ? layer === 0
-                ? 'Requires Cavern Layer [V]'
-                : 'Requires Surface Layer [V]'
-              : evalRes.reason === 'requires_water'
-                ? 'Requires Freshwater Stream'
-                : 'Invalid Terrain';
+            : evalRes.reason === 'too_steep'
+              ? 'Slope Too Steep — Smooth Terrace [L]'
+              : evalRes.reason === 'wrong_layer'
+                ? layer === 0
+                  ? 'Requires Cavern Layer [V]'
+                  : 'Requires Surface Layer [V]'
+                : evalRes.reason === 'requires_water'
+                  ? 'Requires Freshwater Stream or Pond'
+                  : 'Invalid Terrain';
       return `${def.label} — ${reasonText}`;
+    }
+
+    if (layer === 0 && state.chemistry.fire[idx] > 0) {
+      return 'Douse Brushfire';
     }
 
     if (layer === 0 && grid.terrainId[idx] <= TerrainId.SHALLOW_WATER) return null;
     if (layer === 1 && cavern.solid[idx] !== 0) return null;
 
-    // Cave Portal hover hint
     const portalId = layer === 1 ? cavern.portalAt[idx] : grid.cavePortalAt[idx];
     if (portalId > 0) {
       const portal = state.world.portals.find((p) => p.id === portalId);
       if (portal) {
-        return layer === 1
-          ? `Exit ${portal.name} to Surface [V]`
-          : `Enter ${portal.name} [V]`;
+        return layer === 1 ? `Exit ${portal.name} to Surface [V]` : `Enter ${portal.name} [V]`;
       }
     }
 
@@ -1640,6 +2123,10 @@ export class GameController {
       }
     }
 
+    if (layer === 0 && (state.chemistry.iceMask[idx] & TILE_FLAG_FROZEN_ICE) !== 0) {
+      return 'Frozen Ice Bridge (Walkable)';
+    }
+
     if (layer === 0 && grid.islandMiasma[idx] >= 0.35) {
       return 'Ancient Miasma — Push back with Hearth Beacons';
     }
@@ -1651,10 +2138,31 @@ export class GameController {
     return null;
   }
 
+  private moveReticleBy(dx: number, dy: number): void {
+    const st = this.engine.getState();
+    const cam = this.renderer.getCamera();
+    const cur = this.store.reticleTileSignal.peek() ?? {
+      tx: Math.floor(cam.getViewport().x),
+      ty: Math.floor(cam.getViewport().y),
+    };
+    const nextTx = Math.max(0, Math.min(st.world.grid.width - 1, cur.tx + dx));
+    const nextTy = Math.max(0, Math.min(st.world.grid.height - 1, cur.ty + dy));
+    const nextTile = { tx: nextTx, ty: nextTy };
+    this.store.setReticleTile(nextTile, true);
+    this.renderer.setReticleTile?.(nextTile, st.activeLayer);
+    cam.focusOn(nextTx + 0.5, nextTy + 0.5);
+
+    const ctx = this.buildTileInspectorContext(nextTx, nextTy);
+    const chip = this.computeCursorChipText(nextTx + 0.5, nextTy + 0.5, nextTx, nextTy);
+    this.store.announce(
+      `Tile ${nextTx}, ${nextTy}: ${ctx.biomeLabel}${chip ? ` — ${chip}` : ''}`,
+      'polite',
+    );
+  }
+
   private handleInputAction(action: InputAction): void {
     const ui = this.store.getState();
 
-    // Spatial UI focus actions (4K OLED TV / Gamepad D-pad)
     if (action === 'focus_up') {
       this.hud.navigateFocus('up');
       return;
@@ -1678,6 +2186,11 @@ export class GameController {
 
     if (action === 'cancel') {
       this.soundEngine.playUiClick();
+      const st = this.engine.getState();
+      if (st.phase === 'dawn_summary') {
+        this.dispatchCommand({ type: 'DISMISS_DAWN_SUMMARY' });
+        return;
+      }
       if (this.store.pantryOpenSignal.peek()) {
         this.store.setPantryOpen(false);
       } else if (this.store.barometerOpenSignal.peek()) {
@@ -1691,7 +2204,10 @@ export class GameController {
         this.updatePrefs({ hudOpacity: 'full' });
       } else if (ui.activeDrawer !== 'none') {
         this.store.closeDrawers();
-      } else if (ui.mode === 'build') {
+      } else if (this.store.reticleActiveSignal.peek()) {
+        this.store.setReticleTile(null, false);
+        this.renderer.setReticleTile?.(null, st.activeLayer);
+      } else if (ui.mode === 'build' || ui.mode === 'terraform' || ui.mode === 'offering') {
         this.store.setMode('tend');
       } else {
         this.store.selectEntity(null, null);
@@ -1750,15 +2266,32 @@ export class GameController {
         if (ui.mode === 'build') {
           this.store.setMode('tend');
         } else {
-          const recTier = this.engine.getState().reclamationTier;
+          const st = this.engine.getState();
+          const recTier = st.reclamationTier;
           const catUnlocked = this.content.buildings
             .all()
-            .filter((b) => b.category === ui.buildCategory && b.unlockTier <= recTier);
+            .filter(
+              (b) =>
+                b.category === ui.buildCategory &&
+                (st.sandboxRules.creativeFreeBuild || b.unlockTier <= recTier),
+            );
           this.store.setMode('build');
           if (!ui.selectedBuildId && catUnlocked.length > 0) {
             this.store.selectBuild(catUnlocked[0].id);
           }
         }
+        break;
+      case 'toggle_terraform':
+        this.soundEngine.playUiClick();
+        if (ui.mode === 'terraform' || ui.mode === 'offering') {
+          this.store.setMode('tend');
+        } else {
+          this.store.selectTerraformTool('raise_hill');
+        }
+        break;
+      case 'toggle_sandbox':
+        this.soundEngine.playUiClick();
+        this.store.toggleDrawer('sandbox');
         break;
       case 'toggle_town':
         this.soundEngine.playUiClick();
@@ -1802,16 +2335,52 @@ export class GameController {
         this.soundEngine.playUiClick();
         this.dispatchCommand({ type: 'RING_DUSK_BELL' });
         break;
+      case 'toggle_reticle': {
+        const active = !this.store.reticleActiveSignal.peek();
+        const st = this.engine.getState();
+        if (active) {
+          const tile = {
+            tx: Math.max(0, Math.min(st.world.grid.width - 1, Math.floor(cam.getViewport().x))),
+            ty: Math.max(0, Math.min(st.world.grid.height - 1, Math.floor(cam.getViewport().y))),
+          };
+          this.store.setReticleTile(tile, true);
+          this.renderer.setReticleTile?.(tile, st.activeLayer);
+          this.store.announce(
+            `Keyboard world reticle active at tile ${tile.tx}, ${tile.ty}. Use arrow keys to move and Enter to act.`,
+            'polite',
+          );
+        } else {
+          this.store.setReticleTile(null, false);
+          this.renderer.setReticleTile?.(null, st.activeLayer);
+          this.store.announce('Keyboard world reticle closed.', 'polite');
+        }
+        break;
+      }
+      case 'reticle_up':
+        this.moveReticleBy(0, -1);
+        break;
+      case 'reticle_down':
+        this.moveReticleBy(0, 1);
+        break;
+      case 'reticle_left':
+        this.moveReticleBy(-1, 0);
+        break;
+      case 'reticle_right':
+        this.moveReticleBy(1, 0);
+        break;
+      case 'reticle_act':
       case 'primary_act': {
         const st = this.engine.getState();
         if (st.phase === 'dawn_summary') {
           this.dispatchCommand({ type: 'DISMISS_DAWN_SUMMARY' });
           return;
         }
-        const tile = ui.hoveredTile ?? {
-          tx: Math.floor(cam.getViewport().x),
-          ty: Math.floor(cam.getViewport().y),
-        };
+        const tile =
+          (this.store.reticleActiveSignal.peek() ? this.store.reticleTileSignal.peek() : null) ??
+          ui.hoveredTile ?? {
+            tx: Math.floor(cam.getViewport().x),
+            ty: Math.floor(cam.getViewport().y),
+          };
         const screen = cam.worldToScreen(tile.tx + 0.5, tile.ty + 0.5);
         const stageRect = this.inputManager.getCachedStageRect();
         this.handleTapWorld(stageRect.left + screen.sx, stageRect.top + screen.sy, false);
@@ -1824,6 +2393,18 @@ export class GameController {
     const ui = this.store.getState();
     const st = this.engine.getState();
     this.soundEngine.playUiClick();
+
+    if (ui.mode === 'terraform' || ui.mode === 'offering') {
+      const tools = this.content.terraformTools.all();
+      if (slotIdx < tools.length) {
+        this.store.selectTerraformTool(tools[slotIdx].id);
+      } else if (slotIdx === 5) {
+        this.store.selectOfferingResource(ui.selectedOfferingResource ?? 'cinder_pumpkin');
+      } else if (slotIdx === 6) {
+        this.store.setDouseToolActive(true);
+      }
+      return;
+    }
 
     if (ui.mode !== 'build') {
       const crops = [...this.content.crops.all()].sort((a, b) =>
@@ -1839,11 +2420,11 @@ export class GameController {
       return;
     }
 
-    // Strictly select ONLY from unlocked buildings matching DockBar's unlocked-first order!
     const cat: BuildingCategory = ui.buildCategory;
+    const isFree = st.sandboxRules.creativeFreeBuild;
     const unlocked = this.content.buildings
       .all()
-      .filter((b) => b.category === cat && b.unlockTier <= st.reclamationTier)
+      .filter((b) => b.category === cat && (isFree || b.unlockTier <= st.reclamationTier))
       .sort((a, b) => {
         const aMatch = a.allowBothLayers || a.layer === st.activeLayer ? 0 : 1;
         const bMatch = b.allowBothLayers || b.layer === st.activeLayer ? 0 : 1;
@@ -1879,7 +2460,7 @@ export class GameController {
     }, delayMs);
   }
 
-  private flushSaveNow(): Promise<void> {
+  flushSaveNow(): Promise<void> {
     if (this.disposed) return this.saveChain;
     this.cancelPendingSave(false);
     const epoch = this.saveEpoch;

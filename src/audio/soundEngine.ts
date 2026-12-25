@@ -1,6 +1,11 @@
 import type { SimEvent, SimEventType, SimulationEventBus } from '../core/events.ts';
-import type { BuildingId, PetId, WorldLayer } from '../core/types.ts';
-import type { AudioPrefs, IPlatformAdapter, ISoundEngine } from '../platform/types.ts';
+import type { BuildingId, EmergentEventId, PetId, WorldLayer } from '../core/types.ts';
+import type {
+  AudioPrefs,
+  IPlatformAdapter,
+  ISoundEngine,
+  SoundCaptionEvent,
+} from '../platform/types.ts';
 import type { WorldSnapshot } from '../sim/types.ts';
 import {
   AmbientBeds,
@@ -13,10 +18,16 @@ import {
   createPinkNoiseBuffer,
   createWhiteNoiseBuffer,
   DEFAULT_AUDIO_PREFS,
+  DeterministicAudioRng,
   safeDisconnect,
   setParamTarget,
   type AudioCueTrace,
 } from './audioUtils.ts';
+import {
+  extractEventWorldCoords,
+  SoundCaptionBridge,
+  type SpatialSoundCaptionEvent,
+} from './captions.ts';
 import { CavernAcousticBus, type CavernAcousticDiagnostics } from './cavernReverb.ts';
 import { MusicSequencer, type MusicSequencerDiagnostics } from './musicSequencer.ts';
 import { SfxSynth } from './sfxSynth.ts';
@@ -120,6 +131,18 @@ export class SoundEngine implements ISoundEngine {
   // Rate throttling & synthetic headless clock
   private readonly lastPlayedAt = new Map<string, number>();
   private syntheticClock = 0;
+
+  // Rev 5.0 WCAG 2.2 / XAG Visual Sound Captions & Spatial Sound Radar bridge (active even when muted/headless!)
+  private readonly captionBridge = new SoundCaptionBridge();
+  private readonly clockOriginMs = Date.now();
+  private captionClockMs = 0;
+  private lastCtxTimeSec = 0;
+  private lastCameraX = 0;
+  private lastCameraY = 0;
+  private readonly silentCaptionRng = new DeterministicAudioRng(0x5b3c91a7);
+  private silentDripTimer = 2.1;
+  private silentOwlTimer = 11.5;
+  private silentBonfireTimer = 4.5;
 
   // Event-bus direct subscriptions (auto-cleaned on dispose)
   private readonly busUnsubscribers: Array<() => void> = [];
@@ -258,6 +281,50 @@ export class SoundEngine implements ISoundEngine {
     this.recentCues.length = 0;
   }
 
+  /**
+   * Subscribes to rate-limited WCAG 2.2 / XAG Visual Sound Captions & Spatial Sound Radar events.
+   * CRITICAL (`A11Y-9`): Emits captions reliably even when audio is muted, volume is `0`,
+   * or `AudioContext` is not yet unlocked or unavailable in headless environments.
+   */
+  public onCaption(cb: (event: SoundCaptionEvent) => void): () => void {
+    return this.captionBridge.onCaption(cb);
+  }
+
+  public getRecentCaptions(): readonly SpatialSoundCaptionEvent[] {
+    return this.captionBridge.getRecentCaptions();
+  }
+
+  public clearRecentCaptions(): void {
+    this.captionBridge.clearRecentCaptions();
+    this.captionBridge.resetRateLimits();
+  }
+
+  private advanceCaptionClock(dtSeconds: number): void {
+    let deltaMs = Math.max(0, dtSeconds * 1000);
+    if (this.ctx) {
+      const ctxNow = this.ctx.currentTime;
+      if (Number.isFinite(ctxNow) && ctxNow > this.lastCtxTimeSec) {
+        deltaMs = Math.max(deltaMs, (ctxNow - this.lastCtxTimeSec) * 1000);
+        this.lastCtxTimeSec = ctxNow;
+      }
+    }
+    this.captionClockMs += deltaMs;
+  }
+
+  private syncCaptionClockFromCtx(): void {
+    if (!this.ctx) return;
+    const ctxNow = this.ctx.currentTime;
+    if (Number.isFinite(ctxNow) && ctxNow > this.lastCtxTimeSec) {
+      this.captionClockMs += (ctxNow - this.lastCtxTimeSec) * 1000;
+      this.lastCtxTimeSec = ctxNow;
+    }
+  }
+
+  private getCaptionTimestampMs(): number {
+    this.syncCaptionClockFromCtx();
+    return Math.round(Math.max(Date.now(), this.clockOriginMs + this.captionClockMs));
+  }
+
   public getDiagnostics(): AudioDiagnostics {
     return {
       unlocked: this.ctx !== null,
@@ -347,6 +414,7 @@ export class SoundEngine implements ISoundEngine {
         if (!Ctor) return;
         const ctx = new Ctor();
         this.ctx = ctx;
+        this.lastCtxTimeSec = Number.isFinite(ctx.currentTime) ? ctx.currentTime : 0;
 
         // 1. Master dynamics compressor & master bus
         const compressor = ctx.createDynamicsCompressor();
@@ -477,9 +545,20 @@ export class SoundEngine implements ISoundEngine {
       'cavern:layerChanged',
       'cavern:portalDiscovered',
       'wildlife:spooked',
+      'wildlife:befriended',
+      'wildlife:trinketDropped',
       'flora:bloomed',
       'phase:changed',
       'dawn:resolved',
+      'chemistry:fireIgnited',
+      'chemistry:fireExtinguished',
+      'chemistry:iceChanged',
+      'chemistry:volunteerSprouted',
+      'chemistry:windChime',
+      'sandbox:terraformed',
+      'villager:wishFulfilled',
+      'event:started',
+      'event:ended',
     ];
 
     const localUnsubs: Array<() => void> = [];
@@ -517,7 +596,8 @@ export class SoundEngine implements ISoundEngine {
 
   /**
    * Smoothly updates wind/rain/surf/stream/waterfall beds, cavern occlusion/reverb/drips,
-   * hearth crackles, and the adaptive music sequencer.
+   * hearth & bonfire crackles, adaptive music sequencer, and WCAG ambient sound captions
+   * (ambient captions still emit even when muted or headless per `A11Y-9`).
    */
   public updateAmbience(
     snapshot: WorldSnapshot,
@@ -528,12 +608,25 @@ export class SoundEngine implements ISoundEngine {
     if (this.disposed) return;
     const dt = clampNum(Number.isFinite(dtSeconds) ? dtSeconds : 0, 0, 0.25);
     this.syntheticClock += dt;
+    this.advanceCaptionClock(dt);
+    if (Number.isFinite(cameraX)) this.lastCameraX = cameraX;
+    if (Number.isFinite(cameraY)) this.lastCameraY = cameraY;
 
-    if (!this.ctx || this.ctx.state !== 'running') return;
+    const ctxRunning = Boolean(this.ctx && this.ctx.state === 'running');
+    const ambienceEnabled =
+      !this.masterMuted && !this.prefs.ambienceMuted && this.prefs.ambienceVolume > 0.01;
+    const musicEnabled =
+      !this.masterMuted && !this.prefs.musicMuted && this.prefs.musicVolume > 0.01;
+
+    if (!ctxRunning || !this.ctx) {
+      // Headless / locked AudioContext: still emit spatial ambient captions (A11Y-9)!
+      this.stepSilentAmbientCaptions(snapshot, dt, this.lastCameraX, this.lastCameraY);
+      return;
+    }
+
     this.ensureLoopsStarted();
     const now = this.ctx.currentTime;
-    const ambienceEnabled = !this.prefs.ambienceMuted && this.prefs.ambienceVolume > 0.01;
-    const musicEnabled = !this.prefs.musicMuted && this.prefs.musicVolume > 0.01;
+    const nowMs = this.getCaptionTimestampMs();
 
     // 1. Update Cavern Acoustic Bus (180 Hz occlusion filter, wet/dry reverb, stone air & echoing cave drips)
     this.cavernBus?.update(
@@ -546,30 +639,202 @@ export class SoundEngine implements ISoundEngine {
       this.prefs.ambienceVolume,
       (dripPan) => {
         this.recordCue('cavern:drip', dripPan);
+        this.captionBridge.emit({
+          cueTag: 'cavern:drip',
+          category: 'cavern',
+          text: 'Cave drip echoing',
+          importance: 'ambient',
+          positional: true,
+          worldX: cameraX + dripPan * 6,
+          worldY: cameraY,
+          listenerX: cameraX,
+          listenerY: cameraY,
+          panOverride: dripPan,
+          timestampMs: nowMs,
+        });
       },
     );
 
-    // 2. Update Continuous Weather, Water & Hearth Soundscapes + Ambient Wildlife Calls
+    // 2. Update Continuous Weather, Water, Hearth & Bonfire Soundscapes + Ambient Wildlife Calls
     this.ambientBeds?.update(snapshot, dt, now, cameraX, cameraY, ambienceEnabled, {
       onOwlHoot: (time, pan) => {
-        if (!this.sfxSynth || !ambienceEnabled) return;
-        this.recordCue('ambient:owl', pan);
-        this.sfxSynth.playOwlHoot(time, pan);
+        if (this.sfxSynth && ambienceEnabled) {
+          this.recordCue('ambient:owl', pan);
+          this.sfxSynth.playOwlHoot(time, pan);
+        }
+        this.captionBridge.emit({
+          cueTag: 'ambient:owl',
+          category: 'wildlife',
+          text: 'Twilight owl hoot',
+          importance: 'ambient',
+          positional: true,
+          worldX: cameraX + pan * 8,
+          worldY: cameraY - 4,
+          listenerX: cameraX,
+          listenerY: cameraY,
+          panOverride: pan,
+          timestampMs: nowMs,
+        });
       },
       onCrowCaw: (time, pan) => {
-        if (!this.sfxSynth || !ambienceEnabled) return;
-        this.recordCue('ambient:crow', pan);
-        this.sfxSynth.playCrowCaw(time, pan);
+        if (this.sfxSynth && ambienceEnabled) {
+          this.recordCue('ambient:crow', pan);
+          this.sfxSynth.playCrowCaw(time, pan);
+        }
+        this.captionBridge.emit({
+          cueTag: 'ambient:crow',
+          category: 'wildlife',
+          text: 'Island crow caws',
+          importance: 'ambient',
+          positional: true,
+          worldX: cameraX + pan * 8,
+          worldY: cameraY - 2,
+          listenerX: cameraX,
+          listenerY: cameraY,
+          panOverride: pan,
+          timestampMs: nowMs,
+        });
       },
       onFishSplash: (time, pan) => {
-        if (!this.sfxSynth || !ambienceEnabled) return;
-        this.recordCue('ambient:fishSplash', pan);
-        this.sfxSynth.playFishSplash(time, pan);
+        if (this.sfxSynth && ambienceEnabled) {
+          this.recordCue('ambient:fishSplash', pan);
+          this.sfxSynth.playFishSplash(time, pan);
+        }
+        this.captionBridge.emit({
+          cueTag: 'ambient:fishSplash',
+          category: 'wildlife',
+          text: 'Stream fish splashes',
+          importance: 'ambient',
+          positional: true,
+          worldX: cameraX + pan * 6,
+          worldY: cameraY + 2,
+          listenerX: cameraX,
+          listenerY: cameraY,
+          panOverride: pan,
+          timestampMs: nowMs,
+        });
+      },
+      onBonfireCrackle: (bx, by) => {
+        this.captionBridge.emit({
+          cueTag: 'ambient:bonfire',
+          category: 'town',
+          text: 'Bonfire crackling',
+          importance: 'ambient',
+          positional: true,
+          worldX: bx,
+          worldY: by,
+          listenerX: cameraX,
+          listenerY: cameraY,
+          halfViewCols: 10,
+          timestampMs: nowMs,
+        });
       },
     });
 
-    // 3. Update Adaptive Procedural Music Sequencer (Kalimba Day, 3/4 Night Waltz, Frost Celesta, Cavern Drone)
+    // When AudioContext is running but ambience is muted / volume=0, keep ambient captions active (A11Y-9)!
+    if (!ambienceEnabled) {
+      this.stepSilentAmbientCaptions(snapshot, dt, this.lastCameraX, this.lastCameraY);
+    }
+
+    // 3. Update Adaptive Procedural Music Sequencer (Kalimba Day, 3/4 Night Waltz, Bonfire Stem, Frost Celesta, Cavern Drone)
     this.musicSequencer?.update(snapshot, dt, now, musicEnabled);
+  }
+
+  /**
+   * Advances deterministic ambient captions (cave drips, twilight owls, nearby bonfires) when
+   * audio is muted, volume is `0`, or `AudioContext` is not yet unlocked (`A11Y-9`).
+   */
+  private stepSilentAmbientCaptions(
+    snapshot: WorldSnapshot,
+    dt: number,
+    cameraX: number,
+    cameraY: number,
+  ): void {
+    if (this.captionBridge.getListenerCount() === 0 && dt <= 0) return;
+    const nowMs = this.getCaptionTimestampMs();
+    const layer = snapshot.activeLayer === 1 ? 1 : 0;
+
+    if (layer === 1) {
+      this.silentDripTimer -= dt;
+      if (this.silentDripTimer <= 0) {
+        this.silentDripTimer = this.silentCaptionRng.range(1.6, 3.6);
+        const pan = this.silentCaptionRng.range(-0.68, 0.68);
+        this.captionBridge.emit({
+          cueTag: 'cavern:drip',
+          category: 'cavern',
+          text: 'Cave drip echoing',
+          importance: 'ambient',
+          positional: true,
+          worldX: cameraX + pan * 6,
+          worldY: cameraY,
+          listenerX: cameraX,
+          listenerY: cameraY,
+          panOverride: pan,
+          timestampMs: nowMs,
+        });
+      }
+      return;
+    }
+
+    const weatherId = snapshot.weather?.current ?? 'golden_autumn';
+    if (snapshot.phase === 'dusk' || snapshot.phase === 'night' || weatherId === 'coastal_mist') {
+      this.silentOwlTimer -= dt;
+      if (this.silentOwlTimer <= 0) {
+        this.silentOwlTimer = this.silentCaptionRng.range(11.0, 19.0);
+        const pan = this.silentCaptionRng.range(-0.65, 0.65);
+        this.captionBridge.emit({
+          cueTag: 'ambient:owl',
+          category: 'wildlife',
+          text: 'Twilight owl hoot',
+          importance: 'ambient',
+          positional: true,
+          worldX: cameraX + pan * 8,
+          worldY: cameraY - 4,
+          listenerX: cameraX,
+          listenerY: cameraY,
+          panOverride: pan,
+          timestampMs: nowMs,
+        });
+      }
+    }
+
+    // Detect nearby hearth bonfire or active bonfire_music_night
+    let nearBonfireX: number | null = null;
+    let nearBonfireY: number | null = null;
+    if (snapshot.activeEvent?.id === 'bonfire_music_night') {
+      nearBonfireX = snapshot.activeEvent.focusX;
+      nearBonfireY = snapshot.activeEvent.focusY;
+    } else if (snapshot.buildings) {
+      for (const b of snapshot.buildings.values()) {
+        if (b.defId !== 'hearth_bonfire' || b.ruined || b.layer !== 0) continue;
+        const bx = b.tx + b.width * 0.5;
+        const by = b.ty + b.height * 0.5;
+        if (Math.hypot(cameraX - bx, cameraY - by) <= 12) {
+          nearBonfireX = bx;
+          nearBonfireY = by;
+          break;
+        }
+      }
+    }
+    if (nearBonfireX !== null && nearBonfireY !== null) {
+      this.silentBonfireTimer -= dt;
+      if (this.silentBonfireTimer <= 0) {
+        this.silentBonfireTimer = this.silentCaptionRng.range(5.0, 8.5);
+        this.captionBridge.emit({
+          cueTag: 'ambient:bonfire',
+          category: 'town',
+          text: 'Bonfire crackling',
+          importance: 'ambient',
+          positional: true,
+          worldX: nearBonfireX,
+          worldY: nearBonfireY,
+          listenerX: cameraX,
+          listenerY: cameraY,
+          halfViewCols: 10,
+          timestampMs: nowMs,
+        });
+      }
+    }
   }
 
   public playUiClick(): void {
@@ -594,19 +859,36 @@ export class SoundEngine implements ISoundEngine {
 
   /**
    * Consumes strongly typed SimEvent batches with spatial stereo panning, rate throttling,
-   * distance-delayed stereo Thunder, and instant Cavern layer acoustic transitions.
+   * distance-delayed stereo Thunder, instant Cavern layer acoustic transitions, Rev 5.0
+   * systemic audio cues, AND mute-independent WCAG 2.2 / XAG Visual Sound Captions (`A11Y-9`).
    */
   public consumeEvents(
     events: readonly SimEvent[],
     listenerX: number,
     halfViewCols: number,
+    listenerY?: number,
   ): void {
     if (this.disposed) return;
 
     const now = this.ctx ? this.ctx.currentTime : this.syntheticClock;
+    const nowMs = this.getCaptionTimestampMs();
     const span = Math.max(3, Number.isFinite(halfViewCols) ? halfViewCols : 8);
-    const sfxAllowed = !this.prefs.sfxMuted && this.prefs.sfxVolume > 0.005;
-    const ambienceAllowed = !this.prefs.ambienceMuted && this.prefs.ambienceVolume > 0.005;
+    const camX = Number.isFinite(listenerX) ? listenerX : this.lastCameraX;
+    const camY =
+      typeof listenerY === 'number' && Number.isFinite(listenerY) ? listenerY : this.lastCameraY;
+    this.lastCameraX = camX;
+    this.lastCameraY = camY;
+
+    const sfxAllowed =
+      !this.masterMuted &&
+      this.masterVolume > 0.005 &&
+      !this.prefs.sfxMuted &&
+      this.prefs.sfxVolume > 0.005;
+    const ambienceAllowed =
+      !this.masterMuted &&
+      this.masterVolume > 0.005 &&
+      !this.prefs.ambienceMuted &&
+      this.prefs.ambienceVolume > 0.005;
     const ctxRunning = Boolean(this.ctx && this.ctx.state === 'running');
 
     let playedThisBatch = 0;
@@ -614,11 +896,23 @@ export class SoundEngine implements ISoundEngine {
     for (const ev of events) {
       if (ev.type === 'notice:feedback') continue;
 
-      const eventX = this.extractEventWorldX(ev);
+      // CRITICAL (A11Y-9): Always emit WCAG Visual Sound Captions BEFORE mute/unlock/batch gates!
+      this.captionBridge.emitFromSimEvent(ev, camX, camY, span, nowMs);
+
+      const coords = extractEventWorldCoords(ev, camY);
+      const eventX = coords ? coords.x : this.extractEventWorldX(ev);
       const pan =
-        eventX !== null && Number.isFinite(listenerX)
-          ? clampNum((eventX - listenerX) / span, -0.75, 0.75)
+        eventX !== null && Number.isFinite(camX)
+          ? clampNum((eventX - camX) / span, -0.75, 0.75)
           : 0;
+
+      // 0. Emergent Bonfire Music Night stem ALWAYS notifies MusicSequencer regardless of SFX mute
+      if (ev.type === 'event:started' || ev.type === 'event:ended') {
+        const p = ev.payload as { eventId: EmergentEventId };
+        if (p.eventId === 'bonfire_music_night') {
+          this.musicSequencer?.setBonfireMusicNightActive(ev.type === 'event:started');
+        }
+      }
 
       // 1. Acoustic Layer Transition ALWAYS updates Cavern occlusion/reverb even when SFX is muted
       if (ev.type === 'cavern:layerChanged') {
@@ -643,8 +937,8 @@ export class SoundEngine implements ISoundEngine {
         if (!ambienceAllowed) continue;
         if (!this.allowThrottle('weather:lightning', now, 0.25)) continue;
         const p = ev.payload as { wx: number; wz: number; distanceFactor: number; intensity: number };
-        const boltPan = Number.isFinite(listenerX)
-          ? clampNum((p.wx - listenerX) / span, -0.85, 0.85)
+        const boltPan = Number.isFinite(camX)
+          ? clampNum((p.wx - camX) / span, -0.85, 0.85)
           : 0;
         const delaySec = computeThunderDelaySeconds(p.distanceFactor);
 
@@ -677,7 +971,7 @@ export class SoundEngine implements ISoundEngine {
         continue;
       }
 
-      // 4. All gameplay, pet, wildlife, cavern-portal, and combat SFX
+      // 4. All gameplay, chemistry, sandbox, pet, wildlife, cavern-portal, and combat SFX
       if (!sfxAllowed) continue;
       if (playedThisBatch >= 12) break;
 
@@ -791,6 +1085,70 @@ export class SoundEngine implements ISoundEngine {
         this.recordCue(`flora:${p.kind}`, pan);
         break;
       }
+      case 'chemistry:windChime': {
+        const p = ev.payload as { windSpeed: number; pitchIdx: number };
+        const ws = clampNum(Number.isFinite(p.windSpeed) ? p.windSpeed : 0.35, 0.05, 1.2);
+        this.recordCue('chemistry:windChime', pan, `wind:${ws.toFixed(2)}:p${p.pitchIdx}`);
+        break;
+      }
+      case 'chemistry:iceChanged': {
+        const p = ev.payload as { frozen: boolean };
+        this.recordCue(p.frozen ? 'chemistry:iceFrozen' : 'chemistry:iceMelted', pan);
+        break;
+      }
+      case 'chemistry:fireIgnited': {
+        const p = ev.payload as { cause: string };
+        this.recordCue('chemistry:fireIgnited', pan, p.cause);
+        break;
+      }
+      case 'chemistry:fireExtinguished': {
+        const p = ev.payload as { by: string };
+        this.recordCue('chemistry:fireExtinguished', pan, p.by);
+        break;
+      }
+      case 'chemistry:volunteerSprouted': {
+        const p = ev.payload as { kind: string };
+        this.recordCue('chemistry:volunteerSprouted', pan, p.kind);
+        break;
+      }
+      case 'sandbox:terraformed': {
+        const p = ev.payload as { tool: string };
+        this.recordCue('sandbox:terraformed', pan, p.tool);
+        break;
+      }
+      case 'wildlife:befriended': {
+        const p = ev.payload as { wildlifeId: string };
+        this.recordCue('wildlife:befriended', pan, p.wildlifeId);
+        break;
+      }
+      case 'wildlife:trinketDropped': {
+        const p = ev.payload as { wildlifeId: string; resourceId: string };
+        this.recordCue('wildlife:trinketDropped', pan, `${p.wildlifeId}:${p.resourceId}`);
+        break;
+      }
+      case 'villager:wishFulfilled': {
+        const p = ev.payload as { wishId: string };
+        this.recordCue('villager:wishFulfilled', pan, p.wishId);
+        break;
+      }
+      case 'villager:rumorShared': {
+        const p = ev.payload as { kind: string };
+        this.recordCue('villager:rumorShared', pan, p.kind);
+        break;
+      }
+      case 'event:started': {
+        const p = ev.payload as { eventId: string };
+        this.recordCue('event:started', pan, p.eventId);
+        break;
+      }
+      case 'event:ended': {
+        const p = ev.payload as { eventId: string };
+        this.recordCue('event:ended', 0, p.eventId);
+        break;
+      }
+      case 'villager:moodletGained':
+      case 'sandbox:rulesChanged':
+        break;
       default:
         this.recordCue(ev.type, pan);
         break;
@@ -821,6 +1179,14 @@ export class SoundEngine implements ISoundEngine {
       const p = ev.payload as { wildlifeId: string };
       return `wildlife:${p.wildlifeId}`;
     }
+    if (ev.type === 'wildlife:befriended') {
+      const p = ev.payload as { wildlifeId: string };
+      return `wildlife:befriended:${p.wildlifeId}`;
+    }
+    if (ev.type === 'chemistry:iceChanged') {
+      const p = ev.payload as { frozen: boolean };
+      return p.frozen ? 'chemistry:ice:freeze' : 'chemistry:ice:melt';
+    }
     return ev.type;
   }
 
@@ -843,11 +1209,32 @@ export class SoundEngine implements ISoundEngine {
       case 'fog:reclaimed':
         return 0.45;
       case 'villager:socialized':
+      case 'villager:rumorShared':
         return 0.35;
       case 'flora:bloomed':
-        return 0.75;
+      case 'chemistry:volunteerSprouted':
+        return 0.65;
       case 'wildlife:spooked':
         return 0.18;
+      case 'wildlife:befriended':
+        return 0.25;
+      case 'wildlife:trinketDropped':
+        return 0.18;
+      case 'chemistry:windChime':
+        return 0.12;
+      case 'chemistry:fireIgnited':
+        return 0.18;
+      case 'chemistry:fireExtinguished':
+        return 0.12;
+      case 'chemistry:iceChanged':
+        return 0.18;
+      case 'sandbox:terraformed':
+        return 0.085;
+      case 'villager:wishFulfilled':
+        return 0.25;
+      case 'event:started':
+      case 'event:ended':
+        return 0.2;
       case 'onboarding:advanced':
         return 0.2;
       default:
@@ -878,6 +1265,7 @@ export class SoundEngine implements ISoundEngine {
     this.musicSequencer?.dispose();
     this.sfxSynth?.dispose();
     this.cavernBus?.dispose();
+    this.captionBridge.dispose();
 
     safeDisconnect(this.musicGain);
     safeDisconnect(this.musicFilter);

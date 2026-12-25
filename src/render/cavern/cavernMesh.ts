@@ -148,6 +148,14 @@ export class CavernMeshBuilder {
     this.cachedCavernVersion = -1;
   }
 
+  /**
+   * Feeds the live camera look-at target into the cutaway vertex shader (BUG-6 fix)
+   * so camera-side foreground rim walls lower smoothly at any orbital yaw!
+   */
+  public updateCameraFocus(targetPos: THREE.Vector3): void {
+    this.cavernMatBundle.uCamTarget.value.copy(targetPos);
+  }
+
   public sync(cavern: CavernGrid): void {
     const sizeChanged =
       cavern.width !== this.cachedWidth || cavern.height !== this.cachedHeight;
@@ -356,9 +364,9 @@ export class CavernMeshBuilder {
       const basinCarve = Math.min(0.44, waterD * 0.62) * (1.0 - wallT);
       const floorY = baseFloor - basinCarve;
 
-      // Gently undulating sculpted cutaway plateau top (consistent readable cross-section rim)
-      const capRelief = Math.sin(wx * 0.45) * Math.cos(wz * 0.45) * 0.14;
-      const cutTopY = baseFloor + 2.95 + capRelief;
+      // Gently undulating sculpted cutaway plateau top (lowered cleanly from 2.95m -> 2.35m for BUG-6 readability!)
+      const capRelief = Math.sin(wx * 0.45) * Math.cos(wz * 0.45) * 0.12;
+      const cutTopY = baseFloor + 2.35 + capRelief;
       const y = lerp(floorY, cutTopY, cliffRise);
 
       // Soft ambient occlusion in wall-floor cove crease

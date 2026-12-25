@@ -1,35 +1,176 @@
 import type { ContentRegistries } from '../../content/registry.ts';
 import type { SimulationEventBus } from '../../core/events.ts';
-import type { WildlifeId, WorldLayer } from '../../core/types.ts';
+import type { ResourceId, WildlifeId, WorldLayer } from '../../core/types.ts';
 import {
   BIOME_INDEX_TO_ID,
   CAVERN_BIOME_INDEX_TO_ID,
   MOVE_COST_IMPASSABLE,
   TerrainId,
+  TILE_FLAG_FROZEN_ICE,
   type CavePortal,
 } from '../../world/types.ts';
-import type { SimState, WildlifeEntity } from '../types.ts';
+import type { BuildingEntity, SimState, WildlifeEntity, WildlifeOffering } from '../types.ts';
 
 const WILDLIFE_STAGGER_SLOTS = 6; // 60 Hz / 6 = 10 Hz staggered AI per entity
+const OFFERING_MAX_AGE_TICKS = 18_000; // 5 minutes at 60 Hz
+const CROW_TRINKET_TRUST_THRESHOLD = 35;
+const FOX_BONFIRE_TRUST_THRESHOLD = 40;
+const DEER_FERTILIZE_TRUST_THRESHOLD = 30;
 
-// Zero-alloc reusable scratch coordinate for deer habitat probes inside the tick loop
+// Zero-alloc reusable scratch coordinate for habitat probes inside the tick loop
 const SCRATCH_TILE = { tx: 0, ty: 0 };
 
 function clamp(v: number, min: number, max: number): number {
   return v < min ? min : v > max ? max : v;
 }
 
-function scaleBudget(minBudget: number, maxBudget: number, mapWidth: number): number {
-  if (mapWidth <= 64) return Math.max(minBudget, Math.round(maxBudget * 0.9));
-  if (mapWidth >= 128) return Math.round(maxBudget * 1.55);
-  if (mapWidth >= 96) return Math.round(maxBudget * 1.32);
-  // Default 80x80 (~82-88 active autonomous creatures across all 6 guilds)
-  return Math.max(minBudget, Math.round(maxBudget * 1.12));
+function getAbundanceScale(state: SimState): number {
+  switch (state.sandboxRules.wildlifeAbundance) {
+    case 'quiet':
+      return 0.55;
+    case 'abundant':
+      return 1.45;
+    default:
+      return 1.0;
+  }
+}
+
+function scaleBudget(
+  minBudget: number,
+  maxBudget: number,
+  mapWidth: number,
+  abundanceScale: number,
+): number {
+  let base: number;
+  if (mapWidth <= 64) {
+    base = Math.max(minBudget, Math.round(maxBudget * 0.9));
+  } else if (mapWidth >= 128) {
+    base = Math.round(maxBudget * 1.55);
+  } else if (mapWidth >= 96) {
+    base = Math.round(maxBudget * 1.32);
+  } else {
+    // Default 80x80 (~90-102 active autonomous creatures across all 7 guilds, well inside 80..120)
+    base = Math.max(minBudget, Math.round(maxBudget * 1.1));
+  }
+  return Math.max(1, Math.round(base * abundanceScale));
+}
+
+function raiseSpeciesTrust(
+  state: SimState,
+  bus: SimulationEventBus,
+  kind: WildlifeId,
+  delta: number,
+  wx: number,
+  wy: number,
+): void {
+  if (delta <= 0) return;
+  const prev = state.wildlifeTrust[kind] ?? 0;
+  const next = Math.min(100, prev + delta);
+  if (next === prev) return;
+
+  state.wildlifeTrust[kind] = next;
+  state.uiRevision++;
+
+  const crossedMilestone =
+    (prev < 25 && next >= 25) ||
+    (prev < 40 && next >= 40) ||
+    (prev < 70 && next >= 70) ||
+    (prev < 100 && next >= 100);
+  if (crossedMilestone || delta >= 10) {
+    bus.emit('wildlife:befriended', {
+      wildlifeId: kind,
+      trust: next,
+      wx,
+      wy,
+    });
+  }
+}
+
+function findNearestOfferingForKind(
+  state: SimState,
+  kind: WildlifeId,
+  x: number,
+  y: number,
+  maxRadius: number,
+): WildlifeOffering | null {
+  if (state.wildlifeOfferings.length === 0) return null;
+  let best: WildlifeOffering | null = null;
+  let bestDistSq = maxRadius * maxRadius;
+
+  for (let i = 0; i < state.wildlifeOfferings.length; i++) {
+    const off = state.wildlifeOfferings[i];
+    if (off.remainingCharges <= 0) continue;
+    // All 3 offerings appeal to foxes; deer prefer pumpkin/apple; crows prefer berry/apple
+    if (kind === 'autumn_deer' && off.resourceId === 'wisp_berry') continue;
+    if (kind === 'island_crow' && off.resourceId === 'cinder_pumpkin') continue;
+
+    const dx = off.tx + 0.5 - x;
+    const dy = off.ty + 0.5 - y;
+    const dSq = dx * dx + dy * dy;
+    if (dSq <= bestDistSq) {
+      bestDistSq = dSq;
+      best = off;
+    }
+  }
+  return best;
+}
+
+function findNearestWarmFireBuilding(
+  state: SimState,
+  x: number,
+  y: number,
+  maxRadius: number,
+): BuildingEntity | null {
+  let best: BuildingEntity | null = null;
+  let bestDistSq = maxRadius * maxRadius;
+
+  for (const b of state.buildings.values()) {
+    if (b.ruined || b.layer !== 0 || b.constructionProgress < 1) continue;
+    if (b.defId !== 'hearth_bonfire' && b.defId !== 'cabin_hearth') continue;
+    const bx = b.tx + b.width * 0.5;
+    const by = b.ty + b.height * 0.5;
+    const dx = bx - x;
+    const dy = by - y;
+    const dSq = dx * dx + dy * dy;
+    // Prefer Hearth Bonfire slightly over Cabin Hearth so foxes naturally gather at bonfires
+    const weightedDistSq = b.defId === 'hearth_bonfire' ? dSq * 0.65 : dSq;
+    if (dSq <= maxRadius * maxRadius && weightedDistSq < bestDistSq) {
+      bestDistSq = weightedDistSq;
+      best = b;
+    }
+  }
+  return best;
+}
+
+function findNearestBirdhouse(
+  state: SimState,
+  x: number,
+  y: number,
+  maxRadius: number,
+): BuildingEntity | null {
+  let best: BuildingEntity | null = null;
+  let bestDistSq = maxRadius * maxRadius;
+
+  for (const b of state.buildings.values()) {
+    if (b.ruined || b.layer !== 0 || b.constructionProgress < 1) continue;
+    if (b.defId !== 'autumn_birdhouse') continue;
+    const bx = b.tx + 0.5;
+    const by = b.ty + 0.5;
+    const dx = bx - x;
+    const dy = by - y;
+    const dSq = dx * dx + dy * dy;
+    if (dSq <= bestDistSq) {
+      bestDistSq = dSq;
+      best = b;
+    }
+  }
+  return best;
 }
 
 /**
- * Deterministic Tick-0 autonomous ecology population across all 6 creature guilds
- * (80-120 creatures on standard/large islands, scaled cleanly on 64x64) using `state.rngEcology`.
+ * Deterministic Tick-0 autonomous ecology population across all 7 creature guilds
+ * (Autumn Deer, Island Crow, Twilight Owl, Shore Crab, Stream Fish, Cavern Bat, and Rev 5.0 Wild Fox)
+ * using `state.rngEcology`.
  */
 export function spawnInitialWildlife(state: SimState, content: ContentRegistries): void {
   const rng = state.rngEcology;
@@ -39,8 +180,10 @@ export function spawnInitialWildlife(state: SimState, content: ContentRegistries
   const height = grid.height;
   const cx = state.world.cabinAnchor.tx + 1.5;
   const cy = state.world.cabinAnchor.ty + 1.5;
+  const abundanceScale = getAbundanceScale(state);
 
   const deerTiles: number[] = [];
+  const foxTiles: number[] = [];
   const crowTiles: number[] = [];
   const owlTiles: number[] = [];
   const crabTiles: number[] = [];
@@ -88,6 +231,15 @@ export function spawnInitialWildlife(state: SimState, content: ContentRegistries
           biomeId === 'pumpkin_patch_hollow')
       ) {
         deerTiles.push(idx);
+      }
+
+      if (
+        distFromCabin >= 6.0 &&
+        (biomeId === 'whispering_pine_woods' ||
+          biomeId === 'cinder_orchard' ||
+          biomeId === 'pumpkin_patch_hollow')
+      ) {
+        foxTiles.push(idx);
       }
 
       if (
@@ -156,6 +308,9 @@ export function spawnInitialWildlife(state: SimState, content: ContentRegistries
       stateTimer: rng.range(1.5, 6.0),
       homeX,
       homeY,
+      tameLevel: 0,
+      curledByFire: false,
+      targetOfferingId: null,
     });
   };
 
@@ -164,7 +319,7 @@ export function spawnInitialWildlife(state: SimState, content: ContentRegistries
   // 1. Autumn Deer Herds (2-4 herds)
   {
     const def = content.wildlife.get('autumn_deer');
-    const budget = scaleBudget(def.budgetMin, def.budgetMax, width);
+    const budget = scaleBudget(def.budgetMin, def.budgetMax, width, abundanceScale);
     const pool = deerTiles.length > 0 ? deerTiles : fallbackLandTiles;
     if (pool.length > 0) {
       let spawned = 0;
@@ -188,7 +343,7 @@ export function spawnInitialWildlife(state: SimState, content: ContentRegistries
   // 2. Island Crows
   {
     const def = content.wildlife.get('island_crow');
-    const budget = scaleBudget(def.budgetMin, def.budgetMax, width);
+    const budget = scaleBudget(def.budgetMin, def.budgetMax, width, abundanceScale);
     const pool = crowTiles.length > 0 ? crowTiles : fallbackLandTiles;
     if (pool.length > 0) {
       let spawned = 0;
@@ -220,7 +375,7 @@ export function spawnInitialWildlife(state: SimState, content: ContentRegistries
   // 3. Twilight Owls (roosting quietly by day, gliding over mist at Dusk/Night)
   {
     const def = content.wildlife.get('twilight_owl');
-    const budget = scaleBudget(def.budgetMin, def.budgetMax, width);
+    const budget = scaleBudget(def.budgetMin, def.budgetMax, width, abundanceScale);
     const pool = owlTiles.length > 0 ? owlTiles : fallbackLandTiles;
     if (pool.length > 0) {
       const isNightWindow = state.clockHour >= 17.5 || state.clockHour < 6.5;
@@ -246,7 +401,7 @@ export function spawnInitialWildlife(state: SimState, content: ContentRegistries
   // 4. Tidal Shore Crabs
   {
     const def = content.wildlife.get('shore_crab');
-    const budget = scaleBudget(def.budgetMin, def.budgetMax, width);
+    const budget = scaleBudget(def.budgetMin, def.budgetMax, width, abundanceScale);
     const pool = crabTiles.length > 0 ? crabTiles : fallbackLandTiles;
     if (pool.length > 0) {
       const lowTide = state.weather.tideHeight < 0;
@@ -272,7 +427,7 @@ export function spawnInitialWildlife(state: SimState, content: ContentRegistries
   // 5. Leaping Stream Fish
   {
     const def = content.wildlife.get('stream_fish');
-    const budget = scaleBudget(def.budgetMin, def.budgetMax, width);
+    const budget = scaleBudget(def.budgetMin, def.budgetMax, width, abundanceScale);
     const pool = fishTiles.length > 0 ? fishTiles : fallbackWaterTiles;
     if (pool.length > 0) {
       for (let i = 0; i < budget; i++) {
@@ -287,7 +442,7 @@ export function spawnInitialWildlife(state: SimState, content: ContentRegistries
   // 6. Dusk Cavern Bats (nativeLayer: 1 inside bat_roost caverns; emerge via CavePortals at Dusk)
   {
     const def = content.wildlife.get('cavern_bat');
-    const budget = scaleBudget(def.budgetMin, def.budgetMax, width);
+    const budget = scaleBudget(def.budgetMin, def.budgetMax, width, abundanceScale);
     const cavernPool =
       batRoostTiles.length > 0 ? batRoostTiles : cavernWalkableTiles;
     const portals = state.world.portals;
@@ -316,7 +471,6 @@ export function spawnInitialWildlife(state: SimState, content: ContentRegistries
         }
       }
     } else if (portals.length > 0) {
-      // Fallback if cavern tiles aren't carved in a synthetic test world
       for (let i = 0; i < budget; i++) {
         const portal = portals[i % portals.length];
         addCreature(
@@ -330,6 +484,37 @@ export function spawnInitialWildlife(state: SimState, content: ContentRegistries
           portal.cavernTx + 0.5,
           portal.cavernTy + 0.5,
         );
+      }
+    }
+  }
+
+  // 7. Rev 5.0 7th Guild: Autumn Red Foxes (curious woodland foxes drawn by aroma & bonfire heat!)
+  {
+    const def = content.wildlife.get('wild_fox');
+    const budget = scaleBudget(def.budgetMin, def.budgetMax, width, abundanceScale);
+    const pool = foxTiles.length > 0 ? foxTiles : fallbackLandTiles;
+    if (pool.length > 0) {
+      let spawned = 0;
+      while (spawned < budget) {
+        const herdId = nextHerdId++;
+        const anchorIdx = rng.pick(pool);
+        const ax = (anchorIdx % width) + 0.5;
+        const ay = Math.floor(anchorIdx / width) + 0.5;
+        const packSize = Math.min(budget - spawned, rng.int(def.herdSizeMin, def.herdSizeMax));
+        for (let k = 0; k < packSize; k++) {
+          addCreature(
+            'wild_fox',
+            herdId,
+            0,
+            clamp(ax + rng.range(-1.8, 1.8), 2, width - 3),
+            clamp(ay + rng.range(-1.8, 1.8), 2, height - 3),
+            0,
+            'roam',
+            ax,
+            ay,
+          );
+          spawned++;
+        }
       }
     }
   }
@@ -448,6 +633,7 @@ function findNearbyPineTile(
 function stepDeerAi(
   w: WildlifeEntity,
   state: SimState,
+  bus: SimulationEventBus,
   moveSpeed: number,
   aiDt: number,
 ): void {
@@ -491,6 +677,52 @@ function stepDeerAi(
   if (w.state === 'shelter') {
     w.state = 'graze';
     w.stateTimer = rng.range(2.0, 5.0);
+  }
+
+  // Ecological Taming: seek nearby pumpkin/apple food offerings
+  const offering = findNearestOfferingForKind(state, 'autumn_deer', w.x, w.y, 14);
+  if (offering) {
+    const ox = offering.tx + 0.5;
+    const oy = offering.ty + 0.5;
+    const dx = ox - w.x;
+    const dy = oy - w.y;
+    const dist = Math.hypot(dx, dy);
+    w.targetOfferingId = offering.id;
+    w.state = 'forage_offering';
+    if (dist <= 1.2) {
+      offering.remainingCharges = Math.max(0, offering.remainingCharges - 1);
+      w.tameLevel = Math.min(3, w.tameLevel + 1);
+      w.vx = 0;
+      w.vy = 0;
+      w.stateTimer = 3.0;
+      w.targetOfferingId = null;
+      raiseSpeciesTrust(state, bus, 'autumn_deer', 14, w.x, w.y);
+      return;
+    }
+    w.vx = (dx / dist) * moveSpeed * 0.95;
+    w.vy = (dy / dist) * moveSpeed * 0.95;
+    return;
+  }
+  w.targetOfferingId = null;
+
+  // Befriended deer grazing in orchards/loam naturally enrich soil fertility (+0.15)!
+  if (
+    (w.tameLevel >= 1 || state.wildlifeTrust.autumn_deer >= DEER_FERTILIZE_TRUST_THRESHOLD) &&
+    (w.state === 'graze' || w.state === 'forage_offering')
+  ) {
+    const tx = Math.floor(w.x);
+    const ty = Math.floor(w.y);
+    if (state.world.inBounds(tx, ty)) {
+      const idx = ty * state.world.grid.width + tx;
+      const t = state.world.grid.terrainId[idx];
+      if (
+        (t === TerrainId.ORCHARD_FLOOR || t === TerrainId.PUMPKIN_LOAM || t === TerrainId.PINE_MOSS) &&
+        state.chemistry.fertility[idx] < 1.25
+      ) {
+        state.chemistry.fertility[idx] = Math.min(1.35, state.chemistry.fertility[idx] + 0.15);
+        state.chemistry.chemistryVersion++;
+      }
+    }
   }
 
   if (isDrinkHour && w.state !== 'drink' && w.stateTimer <= 0) {
@@ -538,7 +770,7 @@ function stepDeerAi(
   }
 
   if (w.stateTimer <= 0) {
-    if (w.state === 'graze' || w.state === 'drink') {
+    if (w.state === 'graze' || w.state === 'drink' || w.state === 'forage_offering') {
       w.state = 'roam';
       w.stateTimer = rng.range(2.5, 5.5);
       const ang = rng.range(0, Math.PI * 2);
@@ -561,7 +793,6 @@ function stepDeerAi(
       steerX += (avgX - w.x) * 0.14 + sepX * 0.45;
       steerY += (avgY - w.y) * 0.14 + sepY * 0.45;
     }
-    // Gentle pull back toward home glade if wandering far
     const hdx = w.homeX - w.x;
     const hdy = w.homeY - w.y;
     if (hdx * hdx + hdy * hdy > 144) {
@@ -577,9 +808,198 @@ function stepDeerAi(
   }
 }
 
+function stepWildFoxAi(
+  w: WildlifeEntity,
+  state: SimState,
+  bus: SimulationEventBus,
+  moveSpeed: number,
+  aiDt: number,
+): void {
+  const rng = state.rngEcology;
+  const grid = state.world.grid;
+  const chem = state.chemistry;
+  const isStorm = state.weather.current === 'thunderstorm';
+  const isFrostOrTwilight =
+    state.weather.current === 'moonlit_frost' ||
+    state.clockHour >= 16.5 ||
+    state.clockHour < 7.0 ||
+    state.activeEvent?.id === 'bonfire_music_night';
+  const isTrusting = w.tameLevel >= 1 || state.wildlifeTrust.wild_fox >= FOX_BONFIRE_TRUST_THRESHOLD;
+
+  w.stateTimer = Math.max(0, w.stateTimer - aiDt);
+  w.z = 0;
+
+  if (isStorm) {
+    w.curledByFire = false;
+    w.state = 'shelter';
+    w.vx = 0;
+    w.vy = 0;
+    return;
+  }
+
+  // 1. Food offerings strongly attract wild foxes and rapidly build Fox Trust!
+  const offering = findNearestOfferingForKind(state, 'wild_fox', w.x, w.y, 16);
+  if (offering) {
+    const ox = offering.tx + 0.5;
+    const oy = offering.ty + 0.5;
+    const dx = ox - w.x;
+    const dy = oy - w.y;
+    const dist = Math.hypot(dx, dy);
+    w.curledByFire = false;
+    w.targetOfferingId = offering.id;
+    w.state = 'forage_offering';
+    if (dist <= 1.25) {
+      offering.remainingCharges = Math.max(0, offering.remainingCharges - 1);
+      w.tameLevel = Math.min(3, w.tameLevel + 1);
+      w.vx = 0;
+      w.vy = 0;
+      w.stateTimer = 2.6;
+      w.targetOfferingId = null;
+      raiseSpeciesTrust(state, bus, 'wild_fox', 16, w.x, w.y);
+      return;
+    }
+    w.vx = (dx / dist) * moveSpeed;
+    w.vy = (dy / dist) * moveSpeed;
+    return;
+  }
+  w.targetOfferingId = null;
+
+  // 2. Drawn by Bonfire/Cabin heat & aroma during Dusk/Night/Frost -> curls cozily beside the fire!
+  const warmFire = findNearestWarmFireBuilding(state, w.x, w.y, isTrusting ? 24 : 14);
+  if (warmFire && isFrostOrTwilight) {
+    const fx = warmFire.tx + warmFire.width * 0.5;
+    const fy = warmFire.ty + warmFire.height * 0.5;
+    const dx = fx - w.x;
+    const dy = fy - w.y;
+    const dist = Math.hypot(dx, dy);
+    const curlRadius = warmFire.defId === 'hearth_bonfire' ? 3.2 : 3.6;
+
+    if (dist <= curlRadius && isTrusting) {
+      w.state = 'curled';
+      w.curledByFire = true;
+      w.vx = 0;
+      w.vy = 0;
+      w.stateTimer = 4.0;
+      return;
+    }
+    if (dist > curlRadius * 0.75) {
+      w.curledByFire = false;
+      w.state = 'roam';
+      w.vx = (dx / dist) * moveSpeed * 0.88;
+      w.vy = (dy / dist) * moveSpeed * 0.88;
+      // Gently build trust whenever a curious fox lingers near a lit bonfire!
+      if (dist <= 5.5 && warmFire.defId === 'hearth_bonfire' && rng.chance(0.12)) {
+        raiseSpeciesTrust(state, bus, 'wild_fox', 3, w.x, w.y);
+      }
+      return;
+    }
+  }
+
+  w.curledByFire = false;
+
+  // 3. Follow downwind chemistry.aroma gradient toward Bakeries, Bonfires, or Offerings!
+  const tx = clamp(Math.floor(w.x), 1, grid.width - 2);
+  const ty = clamp(Math.floor(w.y), 1, grid.height - 2);
+  const curAroma = chem.aroma[ty * grid.width + tx];
+  if (curAroma >= 0.08) {
+    let bestAroma = curAroma;
+    let bestDx = 0;
+    let bestDy = 0;
+    for (let oy = -2; oy <= 2; oy += 2) {
+      for (let ox = -2; ox <= 2; ox += 2) {
+        if (ox === 0 && oy === 0) continue;
+        const nx = clamp(tx + ox, 1, grid.width - 2);
+        const ny = clamp(ty + oy, 1, grid.height - 2);
+        const a = chem.aroma[ny * grid.width + nx];
+        if (a > bestAroma + 0.02) {
+          bestAroma = a;
+          bestDx = ox;
+          bestDy = oy;
+        }
+      }
+    }
+    if (bestDx !== 0 || bestDy !== 0) {
+      const mag = Math.hypot(bestDx, bestDy);
+      w.state = 'roam';
+      w.vx = (bestDx / mag) * moveSpeed * 0.85;
+      w.vy = (bestDy / mag) * moveSpeed * 0.85;
+      w.stateTimer = 1.6;
+      return;
+    }
+  }
+
+  // 4. Natural woodland glade roaming & resting
+  if (w.stateTimer <= 0) {
+    if (w.state === 'curled' || w.state === 'graze' || w.state === 'forage_offering') {
+      w.state = 'roam';
+      w.stateTimer = rng.range(2.2, 5.0);
+      const ang = rng.range(0, Math.PI * 2);
+      const hdx = w.homeX - w.x;
+      const hdy = w.homeY - w.y;
+      const pull = Math.hypot(hdx, hdy) > 12 ? 0.35 : 0.04;
+      const sx = Math.cos(ang) + hdx * pull;
+      const sy = Math.sin(ang) + hdy * pull;
+      const mag = Math.hypot(sx, sy) || 1;
+      w.vx = (sx / mag) * moveSpeed * 0.72;
+      w.vy = (sy / mag) * moveSpeed * 0.72;
+    } else {
+      w.state = 'graze';
+      w.stateTimer = rng.range(2.0, 4.5);
+      w.vx = 0;
+      w.vy = 0;
+    }
+  }
+}
+
+function tryDropCrowTrinket(
+  w: WildlifeEntity,
+  state: SimState,
+  bus: SimulationEventBus,
+): void {
+  if (state.wildlifeTrust.island_crow < CROW_TRINKET_TRUST_THRESHOLD) return;
+  const rng = state.rngEcology;
+  // Deterministic periodic gift drop (~every 20-35s per trusting flock)
+  if (!rng.chance(0.035)) return;
+
+  const birdhouse = findNearestBirdhouse(state, w.x, w.y, 18);
+  const dropX = birdhouse ? birdhouse.tx + 0.5 : state.world.porchCoord.tx + 0.5;
+  const dropY = birdhouse ? birdhouse.ty + 0.5 : state.world.porchCoord.ty + 0.5;
+
+  const roll = rng.next();
+  let resourceId: ResourceId = 'embers';
+  let amount = 12;
+  if (roll < 0.38) {
+    resourceId = 'witchstone';
+    amount = 1;
+  } else if (roll < 0.75) {
+    resourceId = 'embers';
+    amount = 12;
+  } else {
+    resourceId = 'cinder_apple';
+    amount = 2;
+  }
+
+  state.wallet[resourceId] += amount;
+  state.uiRevision++;
+
+  bus.emit('wildlife:trinketDropped', {
+    wildlifeId: 'island_crow',
+    wx: dropX,
+    wy: dropY,
+    resourceId,
+    amount,
+  });
+  bus.emit('notice:feedback', {
+    code: 'wildlife_trinket',
+    severity: 'good',
+    param: resourceId,
+  });
+}
+
 function stepBirdAi(
   w: WildlifeEntity,
   state: SimState,
+  bus: SimulationEventBus,
   moveSpeed: number,
   flightAltitude: number,
   isOwl: boolean,
@@ -610,8 +1030,50 @@ function stepBirdAi(
     return;
   }
 
+  // Island Crows interact with wildlife offerings & Autumn Birdhouses -> Trust + Shiny Trinkets!
+  if (!isOwl) {
+    const offering = findNearestOfferingForKind(state, 'island_crow', w.x, w.y, 16);
+    if (offering) {
+      const ox = offering.tx + 0.5;
+      const oy = offering.ty + 0.5;
+      const dx = ox - w.x;
+      const dy = oy - w.y;
+      const dist = Math.hypot(dx, dy);
+      w.state = 'forage_offering';
+      w.targetOfferingId = offering.id;
+      if (dist <= 1.4) {
+        offering.remainingCharges = Math.max(0, offering.remainingCharges - 1);
+        w.tameLevel = Math.min(3, w.tameLevel + 1);
+        w.z = 0.4;
+        w.vx = 0;
+        w.vy = 0;
+        w.stateTimer = 2.0;
+        w.targetOfferingId = null;
+        raiseSpeciesTrust(state, bus, 'island_crow', 15, w.x, w.y);
+        return;
+      }
+      w.vx = (dx / dist) * moveSpeed;
+      w.vy = (dy / dist) * moveSpeed;
+      w.z = Math.max(0.8, Math.min(flightAltitude, dist * 0.5));
+      return;
+    }
+    w.targetOfferingId = null;
+
+    const birdhouse = findNearestBirdhouse(state, w.x, w.y, 16);
+    if (birdhouse) {
+      if (rng.chance(0.05)) {
+        raiseSpeciesTrust(state, bus, 'island_crow', 2, birdhouse.tx + 0.5, birdhouse.ty + 0.5);
+      }
+      if (w.state === 'perch' || rng.chance(0.1)) {
+        tryDropCrowTrinket(w, state, bus);
+      }
+    } else if (state.wildlifeTrust.island_crow >= CROW_TRINKET_TRUST_THRESHOLD) {
+      tryDropCrowTrinket(w, state, bus);
+    }
+  }
+
   if (w.stateTimer <= 0) {
-    if (w.state === 'perch' || w.state === 'shelter') {
+    if (w.state === 'perch' || w.state === 'shelter' || w.state === 'forage_offering') {
       w.state = 'soar';
       w.stateTimer = rng.range(5.0, 11.0);
     } else if (!isOwl && rng.chance(0.32)) {
@@ -634,8 +1096,8 @@ function stepBirdAi(
 
     // Crows ride live wind gusts visibly; owls glide calmly over mist
     const windInfluence = isOwl ? 0.35 : 1.25;
-    let dx = (targetX - w.x) * 0.45 + state.weather.windX * windInfluence * moveSpeed;
-    let dy = (targetY - w.y) * 0.45 + state.weather.windZ * windInfluence * moveSpeed;
+    const dx = (targetX - w.x) * 0.45 + state.weather.windX * windInfluence * moveSpeed;
+    const dy = (targetY - w.y) * 0.45 + state.weather.windZ * windInfluence * moveSpeed;
     const mag = Math.hypot(dx, dy);
     if (mag > 0.001) {
       w.vx = (dx / mag) * moveSpeed;
@@ -705,7 +1167,17 @@ function stepStreamFishAi(
 
   w.stateTimer = Math.max(0, w.stateTimer - aiDt);
 
+  // Fish stay calmly under frozen ice without leaping through solid crust
+  const tx = clamp(Math.floor(w.x), 0, state.world.grid.width - 1);
+  const ty = clamp(Math.floor(w.y), 0, state.world.grid.height - 1);
+  const underIce = (state.chemistry.iceMask[ty * state.world.grid.width + tx] & TILE_FLAG_FROZEN_ICE) !== 0;
+
   if (w.state === 'leap') {
+    if (underIce) {
+      w.state = 'roam';
+      w.z = 0;
+      return;
+    }
     const totalLeap = 0.9;
     const remaining = Math.max(0, w.stateTimer);
     const progress = clamp(1 - remaining / totalLeap, 0, 1);
@@ -720,8 +1192,7 @@ function stepStreamFishAi(
 
   w.z = 0;
   if (w.stateTimer <= 0) {
-    // Periodic leaping arcs (2x more frequent during drizzle or dawn/dusk!)
-    if (rng.chance(Math.min(0.85, 0.36 * leapFreqMult))) {
+    if (!underIce && rng.chance(Math.min(0.85, 0.36 * leapFreqMult))) {
       w.state = 'leap';
       w.stateTimer = 0.9;
       w.z = leapHeight * 0.35;
@@ -767,7 +1238,6 @@ function stepCavernBatAi(
         const dist = Math.hypot(dx, dy);
         w.state = 'emerge';
         if (dist <= 1.8) {
-          // Stream out through CavePortal onto surface twilight sky!
           w.layer = 0;
           w.x = portal.surfaceExitTx + 0.5;
           w.y = portal.surfaceExitTy + 0.5;
@@ -787,7 +1257,6 @@ function stepCavernBatAi(
         return;
       }
     } else {
-      // Swirling twilight ribbons near the CavePortal mouth on layer 0
       const portal = findNearestPortalForBat(portals, w.x, w.y, 0);
       const anchorX = portal ? portal.surfaceExitTx + 0.5 : w.homeX;
       const anchorY = portal ? portal.surfaceExitTy + 0.5 : w.homeY;
@@ -805,7 +1274,6 @@ function stepCavernBatAi(
       return;
     }
   } else {
-    // Dawn return or Thunderstorm shelter: fly back inside CavePortal to bat_roost (layer 1)
     if (w.layer === 0) {
       const portal = findNearestPortalForBat(portals, w.x, w.y, 0);
       if (portal) {
@@ -833,7 +1301,6 @@ function stepCavernBatAi(
         w.z = 2.4;
         return;
       }
-      // If no portal exists, directly return underground
       w.layer = 1;
       w.x = w.homeX;
       w.y = w.homeY;
@@ -845,7 +1312,6 @@ function stepCavernBatAi(
       return;
     }
 
-    // Inside cavern (layer 1) by day: return to roost and hang peacefully
     const dx = w.homeX - w.x;
     const dy = w.homeY - w.y;
     const dist = Math.hypot(dx, dy);
@@ -864,44 +1330,59 @@ function stepCavernBatAi(
 }
 
 /**
- * Deterministic staggered 10 Hz Wildlife AI + smooth 60 Hz position integration.
+ * Deterministic staggered 10 Hz Wildlife AI + smooth 60 Hz position integration
+ * across all 7 living guilds (including Rev 5.0 `wild_fox` & ecological taming).
  * Zero heap allocations inside the tick loop.
  */
 export function stepWildlife10Hz(
   state: SimState,
   content: ContentRegistries,
-  _bus: SimulationEventBus,
+  bus: SimulationEventBus,
   dtWildlife: number,
   staggerSlot: number,
 ): void {
   if (state.paused || state.phase === 'dawn_summary' || dtWildlife <= 0) return;
 
+  // Prune depleted or expired wildlife offerings in-place (zero GC)
+  if (state.wildlifeOfferings.length > 0) {
+    let write = 0;
+    for (let i = 0; i < state.wildlifeOfferings.length; i++) {
+      const off = state.wildlifeOfferings[i];
+      if (off.remainingCharges > 0 && state.tick - off.spawnedTick <= OFFERING_MAX_AGE_TICKS) {
+        state.wildlifeOfferings[write++] = off;
+      }
+    }
+    state.wildlifeOfferings.length = write;
+  }
+
   const grid = state.world.grid;
   const cavern = state.world.cavern;
+  const chem = state.chemistry;
   const maxX = grid.width - 1.5;
   const maxY = grid.height - 1.5;
   const aiDt = staggerSlot < 0 ? dtWildlife : dtWildlife * WILDLIFE_STAGGER_SLOTS;
   const normalizedSlot = staggerSlot < 0 ? -1 : staggerSlot % WILDLIFE_STAGGER_SLOTS;
 
   for (const w of state.wildlife.values()) {
-    // Save previous positions for smooth 60 Hz render interpolation
     w.prevX = w.x;
     w.prevY = w.y;
     w.prevZ = w.z;
 
     const def = content.wildlife.get(w.kind);
 
-    // Run staggered 10 Hz AI decision when creature's slot matches (or all when staggerSlot < 0)
     if (normalizedSlot < 0 || w.id % WILDLIFE_STAGGER_SLOTS === normalizedSlot) {
       switch (w.kind) {
         case 'autumn_deer':
-          stepDeerAi(w, state, def.moveSpeed, aiDt);
+          stepDeerAi(w, state, bus, def.moveSpeed, aiDt);
+          break;
+        case 'wild_fox':
+          stepWildFoxAi(w, state, bus, def.moveSpeed, aiDt);
           break;
         case 'island_crow':
-          stepBirdAi(w, state, def.moveSpeed, def.flightAltitude, false, aiDt);
+          stepBirdAi(w, state, bus, def.moveSpeed, def.flightAltitude, false, aiDt);
           break;
         case 'twilight_owl':
-          stepBirdAi(w, state, def.moveSpeed, def.flightAltitude, true, aiDt);
+          stepBirdAi(w, state, bus, def.moveSpeed, def.flightAltitude, true, aiDt);
           break;
         case 'shore_crab':
           stepShoreCrabAi(w, state, def.moveSpeed, aiDt);
@@ -914,13 +1395,11 @@ export function stepWildlife10Hz(
           break;
       }
     } else if (w.kind === 'stream_fish' && w.state === 'leap') {
-      // Smooth mid-arc height between AI ticks for crisp 60 Hz parabolic fish leaps
       w.stateTimer = Math.max(0, w.stateTimer - dtWildlife);
       const progress = clamp(1 - w.stateTimer / 0.9, 0, 1);
       w.z = Math.sin(progress * Math.PI) * def.flightAltitude;
     }
 
-    // Integrate movement cleanly respecting terrain boundaries for ground/water creatures
     if (w.vx !== 0 || w.vy !== 0) {
       const nextX = clamp(w.x + w.vx * dtWildlife, 1.2, maxX);
       const nextY = clamp(w.y + w.vy * dtWildlife, 1.2, maxY);
@@ -928,12 +1407,14 @@ export function stepWildlife10Hz(
       const nty = Math.floor(nextY);
       const nIdx = nty * grid.width + ntx;
 
-      if (w.kind === 'autumn_deer' || w.kind === 'shore_crab') {
+      if (w.kind === 'autumn_deer' || w.kind === 'wild_fox' || w.kind === 'shore_crab') {
+        const isFrozenIce = (chem.iceMask[nIdx] & TILE_FLAG_FROZEN_ICE) !== 0;
         const walkable =
-          grid.terrainId[nIdx] >= TerrainId.SHOALS_BEACH &&
+          (isFrozenIce ||
+            (grid.terrainId[nIdx] >= TerrainId.SHOALS_BEACH &&
+              grid.waterDepth[nIdx] <= 0.15)) &&
           grid.moveCost[nIdx] < MOVE_COST_IMPASSABLE &&
-          grid.buildingAt[nIdx] === 0 &&
-          grid.waterDepth[nIdx] <= 0.15;
+          grid.buildingAt[nIdx] === 0;
         if (walkable) {
           w.x = nextX;
           w.y = nextY;
@@ -963,7 +1444,6 @@ export function stepWildlife10Hz(
           w.y = nextY;
         }
       } else {
-        // Flying birds & surface bats soar freely over hills & streams
         w.x = nextX;
         w.y = nextY;
       }
@@ -973,6 +1453,7 @@ export function stepWildlife10Hz(
 
 /**
  * Gently startles wildlife near `(wx, wy)` on `layer` without harming any creature.
+ * Befriended foxes (`tameLevel >= 2` or `trust >= 60`) stay calm instead of bolting!
  */
 export function spookWildlifeNear(
   state: SimState,
@@ -993,6 +1474,13 @@ export function spookWildlifeNear(
     const dSq = dx * dx + dy * dy;
     if (dSq > rSq) continue;
 
+    if (
+      w.kind === 'wild_fox' &&
+      (w.tameLevel >= 2 || state.wildlifeTrust.wild_fox >= 60)
+    ) {
+      continue;
+    }
+
     const dist = Math.sqrt(dSq);
     const dirX = dist > 0.01 ? dx / dist : 1;
     const dirY = dist > 0.01 ? dy / dist : 0;
@@ -1008,10 +1496,11 @@ export function spookWildlifeNear(
       w.vy = dirY * 3.4;
       w.z = Math.max(w.z, 3.6);
       w.stateTimer = 4.5;
-    } else if (w.kind === 'autumn_deer') {
+    } else if (w.kind === 'autumn_deer' || w.kind === 'wild_fox') {
       w.state = 'roam';
-      w.vx = dirX * 2.1;
-      w.vy = dirY * 2.1;
+      w.curledByFire = false;
+      w.vx = dirX * 2.2;
+      w.vy = dirY * 2.2;
       w.stateTimer = 4.0;
     } else {
       continue;
@@ -1026,7 +1515,9 @@ export function spookWildlifeNear(
             ? 4
             : w.kind === 'shore_crab'
               ? 8
-              : 16;
+              : w.kind === 'wild_fox'
+                ? 32
+                : 16;
 
     if ((emittedKindsMask & kindBit) === 0) {
       emittedKindsMask |= kindBit;

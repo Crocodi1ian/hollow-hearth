@@ -42,6 +42,7 @@ import {
 import type { SimState } from '../src/sim/types.ts';
 import {
   allocateCavernGrid,
+  allocateChemistryGrid,
   allocateWorldGrid,
   CHUNK_SIZE,
   DIRTY_CAVERN,
@@ -64,6 +65,7 @@ import {
 function createFlatTestWorldV4(width = 64, height = 64, seed = 'VILLAGER-PET-TEST'): IWorldState {
   const grid = allocateWorldGrid(width, height);
   const cavern = allocateCavernGrid(width, height);
+  const chemistry = allocateChemistryGrid(width, height);
   const cx = Math.floor(width / 2);
   const cy = Math.floor(height / 2);
   const cabinAnchor: TileCoord = { tx: cx - 1, ty: cy - 1 };
@@ -175,6 +177,7 @@ function createFlatTestWorldV4(width = 64, height = 64, seed = 'VILLAGER-PET-TES
     config: { seed, width, height, generatorVersion: 4 },
     grid,
     cavern,
+    chemistry,
     portals,
     waterfalls: [],
     cabinAnchor,

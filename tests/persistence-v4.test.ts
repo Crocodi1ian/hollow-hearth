@@ -30,6 +30,8 @@ import {
   HH3_UNCOMPRESSED_PREFIX,
   HH4_COMPRESSED_PREFIX,
   HH4_UNCOMPRESSED_PREFIX,
+  HH5_COMPRESSED_PREFIX,
+  HH5_UNCOMPRESSED_PREFIX,
   LEGACY_BACKUP_KEY,
   LEGACY_SAVE_KEY_V1,
   LEGACY_SAVE_KEY_V2,
@@ -40,13 +42,16 @@ import {
   LEGACY_V2_COLS,
   LEGACY_V2_ROWS,
   SAVE_BACKUP_KEY_V4,
+  SAVE_BACKUP_KEY_V5,
   SAVE_KEY_V3,
   SAVE_KEY_V4,
+  SAVE_KEY_V5,
   SAVE_VERSION,
   validateLegacyV1State,
   validateLegacyV2State,
   validateSavePayloadV3,
   validateSavePayloadV4,
+  validateSavePayloadV5,
   type LegacyV1State,
   type LegacyV2State,
   type SavePayloadV3,
@@ -1117,8 +1122,8 @@ describe('Rev 4.0 Persistence: HH4 Codec, Lossless v1->v2->v3->v4 Auto-Terracing
     expect(migrated).not.toBeNull();
     const state = migrated!;
 
-    // 1. All core Rev 3 state preserved 100% lossless
-    expect(state.saveVersion).toBe(4);
+    // 1. All core Rev 3 state preserved 100% lossless (upgraded into SAVE_VERSION = 5)
+    expect(state.saveVersion).toBe(SAVE_VERSION);
     expect(state.world.config.generatorVersion).toBe(4);
     expect(state.day).toBe(12);
     expect(state.clockHour).toBe(11.5);
@@ -1170,13 +1175,13 @@ describe('Rev 4.0 Persistence: HH4 Codec, Lossless v1->v2->v3->v4 Auto-Terracing
     expect(grid.terrainId[cliffApronIdx]).toBe(TerrainId.SWITCHBACK_RAMP);
     expect(grid.slope[cliffApronIdx]).toBeLessThanOrEqual(0.38);
 
-    // 3. Re-saving the migrated world to HH4. and reloading preserves terraced ground & exact checksum!
+    // 3. Re-saving the migrated world to HH5. and reloading preserves terraced ground & exact checksum!
     const origChecksum = computeStateChecksum(state);
-    const hh4Code = await exportSaveCodeAsync(state);
-    expect(hh4Code.startsWith(HH4_COMPRESSED_PREFIX)).toBe(true);
+    const hh5Code = await exportSaveCodeAsync(state);
+    expect(hh5Code.startsWith(HH5_COMPRESSED_PREFIX)).toBe(true);
 
     const reloaded = await importSaveCodeAsync(
-      hh4Code,
+      hh5Code,
       DEFAULT_CONTENT,
       hazardousV4Gen,
       syntheticCreateWorld,
@@ -1201,9 +1206,9 @@ describe('Rev 4.0 Persistence: HH4 Codec, Lossless v1->v2->v3->v4 Auto-Terracing
     ]);
     expect(tRes.flattenedFootprints).toBeGreaterThanOrEqual(0);
 
-    // Real procedural 80x80 Rev 4 island migration from v3
+    // Real procedural 80x80 island migration from v3 -> v5
     const realMigrated = migrateV3ToV4(v3, DEFAULT_CONTENT, generateIsland, createWorldState)!;
-    expect(realMigrated.saveVersion).toBe(4);
+    expect(realMigrated.saveVersion).toBe(SAVE_VERSION);
     expect(realMigrated.buildings.size).toBe(4);
     for (const b of realMigrated.buildings.values()) {
       for (let dy = 0; dy < b.height; dy++) {
@@ -1239,7 +1244,7 @@ describe('Rev 4.0 Persistence: HH4 Codec, Lossless v1->v2->v3->v4 Auto-Terracing
     });
     const hash128 = computeStateChecksum(state128);
     const code128 = await exportSaveCodeAsync(state128);
-    expect(code128.startsWith(HH4_COMPRESSED_PREFIX)).toBe(true);
+    expect(code128.startsWith(HH5_COMPRESSED_PREFIX)).toBe(true);
     const restored128 = await importSaveCodeAsync(
       code128,
       DEFAULT_CONTENT,
@@ -1256,8 +1261,8 @@ describe('Rev 4.0 Persistence: HH4 Codec, Lossless v1->v2->v3->v4 Auto-Terracing
     const origChecksum = computeStateChecksum(state);
 
     const payload = encodeStateToV4Payload(state);
-    expect(validateSavePayloadV4(payload)).toBe(true);
-    expect(payload.version).toBe(4);
+    expect(validateSavePayloadV5(payload)).toBe(true);
+    expect(payload.version).toBe(SAVE_VERSION);
     expect(payload.worldConfig.generatorVersion).toBe(4);
     expect(payload.activeLayer).toBe(1);
     expect(payload.weather.current).toBe('thunderstorm');
@@ -1305,9 +1310,9 @@ describe('Rev 4.0 Persistence: HH4 Codec, Lossless v1->v2->v3->v4 Auto-Terracing
       );
     }
 
-    // Full async HH4. compressed portable save code round-trip
+    // Full async HH5. compressed portable save code round-trip
     const code = await exportSaveCodeAsync(state);
-    expect(code.startsWith(HH4_COMPRESSED_PREFIX)).toBe(true);
+    expect(code.startsWith(HH5_COMPRESSED_PREFIX)).toBe(true);
     const codeBytes = new TextEncoder().encode(code).byteLength;
     expect(codeBytes).toBeLessThanOrEqual(14_336);
 
@@ -1334,13 +1339,13 @@ describe('Rev 4.0 Persistence: HH4 Codec, Lossless v1->v2->v3->v4 Auto-Terracing
     expect(imported!.state.wildlife.size).toBe(state.wildlife.size);
     expect(imported!.state.floraBlooms.length).toBe(state.floraBlooms.length);
 
-    // Transparent HH4U. uncompressed fallback when CompressionStream is absent
+    // Transparent HH5U. uncompressed fallback when CompressionStream is absent
     const g = globalThis as unknown as { CompressionStream?: unknown };
     const savedCtor = g.CompressionStream;
     try {
       g.CompressionStream = undefined;
       const fallbackCode = await exportSaveCodeAsync(state);
-      expect(fallbackCode.startsWith(HH4_UNCOMPRESSED_PREFIX)).toBe(true);
+      expect(fallbackCode.startsWith(HH5_UNCOMPRESSED_PREFIX)).toBe(true);
       const fromFallback = await importSaveCodeAsync(
         fallbackCode,
         DEFAULT_CONTENT,
@@ -1363,7 +1368,7 @@ describe('Rev 4.0 Persistence: HH4 Codec, Lossless v1->v2->v3->v4 Auto-Terracing
       syntheticCreateWorld,
     );
     expect(fromHH3U?.migratedFrom).toBe(3);
-    expect(fromHH3U?.state.saveVersion).toBe(4);
+    expect(fromHH3U?.state.saveVersion).toBe(SAVE_VERSION);
     expect(fromHH3U?.state.day).toBe(12);
 
     // Genuine compressed HH3. save code
@@ -1395,7 +1400,7 @@ describe('Rev 4.0 Persistence: HH4 Codec, Lossless v1->v2->v3->v4 Auto-Terracing
       createWorldState,
     );
     expect(fromHH3?.migratedFrom).toBe(3);
-    expect(fromHH3?.state.saveVersion).toBe(4);
+    expect(fromHH3?.state.saveVersion).toBe(SAVE_VERSION);
     expect(fromHH3?.state.wallet.embers).toBe(310);
 
     const v1Json = JSON.stringify(makeGoldenV1Save());
@@ -1462,26 +1467,28 @@ describe('Rev 4.0 Persistence: HH4 Codec, Lossless v1->v2->v3->v4 Auto-Terracing
     const bootedV3 = await mgr.loadActive();
     expect(bootedV3).not.toBeNull();
     expect(bootedV3!.migratedFrom).toBe(3);
-    expect(bootedV3!.state.saveVersion).toBe(4);
+    expect(bootedV3!.state.saveVersion).toBe(SAVE_VERSION);
     expect(bootedV3!.state.day).toBe(12);
     expect(asyncStore.get(LEGACY_BACKUP_KEY)).toBe(v3Json);
-    expect(asyncStore.has(SAVE_KEY_V4)).toBe(true);
+    expect(asyncStore.has(SAVE_KEY_V5)).toBe(true);
 
-    // 2. Active + Backup v4 ring rotation and crash recovery
+    // 2. Active + Backup v5 ring rotation and crash recovery
     bootedV3!.state.day = 15;
     expect(await mgr.saveActive(bootedV3!.state)).toBe(true);
-    expect(asyncStore.has(SAVE_BACKUP_KEY_V4)).toBe(true);
+    expect(asyncStore.has(SAVE_BACKUP_KEY_V5)).toBe(true);
 
-    // Corrupt active v4 slot -> recovers Day 12 cleanly from v4 backup slot!
-    asyncStore.set(SAVE_KEY_V4, '{corrupt-mid-write');
+    // Corrupt active v5 slot -> recovers Day 12 cleanly from v5 backup slot!
+    asyncStore.set(SAVE_KEY_V5, '{corrupt-mid-write');
     const recoveredFromBackup = await mgr.loadActive();
     expect(recoveredFromBackup).not.toBeNull();
     expect(recoveredFromBackup!.state.day).toBe(12);
 
-    // 3. Reset Homestead (clearActive) removes v4/v3/v2/v1 slots so reload NEVER re-migrates!
+    // 3. Reset Homestead (clearActive) removes v5/v4/v3/v2/v1 slots so reload NEVER re-migrates!
     legacySyncStore.set(LEGACY_SAVE_KEY_V2, JSON.stringify(makeGoldenV2Save()));
     legacySyncStore.set(LEGACY_SAVE_KEY_V1, JSON.stringify(makeGoldenV1Save()));
     await mgr.clearActive();
+    expect(asyncStore.has(SAVE_KEY_V5)).toBe(false);
+    expect(asyncStore.has(SAVE_BACKUP_KEY_V5)).toBe(false);
     expect(asyncStore.has(SAVE_KEY_V4)).toBe(false);
     expect(asyncStore.has(SAVE_BACKUP_KEY_V4)).toBe(false);
     expect(asyncStore.has(SAVE_KEY_V3)).toBe(false);
@@ -1536,14 +1543,14 @@ describe('Rev 4.0 Persistence: HH4 Codec, Lossless v1->v2->v3->v4 Auto-Terracing
     const validCode = await exportSaveCodeAsync(state);
 
     const garbageDeflate = new Uint8Array([0xff, 0x00, 0xfe, 0xaa, 0x13, 0x99, 0x01, 0x02]);
-    const hostileDeflateCode = `${HH4_COMPRESSED_PREFIX}${crc32Hex(garbageDeflate)}.${bytesToBase64Url(garbageDeflate)}`;
+    const hostileDeflateCode = `${HH5_COMPRESSED_PREFIX}${crc32Hex(garbageDeflate)}.${bytesToBase64Url(garbageDeflate)}`;
 
     const validParts = validCode.split('.');
     const badCrcChar = validParts[1][0] === 'a' ? 'b' : 'a';
-    const flippedCrcCode = `${HH4_COMPRESSED_PREFIX}${badCrcChar}${validParts[1].slice(1)}.${validParts[2]}`;
+    const flippedCrcCode = `${HH5_COMPRESSED_PREFIX}${badCrcChar}${validParts[1].slice(1)}.${validParts[2]}`;
 
     const badPayloadChar = validParts[2][5] === 'A' ? 'B' : 'A';
-    const flippedPayloadCode = `${HH4_COMPRESSED_PREFIX}${validParts[1]}.${validParts[2].slice(0, 5)}${badPayloadChar}${validParts[2].slice(6)}`;
+    const flippedPayloadCode = `${HH5_COMPRESSED_PREFIX}${validParts[1]}.${validParts[2].slice(0, 5)}${badPayloadChar}${validParts[2].slice(6)}`;
 
     const hostileCases = [
       '',
@@ -1602,17 +1609,20 @@ describe('Rev 4.0 Persistence: HH4 Codec, Lossless v1->v2->v3->v4 Auto-Terracing
       expect(res).toBeNull();
     }
 
-    // Strict schema validation checks for v4
-    const validV4 = encodeStateToV4Payload(state);
-    expect(validateSavePayloadV4(validV4)).toBe(true);
-    expect(validateSavePayloadV4({ ...validV4, version: 3 })).toBe(false);
-    expect(validateSavePayloadV4({ ...validV4, activeLayer: 2 })).toBe(false);
-    expect(validateSavePayloadV4({ ...validV4, weather: { ...validV4.weather, current: 'tornado' } })).toBe(
+    // Strict schema validation checks for v5 (and preserved v4/v3 checks)
+    const validV5 = encodeStateToV4Payload(state);
+    expect(validateSavePayloadV5(validV5)).toBe(true);
+    expect(validateSavePayloadV5({ ...validV5, version: 4 })).toBe(false);
+    expect(validateSavePayloadV5({ ...validV5, activeLayer: 2 })).toBe(false);
+    expect(validateSavePayloadV5({ ...validV5, weather: { ...validV5.weather, current: 'tornado' } })).toBe(
       false,
     );
-    expect(validateSavePayloadV4({ ...validV4, discoveredPortalIds: [-1] })).toBe(false);
-    expect(validateSavePayloadV4({ ...validV4, frostwardDaysRemaining: -2 })).toBe(false);
-    expect(validateSavePayloadV4({ ...validV4, phase: 'dawn_summary', lastDawnSummary: null })).toBe(
+    expect(validateSavePayloadV5({ ...validV5, discoveredPortalIds: [-1] })).toBe(false);
+    expect(validateSavePayloadV5({ ...validV5, frostwardDaysRemaining: -2 })).toBe(false);
+    expect(validateSavePayloadV5({ ...validV5, phase: 'dawn_summary', lastDawnSummary: null })).toBe(
+      false,
+    );
+    expect(validateSavePayloadV4({ ...validV5, version: 4, phase: 'dawn_summary', lastDawnSummary: null })).toBe(
       false,
     );
 

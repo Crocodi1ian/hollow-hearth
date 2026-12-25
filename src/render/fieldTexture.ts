@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import type { WorldLayer } from '../core/types.ts';
 import type { LightEmitterSnapshot, WorldSnapshot } from '../sim/types.ts';
-import type { CavernGrid, WorldGrid } from '../world/types.ts';
+import type { CavernGrid, ChemistryGrid, WorldGrid } from '../world/types.ts';
 import { clamp, clamp01, parseHexRgb } from './heightSampler.ts';
 
 const TEX_SIZE = 128;
@@ -19,18 +19,22 @@ const CAVERN_BIOME_GLOW_RGB: readonly [number, number, number][] = [
 ];
 
 /**
- * Manages the two `128×128` RGBA8 GPU `DataTexture`s shared across all world & entity shaders:
+ * Manages the three `128×128` RGBA8 GPU `DataTexture`s shared across all world & entity shaders:
  * 1. `fieldTex`: `R = wetness`, `G = islandMiasma`, `B = seaFog`, `A = wardStrength`.
  *    Re-uploaded ONLY when `miasmaVersion`, `seaFogVersion`, or quantized wetness changes.
  * 2. `lightmapTex`: O(1) GPU lightmap splatting `200+` dynamic warm amber lanterns/hearths/shrines
  *    (`layer 0`) OR Witchstone crystals/cavern lanterns (`layer 1`) with subtle flicker!
+ * 3. `chemTex`: `R = ash`, `G = ice/frost`, `B = fire/heat`, `A = fertility/aroma`.
+ *    Re-uploaded strictly when `chemistry.chemistryVersion` (or grid dimensions) changes!
  */
 export class WorldFieldTexture {
   public readonly fieldTex: THREE.DataTexture;
   public readonly lightmapTex: THREE.DataTexture;
+  public readonly chemTex: THREE.DataTexture;
 
   private readonly fieldData: Uint8Array;
   private readonly lightmapData: Uint8Array;
+  private readonly chemData: Uint8Array;
   private readonly lightAccumR: Float32Array;
   private readonly lightAccumG: Float32Array;
   private readonly lightAccumB: Float32Array;
@@ -41,6 +45,10 @@ export class WorldFieldTexture {
   private cachedWetnessBucket = -1;
   private cachedWorldWidth = 0;
   private cachedWorldHeight = 0;
+
+  private cachedChemistryVersion = -1;
+  private cachedChemWidth = 0;
+  private cachedChemHeight = 0;
 
   private cachedLightLayer: WorldLayer = 0;
   private cachedCavernVersion = -1;
@@ -53,46 +61,40 @@ export class WorldFieldTexture {
   constructor() {
     this.fieldData = new Uint8Array(TEX_PIXELS * 4);
     this.lightmapData = new Uint8Array(TEX_PIXELS * 4);
+    this.chemData = new Uint8Array(TEX_PIXELS * 4);
     this.lightAccumR = new Float32Array(TEX_PIXELS);
     this.lightAccumG = new Float32Array(TEX_PIXELS);
     this.lightAccumB = new Float32Array(TEX_PIXELS);
     this.lightAccumA = new Float32Array(TEX_PIXELS);
 
-    this.fieldTex = new THREE.DataTexture(
-      this.fieldData,
-      TEX_SIZE,
-      TEX_SIZE,
-      THREE.RGBAFormat,
-      THREE.UnsignedByteType,
-    );
-    this.fieldTex.minFilter = THREE.LinearFilter;
-    this.fieldTex.magFilter = THREE.LinearFilter;
-    this.fieldTex.wrapS = THREE.ClampToEdgeWrapping;
-    this.fieldTex.wrapT = THREE.ClampToEdgeWrapping;
-    this.fieldTex.generateMipmaps = false;
-    this.fieldTex.flipY = false;
-    this.fieldTex.needsUpdate = true;
+    this.fieldTex = this.createRgbaTexture(this.fieldData);
+    this.lightmapTex = this.createRgbaTexture(this.lightmapData);
+    this.chemTex = this.createRgbaTexture(this.chemData);
+  }
 
-    this.lightmapTex = new THREE.DataTexture(
-      this.lightmapData,
+  private createRgbaTexture(data: Uint8Array): THREE.DataTexture {
+    const tex = new THREE.DataTexture(
+      data,
       TEX_SIZE,
       TEX_SIZE,
       THREE.RGBAFormat,
       THREE.UnsignedByteType,
     );
-    this.lightmapTex.minFilter = THREE.LinearFilter;
-    this.lightmapTex.magFilter = THREE.LinearFilter;
-    this.lightmapTex.wrapS = THREE.ClampToEdgeWrapping;
-    this.lightmapTex.wrapT = THREE.ClampToEdgeWrapping;
-    this.lightmapTex.generateMipmaps = false;
-    this.lightmapTex.flipY = false;
-    this.lightmapTex.needsUpdate = true;
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.wrapS = THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.generateMipmaps = false;
+    tex.flipY = false;
+    tex.needsUpdate = true;
+    return tex;
   }
 
   public invalidate(): void {
     this.cachedMiasmaVersion = -1;
     this.cachedSeaFogVersion = -1;
     this.cachedWetnessBucket = -1;
+    this.cachedChemistryVersion = -1;
     this.cachedCavernVersion = -1;
     this.cachedLightCount = -1;
     this.lightUpdateAccumSec = LIGHTMAP_UPDATE_INTERVAL_SEC;
@@ -130,6 +132,22 @@ export class WorldFieldTexture {
       this.cachedMiasmaVersion = snapshot.miasmaVersion;
       this.cachedSeaFogVersion = snapshot.seaFogVersion;
       this.cachedWetnessBucket = wetnessBucket;
+    }
+
+    // Chemistry GPU DataTexture: strictly version-gated on `chemistry.chemistryVersion`!
+    const chem = snapshot.chemistry;
+    const chemVersion = chem ? chem.chemistryVersion : snapshot.chemistryVersion;
+    if (
+      chem &&
+      (sizeChanged ||
+        chem.width !== this.cachedChemWidth ||
+        chem.height !== this.cachedChemHeight ||
+        chemVersion !== this.cachedChemistryVersion)
+    ) {
+      this.rebuildChemistryTexture(chem);
+      this.cachedChemWidth = chem.width;
+      this.cachedChemHeight = chem.height;
+      this.cachedChemistryVersion = chemVersion;
     }
 
     this.lightUpdateAccumSec += dtSeconds;
@@ -215,6 +233,93 @@ export class WorldFieldTexture {
     }
 
     this.fieldTex.needsUpdate = true;
+  }
+
+  /**
+   * Packs `ChemistryGrid` bilinearly into `128×128` RGBA8 `chemTex`:
+   * - `R`: `ash` `[0..1]` (Ash-Enriched Soil visualization)
+   * - `G`: `max(ice / 255, frost * 0.52)` (solid frozen ice bridges `>= 0.62`, frost rim `0.2..0.52`)
+   * - `B`: `max(fire / 255, heat * 0.72)` (active brushfires & warm bonfire/hearth ground glow)
+   * - `A`: `max(clamp01((fertility - 0.75) / 0.75), aroma)` (enriched fertility & downwind aroma)
+   */
+  private rebuildChemistryTexture(chem: ChemistryGrid): void {
+    const w = chem.width;
+    const h = chem.height;
+    const maxX = w - 1;
+    const maxY = h - 1;
+    const ash = chem.ash;
+    const ice = chem.ice;
+    const frost = chem.frost;
+    const fire = chem.fire;
+    const heat = chem.heat;
+    const fertility = chem.fertility;
+    const aroma = chem.aroma;
+    const out = this.chemData;
+
+    const scaleX = w / TEX_SIZE;
+    const scaleY = h / TEX_SIZE;
+    const inv255 = 1 / 255;
+
+    for (let py = 0; py < TEX_SIZE; py++) {
+      let fy = (py + 0.5) * scaleY - 0.5;
+      if (fy < 0) fy = 0;
+      else if (fy > maxY) fy = maxY;
+      const y0 = Math.floor(fy);
+      const y1 = y0 < maxY ? y0 + 1 : maxY;
+      const vy = fy - y0;
+      const invVy = 1 - vy;
+      const row0 = y0 * w;
+      const row1 = y1 * w;
+      const dstRow = py * TEX_SIZE;
+
+      for (let px = 0; px < TEX_SIZE; px++) {
+        let fx = (px + 0.5) * scaleX - 0.5;
+        if (fx < 0) fx = 0;
+        else if (fx > maxX) fx = maxX;
+        const x0 = Math.floor(fx);
+        const x1 = x0 < maxX ? x0 + 1 : maxX;
+        const vx = fx - x0;
+        const invVx = 1 - vx;
+
+        const w00 = invVx * invVy;
+        const w10 = vx * invVy;
+        const w01 = invVx * vy;
+        const w11 = vx * vy;
+
+        const i00 = row0 + x0;
+        const i10 = row0 + x1;
+        const i01 = row1 + x0;
+        const i11 = row1 + x1;
+
+        const rVal = ash[i00] * w00 + ash[i10] * w10 + ash[i01] * w01 + ash[i11] * w11;
+
+        const g00 = Math.max(ice[i00] * inv255, frost[i00] * 0.52);
+        const g10 = Math.max(ice[i10] * inv255, frost[i10] * 0.52);
+        const g01 = Math.max(ice[i01] * inv255, frost[i01] * 0.52);
+        const g11 = Math.max(ice[i11] * inv255, frost[i11] * 0.52);
+        const gVal = g00 * w00 + g10 * w10 + g01 * w01 + g11 * w11;
+
+        const b00 = Math.max(fire[i00] * inv255, heat[i00] * 0.72);
+        const b10 = Math.max(fire[i10] * inv255, heat[i10] * 0.72);
+        const b01 = Math.max(fire[i01] * inv255, heat[i01] * 0.72);
+        const b11 = Math.max(fire[i11] * inv255, heat[i11] * 0.72);
+        const bVal = b00 * w00 + b10 * w10 + b01 * w01 + b11 * w11;
+
+        const a00 = Math.max(clamp01((fertility[i00] - 0.75) / 0.75), aroma[i00]);
+        const a10 = Math.max(clamp01((fertility[i10] - 0.75) / 0.75), aroma[i10]);
+        const a01 = Math.max(clamp01((fertility[i01] - 0.75) / 0.75), aroma[i01]);
+        const a11 = Math.max(clamp01((fertility[i11] - 0.75) / 0.75), aroma[i11]);
+        const aVal = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
+
+        const off = (dstRow + px) * 4;
+        out[off] = (clamp01(rVal) * 255 + 0.5) | 0;
+        out[off + 1] = (clamp01(gVal) * 255 + 0.5) | 0;
+        out[off + 2] = (clamp01(bVal) * 255 + 0.5) | 0;
+        out[off + 3] = (clamp01(aVal) * 255 + 0.5) | 0;
+      }
+    }
+
+    this.chemTex.needsUpdate = true;
   }
 
   private getColorLinear(hex: string): readonly [number, number, number] {
@@ -330,6 +435,15 @@ export class WorldFieldTexture {
         case 'crystal':
           baseIntensity = 0.95;
           break;
+        case 'bonfire':
+          baseIntensity = 1.38 * warmthMult;
+          break;
+        case 'lantern_arch':
+          baseIntensity = 1.12;
+          break;
+        case 'fire':
+          baseIntensity = 1.32;
+          break;
         case 'crop':
           baseIntensity = 0.55;
           break;
@@ -339,9 +453,17 @@ export class WorldFieldTexture {
       }
 
       const intensity = baseIntensity * flickerWave;
-      const warmBiasR = activeLayer === 0 && (l.kind === 'cabin' || l.kind === 'beacon' || l.kind === 'lamp' || l.kind === 'cottage') ? 1.16 : 1.0;
-      const warmBiasG = activeLayer === 0 && (l.kind === 'cabin' || l.kind === 'beacon' || l.kind === 'lamp' || l.kind === 'cottage') ? 0.88 : 1.0;
-      const warmBiasB = activeLayer === 0 && (l.kind === 'cabin' || l.kind === 'beacon' || l.kind === 'lamp' || l.kind === 'cottage') ? 0.56 : 1.0;
+      const isWarmHearthKind =
+        l.kind === 'cabin' ||
+        l.kind === 'beacon' ||
+        l.kind === 'lamp' ||
+        l.kind === 'cottage' ||
+        l.kind === 'bonfire' ||
+        l.kind === 'lantern_arch' ||
+        l.kind === 'fire';
+      const warmBiasR = activeLayer === 0 && isWarmHearthKind ? 1.16 : 1.0;
+      const warmBiasG = activeLayer === 0 && isWarmHearthKind ? 0.88 : 1.0;
+      const warmBiasB = activeLayer === 0 && isWarmHearthKind ? 0.56 : 1.0;
       const cR = col[0] * warmBiasR * intensity;
       const cG = col[1] * warmBiasG * intensity;
       const cB = col[2] * warmBiasB * intensity;
@@ -390,5 +512,6 @@ export class WorldFieldTexture {
   public dispose(): void {
     this.fieldTex.dispose();
     this.lightmapTex.dispose();
+    this.chemTex.dispose();
   }
 }

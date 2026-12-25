@@ -38,6 +38,8 @@ export function createSkyDomeMaterial(
       uWindSpeed: uniforms.uWindSpeed,
       uFrostIntensity: uniforms.uFrostIntensity,
       uLightningFlash: uniforms.uLightningFlash,
+      uReduceFlashes: uniforms.uReduceFlashes,
+      uReducedMotion: uniforms.uReducedMotion,
       uNightFactor: uniforms.uNightFactor,
       uSunDir: uniforms.uSunDir,
       uCavernBlend: uniforms.uCavernBlend,
@@ -61,6 +63,8 @@ export function createSkyDomeMaterial(
       uniform float uWindSpeed;
       uniform float uFrostIntensity;
       uniform float uLightningFlash;
+      uniform float uReduceFlashes;
+      uniform float uReducedMotion;
       uniform float uNightFactor;
       uniform vec3 uSunDir;
       uniform float uCavernBlend;
@@ -90,6 +94,9 @@ export function createSkyDomeMaterial(
         float disc = smoothstep(0.9965, 0.9988, sunCos);
         col += uCelestialColor * (halo + disc * 1.45) * (1.0 - uCloudCover * 0.62);
 
+        float motionScale = mix(1.0, 0.2, uReducedMotion);
+        float safeFlash = uLightningFlash * (1.0 - uReduceFlashes);
+
         // Twinkling night starfield (above horizon, dimmed by cloud cover)
         if (h > 0.04 && uNightFactor > 0.12) {
           vec2 skyUv = d.xz / (h + 0.25) * 42.0;
@@ -98,14 +105,14 @@ export function createSkyDomeMaterial(
           float rnd = hhHash21(cell);
           if (rnd > 0.965) {
             float star = 1.0 - smoothstep(0.0, 0.22, length(f));
-            float twinkle = 0.65 + 0.35 * sin(uTime * (2.5 + rnd * 4.0) + rnd * 40.0);
+            float twinkle = 0.72 + 0.28 * motionScale * sin(uTime * (2.5 + rnd * 4.0) + rnd * 40.0);
             col += vec3(0.85, 0.92, 1.05) * star * twinkle * uNightFactor * (1.0 - uCloudCover * 0.85) * smoothstep(0.04, 0.28, h);
           }
         }
 
         // Faint emerald-violet northern Aurora Borealis during Moonlit Frost
         if (uFrostIntensity > 0.08 && h > 0.05 && d.z < 0.25) {
-          vec2 aurUv = vec2(d.x * 3.2 + uTime * 0.05, h * 4.5);
+          vec2 aurUv = vec2(d.x * 3.2 + uTime * 0.05 * motionScale, h * 4.5);
           float ribbon = sin(aurUv.x * 3.5 + hhFbm3(aurUv * 1.6) * 4.0) * 0.5 + 0.5;
           float band = smoothstep(0.06, 0.24, h) * (1.0 - smoothstep(0.32, 0.62, h));
           float northMask = smoothstep(-0.25, 0.45, -d.z);
@@ -113,19 +120,19 @@ export function createSkyDomeMaterial(
           col += aurCol * pow(ribbon, 2.2) * band * northMask * uFrostIntensity * 0.42;
         }
 
-        // Wind-driven stylized autumn cloud veil
+        // Wind-driven stylized autumn cloud veil (softened under reducedMotion)
         if (h > 0.02 && uCloudCover > 0.05) {
           vec2 windD = length(uWindDir) > 0.01 ? normalize(uWindDir) : vec2(0.7, 0.4);
-          vec2 cloudUv = d.xz / (h + 0.28) * 1.6 - windD * uTime * (0.04 + uWindSpeed * 0.08);
+          vec2 cloudUv = d.xz / (h + 0.28) * 1.6 - windD * uTime * (0.04 + uWindSpeed * 0.08) * motionScale;
           float c = hhFbm3(cloudUv);
           float mask = smoothstep(0.76 - uCloudCover * 0.52, 0.92 - uCloudCover * 0.35, c);
           vec3 cloudLit = mix(uSkyHorizon * 1.25, uSkyZenith * 0.72, uNightFactor * 0.65);
-          cloudLit += vec3(0.75, 0.86, 1.0) * uLightningFlash * 0.9;
+          cloudLit += vec3(0.75, 0.86, 1.0) * safeFlash * 0.9;
           col = mix(col, cloudLit, mask * uCloudCover * smoothstep(0.02, 0.22, h) * 0.72);
         }
 
-        // Thunderstorm sky illumination flash
-        col += vec3(0.68, 0.80, 1.0) * uLightningFlash * 0.65;
+        // Thunderstorm sky illumination flash (suppressed strictly when uReduceFlashes == 1)
+        col += vec3(0.68, 0.80, 1.0) * safeFlash * 0.65;
 
         // Smooth transition to deep subterranean cavern atmosphere
         vec3 cavernSky = vec3(0.027, 0.039, 0.078);

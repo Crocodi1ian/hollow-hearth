@@ -4,11 +4,13 @@ import type { ContentRegistries } from '../content/registry.ts';
 import type { IMinimapRenderer, MinimapMode } from '../platform/types.ts';
 import type { WorldSnapshot } from '../sim/types.ts';
 import {
+  ICE_FREEZE_THRESHOLD,
   TerrainId,
   TILE_FLAG_PATH,
   TILE_FLAG_PATH_TIER2,
   TILE_FLAG_PIER,
   type CavernGrid,
+  type ChemistryGrid,
   type WorldGrid,
 } from '../world/types.ts';
 import { clamp, clamp01, lerp, packRgba32, parseHexRgb, type RGB } from './heightSampler.ts';
@@ -69,16 +71,28 @@ const COLOR_SEA_FOG: RGB = { r: 56, g: 192, b: 204 };
 const COLOR_WARD_GOLD: RGB = { r: 246, g: 196, b: 92 };
 const COLOR_CAVERN_ROCK: RGB = { r: 14, g: 15, b: 26 };
 const COLOR_THERMAL: RGB = { r: 72, g: 228, b: 212 };
+// Rev 5.0 6th Minimap 'chemistry' lens palette
+const COLOR_CHEM_FIRE_CORE: RGB = { r: 255, g: 176, b: 56 };
+const COLOR_CHEM_FIRE_EDGE: RGB = { r: 255, g: 76, b: 44 };
+const COLOR_CHEM_ASH_VIOLET: RGB = { r: 210, g: 138, b: 236 };
+const COLOR_CHEM_ASH_GOLD: RGB = { r: 244, g: 196, b: 108 };
+const COLOR_CHEM_ICE_BRIDGE: RGB = { r: 112, g: 236, b: 255 };
+const COLOR_CHEM_FROST: RGB = { r: 144, g: 198, b: 242 };
+const COLOR_CHEM_AROMA: RGB = { r: 255, g: 212, b: 126 };
+const COLOR_CHEM_HEAT: RGB = { r: 242, g: 148, b: 64 };
 
 /**
- * Upgraded Rev 4.0 Topographic 5-Mode Island & Cavern Minimap Renderer (`IMinimapRenderer`).
+ * Upgraded Rev 5.0 Topographic 6-Mode Island, Cavern & Chemistry Minimap Renderer (`IMinimapRenderer`).
  *
  * Modes:
- * - `'biomes'`: Directional hillshaded biomes + rivers + coastlines ALWAYS readable (eliminates Rev 3 blank purple map!)
+ * - `'biomes'`: Directional hillshaded biomes + rivers + coastlines ALWAYS readable
  * - `'fog'`: Hillshaded topography clearly legible under translucent Miasma + vivid turquoise Sea-Fog + golden wards
  * - `'town'`: Color-coded structures, bridges, roads, villagers, pets & Cave Portals
  * - `'waves'`: High-contrast night threat radar showing creeping Sea-Fog, forecast sectors & active enemies
  * - `'caverns'`: Dedicated subterranean chamber view showing all 5 cavern zones, lightField, Portals & Deepheart Sanctum
+ * - `'chemistry'`: Elemental sandbox lens showing active brushfires (amber-red), ash blooms (warm violet-gold),
+ *                  frozen stream ice bridges (icy cyan), hearth heat halos, and downwind bakery/bonfire aromas!
+ * Plus pulsing compass diamond markers for `discoveredRumors`!
  */
 export class MinimapRenderer implements IMinimapRenderer {
   private readonly canvas: HTMLCanvasElement;
@@ -98,6 +112,9 @@ export class MinimapRenderer implements IMinimapRenderer {
   private cachedSeaFogVersion = -1;
   private cachedCavernVersion = -1;
   private cachedNavVersion = -1;
+  private cachedTerrainVersion = -1;
+  private cachedWaterVersion = -1;
+  private cachedChemistryVersion = -1;
   private cachedMode: MinimapMode | null = null;
 
   constructor(canvas: HTMLCanvasElement, content: ContentRegistries) {
@@ -130,11 +147,14 @@ export class MinimapRenderer implements IMinimapRenderer {
     this.cachedSeaFogVersion = -1;
     this.cachedCavernVersion = -1;
     this.cachedNavVersion = -1;
+    this.cachedTerrainVersion = -1;
+    this.cachedWaterVersion = -1;
+    this.cachedChemistryVersion = -1;
     this.cachedMode = null;
     return true;
   }
 
-  private rebuildSurfaceBuffer(grid: WorldGrid): void {
+  private rebuildSurfaceBuffer(grid: WorldGrid, chemistry: ChemistryGrid): void {
     if (!this.bufCtx || !this.imgData || !this.px32) return;
 
     const w = grid.width;
@@ -148,6 +168,13 @@ export class MinimapRenderer implements IMinimapRenderer {
     const miasmaArr = grid.islandMiasma;
     const seaFogArr = grid.seaFogCurr;
     const wardArr = grid.wardStrength;
+    const chemAsh = chemistry.ash;
+    const chemIce = chemistry.ice;
+    const chemFrost = chemistry.frost;
+    const chemFire = chemistry.fire;
+    const chemHeat = chemistry.heat;
+    const chemAroma = chemistry.aroma;
+    const chemFert = chemistry.fertility;
 
     for (let ty = 0; ty < h; ty++) {
       const rowOff = ty * w;
@@ -275,6 +302,70 @@ export class MinimapRenderer implements IMinimapRenderer {
           r = lerp(r * 0.88, COLOR_MIASMA.r, mMix);
           g = lerp(g * 0.88, COLOR_MIASMA.g, mMix);
           b = lerp(b * 0.88, COLOR_MIASMA.b, mMix);
+        } else if (this.mode === 'chemistry') {
+          // Muted high-contrast slate topography so elemental chemistry layers pop cleanly!
+          const luma = r * 0.299 + g * 0.587 + b * 0.114;
+          r = lerp(r * 0.42, luma * 0.46, 0.52);
+          g = lerp(g * 0.44, luma * 0.48, 0.52);
+          b = lerp(b * 0.52, luma * 0.58, 0.52);
+
+          // 1. Downwind bakery/bonfire/offering aromas (soft golden-peach plume)
+          const aroma = chemAroma[i];
+          if (aroma > 0.06) {
+            const aMix = clamp01(aroma * 0.72);
+            r = lerp(r, COLOR_CHEM_AROMA.r, aMix);
+            g = lerp(g, COLOR_CHEM_AROMA.g, aMix);
+            b = lerp(b, COLOR_CHEM_AROMA.b, aMix);
+          }
+
+          // 2. Ash-Enriched Soil & High-Fertility Blooms (warm violet-gold)
+          const ash = chemAsh[i];
+          const fertBoost = clamp01((chemFert[i] - 0.95) / 0.55);
+          if (ash > 0.04 || fertBoost > 0.15) {
+            const strength = clamp01(Math.max(ash * 0.92, fertBoost * 0.55));
+            const ashR = lerp(COLOR_CHEM_ASH_VIOLET.r, COLOR_CHEM_ASH_GOLD.r, clamp01(ash * 0.75 + 0.15));
+            const ashG = lerp(COLOR_CHEM_ASH_VIOLET.g, COLOR_CHEM_ASH_GOLD.g, clamp01(ash * 0.75 + 0.15));
+            const ashB = lerp(COLOR_CHEM_ASH_VIOLET.b, COLOR_CHEM_ASH_GOLD.b, clamp01(ash * 0.75 + 0.15));
+            r = lerp(r, ashR, strength * 0.82);
+            g = lerp(g, ashG, strength * 0.82);
+            b = lerp(b, ashB, strength * 0.82);
+          }
+
+          // 3. Frozen Stream Ice Bridges & Frost (vivid icy cyan)
+          const iceVal = chemIce[i];
+          const frostVal = chemFrost[i];
+          if (iceVal >= ICE_FREEZE_THRESHOLD) {
+            const iceMix = clamp01(0.75 + ((iceVal - ICE_FREEZE_THRESHOLD) / 95) * 0.25);
+            r = lerp(r, COLOR_CHEM_ICE_BRIDGE.r, iceMix);
+            g = lerp(g, COLOR_CHEM_ICE_BRIDGE.g, iceMix);
+            b = lerp(b, COLOR_CHEM_ICE_BRIDGE.b, iceMix);
+          } else if (iceVal > 40 || frostVal > 0.25) {
+            const fMix = clamp01(Math.max(iceVal / ICE_FREEZE_THRESHOLD * 0.65, frostVal * 0.55));
+            r = lerp(r, COLOR_CHEM_FROST.r, fMix);
+            g = lerp(g, COLOR_CHEM_FROST.g, fMix);
+            b = lerp(b, COLOR_CHEM_FROST.b, fMix);
+          }
+
+          // 4. Warm Hearth/Bonfire Heat Halos
+          const heatVal = chemHeat[i];
+          if (heatVal > 0.12) {
+            const hMix = clamp01(heatVal * 0.52);
+            r = lerp(r, COLOR_CHEM_HEAT.r, hMix);
+            g = lerp(g, COLOR_CHEM_HEAT.g, hMix);
+            b = lerp(b, COLOR_CHEM_HEAT.b, hMix);
+          }
+
+          // 5. Active Brushfires (vivid amber-red highest priority!)
+          const fireVal = chemFire[i];
+          if (fireVal > 8) {
+            const ft = clamp01(fireVal / 255);
+            const fireR = lerp(COLOR_CHEM_FIRE_EDGE.r, COLOR_CHEM_FIRE_CORE.r, ft * 0.55);
+            const fireG = lerp(COLOR_CHEM_FIRE_EDGE.g, COLOR_CHEM_FIRE_CORE.g, ft * 0.55);
+            const fireB = lerp(COLOR_CHEM_FIRE_EDGE.b, COLOR_CHEM_FIRE_CORE.b, ft * 0.55);
+            r = lerp(r, fireR, clamp01(0.75 + ft * 0.25));
+            g = lerp(g, fireG, clamp01(0.75 + ft * 0.25));
+            b = lerp(b, fireB, clamp01(0.75 + ft * 0.25));
+          }
         } else {
           // 'waves' / threats radar mode
           r = lerp(r * 0.58, COLOR_SEA_FOG.r, seaFog * 0.88);
@@ -357,24 +448,34 @@ export class MinimapRenderer implements IMinimapRenderer {
     const ch = Math.max(1, this.canvas.height);
 
     if (this.ensurePixelBuffer(grid.width, grid.height)) {
+      const chemVersion = snapshot.chemistry?.chemistryVersion ?? snapshot.chemistryVersion;
       const needsRebuild =
         this.mode !== this.cachedMode ||
         (this.mode === 'caverns'
           ? snapshot.cavernVersion !== this.cachedCavernVersion
-          : snapshot.miasmaVersion !== this.cachedMiasmaVersion ||
-            snapshot.seaFogVersion !== this.cachedSeaFogVersion ||
-            grid.navVersion !== this.cachedNavVersion);
+          : this.mode === 'chemistry'
+            ? chemVersion !== this.cachedChemistryVersion ||
+              grid.terrainVersion !== this.cachedTerrainVersion ||
+              grid.waterVersion !== this.cachedWaterVersion
+            : snapshot.miasmaVersion !== this.cachedMiasmaVersion ||
+              snapshot.seaFogVersion !== this.cachedSeaFogVersion ||
+              grid.navVersion !== this.cachedNavVersion ||
+              grid.terrainVersion !== this.cachedTerrainVersion ||
+              grid.waterVersion !== this.cachedWaterVersion);
 
       if (needsRebuild) {
         if (this.mode === 'caverns') {
           this.rebuildCavernBuffer(grid, cavern);
         } else {
-          this.rebuildSurfaceBuffer(grid);
+          this.rebuildSurfaceBuffer(grid, snapshot.chemistry);
         }
         this.cachedMiasmaVersion = snapshot.miasmaVersion;
         this.cachedSeaFogVersion = snapshot.seaFogVersion;
         this.cachedCavernVersion = snapshot.cavernVersion;
         this.cachedNavVersion = grid.navVersion;
+        this.cachedTerrainVersion = grid.terrainVersion;
+        this.cachedWaterVersion = grid.waterVersion;
+        this.cachedChemistryVersion = chemVersion;
         this.cachedMode = this.mode;
       }
 
@@ -402,8 +503,10 @@ export class MinimapRenderer implements IMinimapRenderer {
         ctx.fillStyle = '#ff6b6b';
       } else if (b.defId === 'cavern_lantern') {
         ctx.fillStyle = '#54e5d1';
-      } else if (b.defId === 'timber_bridge') {
+      } else if (b.defId === 'timber_bridge' || b.defId === 'stone_stepping_ford') {
         ctx.fillStyle = '#d49a6a';
+      } else if (b.defId === 'hearth_bonfire') {
+        ctx.fillStyle = '#ff9c38';
       } else if (def.isFogAnchor) {
         ctx.fillStyle = '#ffd166';
       } else if (this.mode === 'town') {
@@ -471,8 +574,22 @@ export class MinimapRenderer implements IMinimapRenderer {
       }
     }
 
-    // 5. Wave Forecast Sectors & Active Enemies (surface modes)
+    // 5. Active Brushfires highlight in 'chemistry' lens & Wave Forecast / Enemies on surface modes
     if (!isCavernMode) {
+      if (this.mode === 'chemistry' && snapshot.chemistry.activeFireCount > 0) {
+        const fireList = snapshot.chemistry.activeFireIndices;
+        const count = Math.min(snapshot.chemistry.activeFireCount, fireList.length);
+        ctx.fillStyle = '#ff542e';
+        for (let i = 0; i < count; i++) {
+          const idx = fireList[i];
+          const fx = (idx % grid.width + 0.5) * sx;
+          const fy = (Math.floor(idx / grid.width) + 0.5) * sy;
+          ctx.beginPath();
+          ctx.arc(fx, fy, Math.max(2.4, sx * 1.1), 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
       if (snapshot.waveForecast && (this.mode === 'waves' || snapshot.phase === 'dusk')) {
         ctx.fillStyle =
           snapshot.waveForecast.moonModifier === 'blood_moon' ? '#ff4f6d' : '#ffbf5e';
@@ -488,6 +605,49 @@ export class MinimapRenderer implements IMinimapRenderer {
           if (e.layer !== 0) continue;
           ctx.fillRect(e.x * sx - 1.3, e.y * sy - 1.3, 2.8, 2.8);
         }
+      }
+    }
+
+    // 5b. Discovered Villager Rumor Pins (pulsing compass diamond markers!)
+    const rumors = snapshot.discoveredRumors;
+    if (rumors && rumors.length > 0) {
+      const pulse = 0.5 + 0.5 * Math.sin(snapshot.tick * 0.14);
+      for (let i = 0; i < rumors.length; i++) {
+        const rumor = rumors[i];
+        if (rumor.layer !== targetLayer) continue;
+        const rxPin = (rumor.tx + 0.5) * sx;
+        const ryPin = (rumor.ty + 0.5) * sy;
+        const baseR = Math.max(3.2, sx * 1.35);
+        const haloR = baseR + 1.8 + pulse * 2.2;
+
+        let pinColor = '#ffd166';
+        if (rumor.kind === 'undiscovered_portal' || rumor.kind === 'scenic_waterfall') {
+          pinColor = '#76f7df';
+        } else if (rumor.kind === 'glowcap_hollow') {
+          pinColor = '#d49cff';
+        } else if (rumor.kind === 'fox_den') {
+          pinColor = '#ff9e5e';
+        }
+
+        // Pulsing compass halo ring
+        ctx.strokeStyle = pinColor;
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.arc(rxPin, ryPin, haloR, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Crisp 4-point compass diamond pin
+        ctx.fillStyle = pinColor;
+        ctx.strokeStyle = '#0c0d18';
+        ctx.lineWidth = 1.0;
+        ctx.beginPath();
+        ctx.moveTo(rxPin, ryPin - baseR);
+        ctx.lineTo(rxPin + baseR * 0.72, ryPin);
+        ctx.lineTo(rxPin, ryPin + baseR);
+        ctx.lineTo(rxPin - baseR * 0.72, ryPin);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
       }
     }
 

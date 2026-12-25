@@ -89,6 +89,10 @@ export function computeMoonModifierForDay(
   return 'none';
 }
 
+function isCozyPeaceful(state: SimState): boolean {
+  return state.peacefulMode || state.sandboxRules.frontierMode === 'cozy_peaceful';
+}
+
 export function stepTime(
   state: SimState,
   _content: ContentRegistries,
@@ -99,11 +103,20 @@ export function stepTime(
     return 'none';
   }
 
-  state.phaseElapsed += dt;
+  const timeFlow = state.sandboxRules.timeFlow;
+  if (state.phase === 'day' && timeFlow === 'frozen_day') {
+    return 'none';
+  }
+  const timeMult =
+    timeFlow === 'relaxed' ? 0.5 : timeFlow === 'brisk' ? 1.5 : 1.0;
+  const scaledDt = dt * timeMult;
+  const peaceful = isCozyPeaceful(state);
+
+  state.phaseElapsed += scaledDt;
 
   if (state.phase === 'day') {
     const hoursPerSec = (DUSK_HOUR - DAWN_HOUR) / Math.max(1, state.dayDurationSeconds);
-    state.clockHour += hoursPerSec * dt;
+    state.clockHour += hoursPerSec * scaledDt;
     if (state.clockHour >= DUSK_HOUR) {
       state.clockHour = DUSK_HOUR;
       state.phaseElapsed = 0;
@@ -114,11 +127,11 @@ export function stepTime(
 
   if (state.phase === 'dusk') {
     const hoursPerSec = (NIGHT_HOUR - DUSK_HOUR) / Math.max(1, state.duskDurationSeconds);
-    state.clockHour += hoursPerSec * dt;
+    state.clockHour += hoursPerSec * scaledDt;
     if (state.clockHour >= NIGHT_HOUR || state.phaseElapsed >= state.duskDurationSeconds) {
       state.clockHour = NIGHT_HOUR;
       state.phaseElapsed = 0;
-      if (state.peacefulMode || state.buffs.festivalActiveTonight) {
+      if (peaceful || state.buffs.festivalActiveTonight) {
         return 'to_dawn';
       }
       return 'to_night';
@@ -128,7 +141,7 @@ export function stepTime(
 
   // phase === 'night'
   if (
-    (state.peacefulMode || state.buffs.festivalActiveTonight) &&
+    (peaceful || state.buffs.festivalActiveTonight) &&
     state.waveQueue.length === 0 &&
     state.enemies.size === 0
   ) {
@@ -140,7 +153,7 @@ export function stepTime(
   const nightRate = nightHours / NIGHT_CLOCK_DURATION_SECONDS;
 
   const prevHour = state.clockHour;
-  const nextHour = (prevHour + nightRate * dt) % 24;
+  const nextHour = (prevHour + nightRate * scaledDt) % 24;
   const crossedDawn = prevHour < DAWN_HOUR && nextHour >= DAWN_HOUR;
   if (crossedDawn) {
     state.clockHour = 5.95;
@@ -188,7 +201,7 @@ export function ringDuskBell(
 
     state.moonModifier = computeMoonModifierForDay(
       state.day,
-      state.peacefulMode,
+      isCozyPeaceful(state),
       state.buffs.festivalActiveTonight,
       state.reclamationTier,
     );
@@ -217,7 +230,7 @@ export function resolveDawn(
   survived: boolean,
 ): DawnSummary {
   const nightNumber = state.day;
-  const skippedCombat = state.peacefulMode || state.buffs.festivalActiveTonight;
+  const skippedCombat = isCozyPeaceful(state) || state.buffs.festivalActiveTonight;
 
   // Auto-collect any remaining drops so players never lose loot at Dawn
   for (const drop of state.drops.values()) {
@@ -287,6 +300,9 @@ export function resolveDawn(
       state.wallet.provisions -= 1;
       v.warmth = Math.min(100, v.warmth + 8);
       v.rest = Math.min(100, v.rest + 10);
+      v.needs.warmth = Math.min(100, v.needs.warmth + 8);
+      v.needs.rest = Math.min(100, v.needs.rest + 10);
+      v.needs.nourishment = Math.min(100, v.needs.nourishment + 25);
     }
   }
 
@@ -374,7 +390,7 @@ export function onDayStart(
 
   state.moonModifier = computeMoonModifierForDay(
     state.day,
-    state.peacefulMode,
+    isCozyPeaceful(state),
     state.buffs.festivalActiveTonight,
     state.reclamationTier,
   );

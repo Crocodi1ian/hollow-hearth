@@ -1,6 +1,6 @@
 {
   "name": "hollow-hearth",
-  "version": "4.0.0",
+  "version": "5.0.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -9,21 +9,33 @@
     "preview": "vite preview --host 127.0.0.1 --port 4173",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:e2e": "playwright test",
+    "test:a11y": "playwright test e2e/accessibility.spec.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@floating-ui/dom": "^1.8.1",
+    "@fontsource-variable/atkinson-hyperlegible-next": "^5.3.1",
+    "@fontsource-variable/plus-jakarta-sans": "^5.3.1",
+    "@fontsource/fraunces": "^5.3.2",
     "@preact/signals": "^2.12.0",
+    "focus-trap": "^8.2.6",
     "lucide-preact": "^1.96.0",
     "postprocessing": "^6.39.6",
     "preact": "^11.3.0",
-    "three": "0.187.0"
+    "three": "0.187.0",
+    "workbox-window": "^7.4.1"
   },
   "devDependencies": {
+    "@axe-core/playwright": "^4.14.1",
+    "@playwright/test": "^1.66.1",
     "@preact/preset-vite": "^2.10.6",
     "@types/three": "0.187.0",
+    "fast-check": "^5.0.1",
     "happy-dom": "^21.0.4",
     "typescript": "^5.7.3",
     "vite": "^6.0.7",
+    "vite-plugin-pwa": "^2.0.0",
     "vitest": "^3.0.4"
   }
 }

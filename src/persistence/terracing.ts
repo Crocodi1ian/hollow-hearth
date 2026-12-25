@@ -1,12 +1,16 @@
 import {
   DIRTY_NAV,
   DIRTY_TERRAIN,
+  MOVE_COST_BOG,
+  MOVE_COST_IMPASSABLE,
   MOVE_COST_NORMAL,
+  MOVE_COST_ROUGH,
+  MOVE_COST_SHALLOW_FORD,
   TerrainId,
   type IWorldState,
   type WorldGrid,
 } from '../world/types.ts';
-import type { SurfaceTerrainOverrideRecord } from './schema.ts';
+import type { SurfaceTerrainOverrideRecord, TerraformDeltaRecord } from './schema.ts';
 
 export interface TerracingFootprint {
   readonly tx: number;
@@ -27,10 +31,12 @@ const MAX_APRON_ELEV_DELTA = 0.42;
 const DEFAULT_TERRACE_ELEV = 2.2;
 
 /**
- * Headless WeakMap tracking surface tiles terraced during v3->v4 migration so
- * subsequent HH4 saves serialize exact terrain overrides without mutating frozen SimState/WorldGrid types.
+ * Headless WeakMaps tracking surface tiles terraced during legacy migration OR sculpted by
+ * Rev 5.0 live terraforming brushes so subsequent HH5 saves preserve exact height, slope,
+ * water depth, terrainId, and canopyDensity without mutating frozen WorldGrid contracts.
  */
 const gridTerraceOverrides = new WeakMap<WorldGrid, Map<number, SurfaceTerrainOverrideRecord>>();
+const gridTerraformDeltas = new WeakMap<WorldGrid, Map<number, TerraformDeltaRecord>>();
 
 function getOrCreateOverrideMap(grid: WorldGrid): Map<number, SurfaceTerrainOverrideRecord> {
   let map = gridTerraceOverrides.get(grid);
@@ -41,17 +47,223 @@ function getOrCreateOverrideMap(grid: WorldGrid): Map<number, SurfaceTerrainOver
   return map;
 }
 
+function getOrCreateTerraformMap(grid: WorldGrid): Map<number, TerraformDeltaRecord> {
+  let map = gridTerraformDeltas.get(grid);
+  if (!map) {
+    map = new Map<number, TerraformDeltaRecord>();
+    gridTerraformDeltas.set(grid, map);
+  }
+  return map;
+}
+
+function quantizeElevation100(elev: number): number {
+  return Math.max(-1000, Math.min(4000, Math.round(elev * 100)));
+}
+
+function quantizeSlope1000(slope: number): number {
+  return Math.max(0, Math.min(10000, Math.round(slope * 1000)));
+}
+
+function quantizeWaterDepth100(depth: number): number {
+  return Math.max(0, Math.min(500, Math.round(depth * 100)));
+}
+
+function clampCanopyByte(canopy: number): number {
+  return Math.max(0, Math.min(255, Math.round(canopy)));
+}
+
+function terrainNativeMoveCostForDelta(terrain: number, waterDepth: number): number {
+  switch (terrain) {
+    case TerrainId.MARSH_BOG:
+      return MOVE_COST_BOG;
+    case TerrainId.SHOALS_BEACH:
+    case TerrainId.BASALT_CRAG:
+      return MOVE_COST_ROUGH;
+    case TerrainId.FRESHWATER_STREAM:
+      return waterDepth < 0.25 ? MOVE_COST_SHALLOW_FORD : MOVE_COST_IMPASSABLE;
+    case TerrainId.FRESHWATER_POND:
+    case TerrainId.DEEP_OCEAN:
+    case TerrainId.SHALLOW_WATER:
+    case TerrainId.CLIFF_ROCK:
+      return MOVE_COST_IMPASSABLE;
+    default:
+      return MOVE_COST_NORMAL;
+  }
+}
+
+function makeTerraformDeltaRecord(grid: WorldGrid, idx: number): TerraformDeltaRecord {
+  return [
+    idx,
+    grid.terrainId[idx],
+    quantizeElevation100(grid.elevation[idx]),
+    quantizeSlope1000(grid.slope[idx]),
+    quantizeWaterDepth100(grid.waterDepth[idx]),
+    clampCanopyByte(grid.canopyDensity[idx]),
+  ];
+}
+
 function recordGridTileOverride(grid: WorldGrid, idx: number): void {
   const map = getOrCreateOverrideMap(grid);
-  const elev100 = Math.max(-1000, Math.min(4000, Math.round(grid.elevation[idx] * 100)));
-  const slope1000 = Math.max(0, Math.min(10000, Math.round(grid.slope[idx] * 1000)));
+  const elev100 = quantizeElevation100(grid.elevation[idx]);
+  const slope1000 = quantizeSlope1000(grid.slope[idx]);
   map.set(idx, [idx, grid.terrainId[idx], elev100, slope1000]);
+  getOrCreateTerraformMap(grid).set(idx, makeTerraformDeltaRecord(grid, idx));
+}
+
+export function recordTerraformDelta(grid: WorldGrid, idx: number): void {
+  if (idx < 0 || idx >= grid.width * grid.height) return;
+  getOrCreateTerraformMap(grid).set(idx, makeTerraformDeltaRecord(grid, idx));
+}
+
+export function recordTerraformRegion(
+  grid: WorldGrid,
+  minTx: number,
+  maxTx: number,
+  minTy: number,
+  maxTy: number,
+): void {
+  const x0 = Math.max(0, Math.floor(minTx));
+  const x1 = Math.min(grid.width - 1, Math.floor(maxTx));
+  const y0 = Math.max(0, Math.floor(minTy));
+  const y1 = Math.min(grid.height - 1, Math.floor(maxTy));
+  const map = getOrCreateTerraformMap(grid);
+  for (let ty = y0; ty <= y1; ty++) {
+    const rowOff = ty * grid.width;
+    for (let tx = x0; tx <= x1; tx++) {
+      const idx = rowOff + tx;
+      map.set(idx, makeTerraformDeltaRecord(grid, idx));
+    }
+  }
 }
 
 export function getRecordedTerraceOverrides(grid: WorldGrid): SurfaceTerrainOverrideRecord[] {
   const map = gridTerraceOverrides.get(grid);
   if (!map || map.size === 0) return [];
   return Array.from(map.values()).sort((a, b) => a[0] - b[0]);
+}
+
+export function getRecordedTerraformDeltas(grid: WorldGrid): TerraformDeltaRecord[] {
+  const tfMap = gridTerraformDeltas.get(grid);
+  const ovMap = gridTerraceOverrides.get(grid);
+  if ((!tfMap || tfMap.size === 0) && (!ovMap || ovMap.size === 0)) return [];
+
+  const merged = new Map<number, TerraformDeltaRecord>();
+  if (ovMap) {
+    for (const [idx, rec] of ovMap.entries()) {
+      merged.set(idx, [
+        rec[0],
+        rec[1],
+        rec[2],
+        rec[3],
+        quantizeWaterDepth100(grid.waterDepth[idx]),
+        clampCanopyByte(grid.canopyDensity[idx]),
+      ]);
+    }
+  }
+  if (tfMap) {
+    for (const [idx, rec] of tfMap.entries()) {
+      merged.set(idx, rec);
+    }
+  }
+  return Array.from(merged.values()).sort((a, b) => a[0] - b[0]);
+}
+
+/**
+ * Diffs a live `WorldGrid` against a freshly generated deterministic baseline grid
+ * to extract compact sparse Rev 5.0 `TerraformDeltaRecord`s for every sculpted tile.
+ */
+export function collectTerraformDeltasAgainstBaseline(
+  grid: WorldGrid,
+  baseline: WorldGrid,
+): TerraformDeltaRecord[] {
+  const tileCount = grid.width * grid.height;
+  if (baseline.width !== grid.width || baseline.height !== grid.height) {
+    return getRecordedTerraformDeltas(grid);
+  }
+
+  const deltas = new Map<number, TerraformDeltaRecord>();
+  for (const rec of getRecordedTerraformDeltas(grid)) {
+    deltas.set(rec[0], rec);
+  }
+
+  for (let i = 0; i < tileCount; i++) {
+    const curElev100 = quantizeElevation100(grid.elevation[i]);
+    const baseElev100 = quantizeElevation100(baseline.elevation[i]);
+    const curSlope1000 = quantizeSlope1000(grid.slope[i]);
+    const baseSlope1000 = quantizeSlope1000(baseline.slope[i]);
+    const curWater100 = quantizeWaterDepth100(grid.waterDepth[i]);
+    const baseWater100 = quantizeWaterDepth100(baseline.waterDepth[i]);
+    const curTerrain = grid.terrainId[i];
+    const baseTerrain = baseline.terrainId[i];
+    const curCanopy = grid.canopyDensity[i];
+    const baseCanopy = baseline.canopyDensity[i];
+
+    if (
+      curTerrain !== baseTerrain ||
+      curElev100 !== baseElev100 ||
+      curSlope1000 !== baseSlope1000 ||
+      curWater100 !== baseWater100 ||
+      curCanopy !== baseCanopy
+    ) {
+      deltas.set(i, [i, curTerrain, curElev100, curSlope1000, curWater100, curCanopy]);
+    }
+  }
+
+  if (deltas.size === 0) return [];
+  return Array.from(deltas.values()).sort((a, b) => a[0] - b[0]);
+}
+
+/**
+ * Reapplies sparse Rev 5.0 `terraformDeltas` cleanly onto a regenerated island,
+ * restoring sculpted hills, basins, terraces, ponds/streams, and planted grove canopies.
+ */
+export function applyTerraformDeltas(
+  world: IWorldState,
+  deltas: readonly TerraformDeltaRecord[],
+): void {
+  if (deltas.length === 0) return;
+  const { grid } = world;
+  const tileCount = grid.width * grid.height;
+  const map = getOrCreateTerraformMap(grid);
+  let waterTouched = false;
+
+  for (const rec of deltas) {
+    const [idx, terrainId, elevation100, slope1000, waterDepth100, canopyDensity] = rec;
+    if (idx < 0 || idx >= tileCount) continue;
+
+    const prevTerrain = grid.terrainId[idx];
+    const prevWater = grid.waterDepth[idx];
+    const nextWater = waterDepth100 / 100;
+
+    if (
+      prevWater > 0 ||
+      nextWater > 0 ||
+      prevTerrain === TerrainId.FRESHWATER_STREAM ||
+      prevTerrain === TerrainId.FRESHWATER_POND ||
+      terrainId === TerrainId.FRESHWATER_STREAM ||
+      terrainId === TerrainId.FRESHWATER_POND
+    ) {
+      waterTouched = true;
+    }
+
+    grid.terrainId[idx] = terrainId;
+    grid.elevation[idx] = elevation100 / 100;
+    grid.slope[idx] = slope1000 / 1000;
+    grid.waterDepth[idx] = nextWater;
+    grid.canopyDensity[idx] = canopyDensity;
+    grid.moveCost[idx] = terrainNativeMoveCostForDelta(terrainId, nextWater);
+
+    const tx = idx % grid.width;
+    const ty = Math.floor(idx / grid.width);
+    world.markChunkDirty(tx, ty, DIRTY_TERRAIN | DIRTY_NAV);
+    map.set(idx, [idx, terrainId, elevation100, slope1000, waterDepth100, canopyDensity]);
+  }
+
+  grid.terrainVersion++;
+  grid.navVersion++;
+  if (waterTouched) {
+    grid.waterVersion++;
+  }
 }
 
 export function applySurfaceTerrainOverrides(
@@ -62,6 +274,7 @@ export function applySurfaceTerrainOverrides(
   const { grid } = world;
   const tileCount = grid.width * grid.height;
   const map = getOrCreateOverrideMap(grid);
+  const tfMap = getOrCreateTerraformMap(grid);
 
   for (const rec of overrides) {
     const [idx, terrainId, elevation100, slope1000] = rec;
@@ -81,7 +294,10 @@ export function applySurfaceTerrainOverrides(
     const ty = Math.floor(idx / grid.width);
     world.markChunkDirty(tx, ty, DIRTY_TERRAIN | DIRTY_NAV);
     map.set(idx, [idx, terrainId, elevation100, slope1000]);
+    tfMap.set(idx, [idx, terrainId, elevation100, slope1000, 0, grid.canopyDensity[idx]]);
   }
+  grid.terrainVersion++;
+  grid.navVersion++;
 }
 
 function isHazardousForMigration(world: IWorldState, tx: number, ty: number): boolean {
@@ -143,7 +359,6 @@ function computeTargetTerraceElevation(
     return Math.round((sum / count) * 100) / 100;
   }
 
-  // Fallback to Cabin plateau elevation clamped into cozy walkable highland band
   const cabinTx = Math.max(0, Math.min(grid.width - 1, world.cabinAnchor.tx + 1));
   const cabinTy = Math.max(0, Math.min(grid.height - 1, world.cabinAnchor.ty + 1));
   const cabinElev = grid.elevation[world.tileIndex(cabinTx, cabinTy)];
@@ -154,7 +369,7 @@ function computeTargetTerraceElevation(
 }
 
 /**
- * Deterministic auto-terracing helper applied during Rev 3 -> Rev 4 migration (and safe reload).
+ * Deterministic auto-terracing helper applied during legacy migration (and safe reload).
  * Guarantees every migrated surface building and crop sits on flat, dry, walkable ground
  * (waterDepth = 0, slope <= 0.35, walkable terrain) with a smooth 1-tile access apron so
  * no migrated structure ever sinks into a freshwater stream, pond, ocean cove, or sheer cliff.
@@ -171,7 +386,6 @@ export function applyV4MigrationTerracing(
     const bw = Math.max(1, fp.width ?? 1);
     const bh = Math.max(1, fp.height ?? 1);
 
-    // Check if any tile in the footprint is hazardous or unevenly sloped across a multi-tile pad
     let needsTerracing = false;
     let minElev = Infinity;
     let maxElev = -Infinity;
@@ -197,7 +411,6 @@ export function applyV4MigrationTerracing(
     const targetElev = computeTargetTerraceElevation(world, fp.tx, fp.ty, bw, bh);
     const padTerrain = fp.isCrop ? TerrainId.PUMPKIN_LOAM : TerrainId.PINE_MOSS;
 
-    // 1. Flatten interior footprint pad
     for (let dy = 0; dy < bh; dy++) {
       for (let dx = 0; dx < bw; dx++) {
         const px = fp.tx + dx;
@@ -227,7 +440,6 @@ export function applyV4MigrationTerracing(
       }
     }
 
-    // 2. Smooth 1-tile skirt apron around the pad so villagers & paths can always walk up cleanly
     for (let dy = -1; dy <= bh; dy++) {
       for (let dx = -1; dx <= bw; dx++) {
         if (dx >= 0 && dx < bw && dy >= 0 && dy < bh) continue;
@@ -269,6 +481,7 @@ export function applyV4MigrationTerracing(
     recordGridTileOverride(grid, idx);
   }
   if (modifiedTiles.size > 0) {
+    grid.terrainVersion++;
     grid.navVersion++;
   }
 

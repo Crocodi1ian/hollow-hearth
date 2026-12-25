@@ -1,14 +1,64 @@
 import type { SeededRng } from '../core/prng.ts';
 import {
   MOVE_COST_IMPASSABLE,
+  MOVE_COST_NORMAL,
+  MOVE_COST_PATH,
   MOVE_COST_SHALLOW_FORD,
   TerrainId,
+  TILE_FLAG_FROZEN_ICE,
+  TILE_FLAG_PATH,
+  type ChemistryGrid,
   type WaterfallAnchor,
   type WorldGrid,
 } from './types.ts';
 
 export const SHALLOW_FORD_MAX_DEPTH = 0.25;
+export const ICE_FREEZE_MAX_DEPTH = 0.85;
 export const WATERFALL_MIN_DROP = 1.2;
+
+/**
+ * True when a tile is shallow/calm freshwater eligible to freeze into a walkable Ice Bridge
+ * during `moonlit_frost` nights (excludes deep ocean, shallow sea, deep cascades > 0.85m,
+ * and tiles already spanned by a bridge or stepping ford).
+ */
+export function isFreezableFreshwaterTile(grid: WorldGrid, idx: number): boolean {
+  const t = grid.terrainId[idx];
+  if (t !== TerrainId.FRESHWATER_STREAM && t !== TerrainId.FRESHWATER_POND) return false;
+  if (grid.buildingAt[idx] !== 0) return false;
+  if ((grid.tileFlags[idx] & TILE_FLAG_PATH) !== 0) return false;
+  const depth = grid.waterDepth[idx];
+  return depth > 0 && depth <= ICE_FREEZE_MAX_DEPTH;
+}
+
+/**
+ * Computes the canonical navigation `moveCost` for a freshwater stream/pond tile,
+ * prioritizing bridges (`timber_bridge` / `stone_stepping_ford` via `buildingAt !== 0`
+ * or `TILE_FLAG_PATH`), then frozen Ice Bridges (`chemistry.iceMask[idx] & TILE_FLAG_FROZEN_ICE`
+ * -> `MOVE_COST_NORMAL`), and finally restoring exact unfrozen shallow-ford vs deep-water cost.
+ * Returns `grid.moveCost[idx]` unchanged for non-freshwater tiles.
+ */
+export function computeFreshwaterNavMoveCost(
+  grid: WorldGrid,
+  idx: number,
+  chemistry?: ChemistryGrid,
+): number {
+  const t = grid.terrainId[idx];
+  if (t !== TerrainId.FRESHWATER_STREAM && t !== TerrainId.FRESHWATER_POND) {
+    return grid.moveCost[idx];
+  }
+  if ((grid.tileFlags[idx] & TILE_FLAG_PATH) !== 0 || grid.buildingAt[idx] !== 0) {
+    return MOVE_COST_PATH;
+  }
+  if (chemistry !== undefined && (chemistry.iceMask[idx] & TILE_FLAG_FROZEN_ICE) !== 0) {
+    return MOVE_COST_NORMAL;
+  }
+  if (t === TerrainId.FRESHWATER_STREAM) {
+    return grid.waterDepth[idx] < SHALLOW_FORD_MAX_DEPTH
+      ? MOVE_COST_SHALLOW_FORD
+      : MOVE_COST_IMPASSABLE;
+  }
+  return MOVE_COST_IMPASSABLE;
+}
 
 const MOAT_BORDER = 5;
 const CARDINAL_DX = [0, 1, 0, -1] as const;

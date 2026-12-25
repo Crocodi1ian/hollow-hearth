@@ -1,12 +1,15 @@
 import type { JSX } from 'preact';
-import { useEffect, useRef } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef } from 'preact/hooks';
 import { useHud } from '../context.ts';
+import { useFocusTrap } from '../hooks/useFocusTrap.ts';
 import {
   AlertTriangle,
   CavernArchIcon,
   Check,
   Crown,
   Flame,
+  MapPin,
+  Music,
   Navigation,
   Sparkles,
   Sun,
@@ -16,17 +19,16 @@ import {
 export const DAWN_DISMISS_GRACE_MS = 450;
 
 /**
- * Isolated Cursor Hover Chip — subscribes ONLY to `cursorChipSignal` so pointer hover
- * NEVER re-renders TopBar, DockBar, ResourceBar, or Drawers!
+ * Isolated Cursor Hover Chip — subscribes ONLY to `cursorChipSignal`.
  */
 export function CursorChip(): JSX.Element | null {
   const { store } = useHud();
   const chip = store.cursorChipSignal.value;
-  const vp = store.viewportSignal.value;
-  if (!chip || vp.isTouchActive || vp.isCoarsePointer) return null;
+  const metrics = store.viewportMetricsSignal.value;
+  if (!chip || metrics.activeInput === 'touch' || metrics.pointerCoarse) return null;
 
-  const left = Math.max(10, Math.min(vp.cssWidth - 240, Math.round(chip.x + 16)));
-  const top = Math.max(10, Math.min(vp.cssHeight - 44, Math.round(chip.y + 16)));
+  const left = Math.max(10, Math.min(metrics.inlineSize - 260, Math.round(chip.x + 16)));
+  const top = Math.max(10, Math.min(metrics.blockSize - 44, Math.round(chip.y + 16)));
 
   return (
     <div
@@ -41,58 +43,115 @@ export function CursorChip(): JSX.Element | null {
 
 /**
  * Pooled <= 12 Diegetic 3D-Projected World Callouts via GPU `translate3d()`.
+ * FIXES `BUG-3`: Clamps every callout using its exact measured half-width
+ * (`minX = halfW + 12`, `maxX = vpW - halfW - 12`) so long pills like
+ * "Cleanse Hollow Hearth Stump" NEVER clip off the left or right screen edge!
  */
 export function WorldCallouts(): JSX.Element | null {
   const { store, callbacks } = useHud();
   const callouts = store.worldCalloutsSignal.value;
+  const metrics = store.viewportMetricsSignal.value;
+  const activeDrawer = store.activeDrawerSignal.value;
   const showTitle = store.showTitleSignal.value;
   const isPhoto = store.isPhotoActiveSignal.value;
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    const container = containerRef.current;
+    if (!container || callouts.length === 0) return;
+    const vpW = metrics.inlineSize;
+    const vpH = metrics.blockSize;
+    let rightLimit = vpW - 12;
+    if (activeDrawer !== 'none' && typeof document !== 'undefined') {
+      const drawerEl = document.querySelector<HTMLElement>('.hh-drawer');
+      if (drawerEl) {
+        const dr = drawerEl.getBoundingClientRect();
+        // When a right-hand side drawer is open on desktop/tablet, keep callouts cleanly left of it!
+        if (dr.width > 0 && dr.left > vpW * 0.4 && dr.top < vpH * 0.5) {
+          rightLimit = Math.min(rightLimit, dr.left - 12);
+        }
+      }
+    }
+    const buttons = container.querySelectorAll<HTMLButtonElement>('[data-callout-x]');
+    for (const btn of buttons) {
+      const rawX = Number(btn.dataset.calloutX ?? '0');
+      const rawY = Number(btn.dataset.calloutY ?? '0');
+      const measuredW = btn.offsetWidth || btn.getBoundingClientRect().width;
+      const measuredH = btn.offsetHeight || btn.getBoundingClientRect().height;
+      const halfW = measuredW > 0 ? Math.ceil(measuredW * 0.5) : 96;
+      const minX = halfW + 12;
+      const maxX = Math.max(minX, rightLimit - halfW);
+      const clampedX = Math.round(Math.max(minX, Math.min(maxX, rawX)));
+      const minY = Math.max(64, (measuredH > 0 ? measuredH : 36) + 12);
+      const maxY = Math.max(minY, vpH - 20);
+      const clampedY = Math.round(Math.max(minY, Math.min(maxY, rawY)));
+      btn.style.transform = `translate3d(${clampedX}px, ${clampedY}px, 0) translate(-50%, -100%)`;
+    }
+  }, [callouts, metrics.inlineSize, metrics.blockSize, activeDrawer]);
+
   if (showTitle || isPhoto || callouts.length === 0) return null;
 
   return (
-    <div class="hh-world-callouts" aria-label="World Callouts">
-      {callouts.slice(0, 12).map((c) => (
-        <button
-          key={c.id}
-          type="button"
-          class={`hh-callout hh-callout--${c.accent} hh-interactive`}
-          style={{ transform: `translate3d(${Math.round(c.x)}px, ${Math.round(c.y)}px, 0) translate(-50%, -100%)` }}
-          onClick={(ev) => {
-            ev.stopPropagation();
-            callbacks.onUiClick();
-            if (c.kind === 'portal' && c.portalId !== undefined) {
-              const targetLayer = c.layer === 0 ? 1 : 0;
-              if (callbacks.onToggleLayer) {
-                callbacks.onToggleLayer(targetLayer, c.portalId);
+    <div ref={containerRef} class="hh-world-callouts" role="region" aria-label="World Callouts">
+      {callouts.slice(0, 12).map((c) => {
+        // Conservative initial half-width clamp before DOM measurement refines it to exact px
+        const estHalfW = Math.max(76, Math.round(c.label.length * 4.2 + 28));
+        const minX = estHalfW + 12;
+        const maxX = Math.max(minX, metrics.inlineSize - estHalfW - 12);
+        const initialX = Math.round(Math.max(minX, Math.min(maxX, c.x)));
+        const initialY = Math.round(c.y);
+
+        return (
+          <button
+            key={c.id}
+            type="button"
+            data-callout-id={c.id}
+            data-callout-x={c.x}
+            data-callout-y={c.y}
+            class={`hh-callout hh-callout--${c.accent} hh-interactive`}
+            style={{
+              transform: `translate3d(${initialX}px, ${initialY}px, 0) translate(-50%, -100%)`,
+            }}
+            onClick={(ev) => {
+              ev.stopPropagation();
+              callbacks.onUiClick();
+              if (c.kind === 'portal' && c.portalId !== undefined) {
+                const targetLayer = c.layer === 0 ? 1 : 0;
+                if (callbacks.onToggleLayer) {
+                  callbacks.onToggleLayer(targetLayer, c.portalId);
+                } else {
+                  callbacks.onDispatch({
+                    type: 'SET_ACTIVE_LAYER',
+                    layer: targetLayer,
+                    portalId: c.portalId,
+                  });
+                }
               } else {
-                callbacks.onDispatch({
-                  type: 'SET_ACTIVE_LAYER',
-                  layer: targetLayer,
-                  portalId: c.portalId,
-                });
+                callbacks.onFocusWorld(c.wx, c.wy, false);
               }
-            } else {
-              callbacks.onFocusWorld(c.wx, c.wy, false);
-            }
-          }}
-        >
-          {c.kind === 'portal' ? (
-            <CavernArchIcon size={14} />
-          ) : c.kind === 'shrine' ? (
-            <Sparkles size={14} color="#ffd166" />
-          ) : (
-            <Flame size={14} color="#f6b756" />
-          )}
-          <span class="hh-callout-text">{c.label}</span>
-        </button>
-      ))}
+            }}
+          >
+            {c.kind === 'portal' ? (
+              <CavernArchIcon size={14} />
+            ) : c.kind === 'shrine' ? (
+              <Sparkles size={14} color="#ffd166" />
+            ) : c.kind === 'event' ? (
+              <Music size={14} color="#ffd166" />
+            ) : c.kind === 'rumor' ? (
+              <MapPin size={14} color="#6be7d5" />
+            ) : (
+              <Flame size={14} color="#f6b756" />
+            )}
+            <span class="hh-callout-text">{c.label}</span>
+          </button>
+        );
+      })}
     </div>
   );
 }
 
 /**
- * Off-Screen Threat & Boss Edge Chevrons dynamically clamped to live HUD safe margins
- * (zero collision with TopBar, Minimap, or DockBar!).
+ * Clustered & Vertically De-Overlapped Off-Screen Threat & Boss Edge Chevrons (`BUG-4` fixed!).
  */
 export function ThreatIndicators(): JSX.Element | null {
   const { store, callbacks } = useHud();
@@ -102,15 +161,18 @@ export function ThreatIndicators(): JSX.Element | null {
   if (showTitle || isPhoto || indicators.length === 0) return null;
 
   return (
-    <div class="hh-threat-layer" aria-label="Off-screen Threat Alerts">
+    <div class="hh-threat-layer" role="region" aria-label="Off-screen Threat Alerts">
       {indicators.map((ind) => {
         const deg = Math.round((ind.angleRad * 180) / Math.PI + 90);
         return (
           <button
             key={ind.id}
             type="button"
+            data-threat-count={ind.count ?? 1}
             class={`hh-threat-chevron hh-threat-chevron--${ind.kind} hh-interactive`}
-            style={{ transform: `translate3d(${Math.round(ind.x)}px, ${Math.round(ind.y)}px, 0) translate(-50%, -50%)` }}
+            style={{
+              transform: `translate3d(${Math.round(ind.x)}px, ${Math.round(ind.y)}px, 0) translate(-50%, -50%)`,
+            }}
             title={`Pan to ${ind.label}`}
             aria-label={`Pan to ${ind.label}`}
             onClick={(ev) => {
@@ -131,7 +193,7 @@ export function ThreatIndicators(): JSX.Element | null {
 }
 
 /**
- * Compact Bottom-Left Safe-Rail Toasts (max 2 simultaneous chips — never covers center Cabin!).
+ * Compact Safe-Rail Toasts dynamically anchored ABOVE `--dock-height` (FIXES `BUG-5`!).
  */
 export function Toasts(): JSX.Element {
   const { store } = useHud();
@@ -155,7 +217,7 @@ export function Toasts(): JSX.Element {
             aria-label="Dismiss notification"
             onClick={() => store.dismissToast(t.id)}
           >
-            <X size={13} />
+            <X size={14} />
           </button>
         </div>
       ))}
@@ -200,13 +262,16 @@ export function OnboardingPill(): JSX.Element | null {
 }
 
 /**
- * Morning Roll-Up Dialog shown at `phase === 'dawn_summary'` with 450ms dismiss grace.
+ * Morning Roll-Up Dialog shown at `phase === 'dawn_summary'` with `focus-trap`,
+ * automatic focus on "Begin Day N", AND `Escape` / `Enter` / `Space` dismissal (`A11Y-3` fixed!).
  */
 export function DawnSummaryModal(): JSX.Element | null {
   const { content, store, callbacks } = useHud();
   const time = store.timeSignal.value;
   const summary = store.dawnSummarySignal.value;
   const openedAtRef = useRef<number>(0);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const dismissBtnRef = useRef<HTMLButtonElement>(null);
   const visible = time.phase === 'dawn_summary' && summary !== null;
 
   useEffect(() => {
@@ -215,23 +280,44 @@ export function DawnSummaryModal(): JSX.Element | null {
     }
   }, [visible, summary?.nightNumber]);
 
-  const tryDismiss = (): void => {
+  const canDismiss = (): boolean => {
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    if (now - openedAtRef.current < DAWN_DISMISS_GRACE_MS) return;
+    return now - openedAtRef.current >= DAWN_DISMISS_GRACE_MS;
+  };
+
+  const tryDismiss = (): void => {
+    if (!canDismiss()) return;
     callbacks.onUiClick();
     callbacks.onDispatch({ type: 'DISMISS_DAWN_SUMMARY' });
   };
 
+  useFocusTrap({
+    active: visible,
+    containerRef: dialogRef,
+    onDeactivate: () => {
+      if (canDismiss()) {
+        callbacks.onUiClick();
+        callbacks.onDispatch({ type: 'DISMISS_DAWN_SUMMARY' });
+      }
+    },
+    allowOutsideClick: false,
+    escapeDeactivates: () => canDismiss(),
+    returnFocusOnDeactivate: true,
+    initialFocus: () => dismissBtnRef.current ?? false,
+  });
+
   useEffect(() => {
     if (!visible) return;
     const onKey = (ev: KeyboardEvent): void => {
-      if (ev.key === 'Enter' || ev.key === ' ') {
+      if (ev.key === 'Escape' || ev.key === 'Enter' || ev.key === ' ') {
+        if (!canDismiss()) return;
         ev.preventDefault();
+        ev.stopPropagation();
         tryDismiss();
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, { capture: true });
+    return () => window.removeEventListener('keydown', onKey, { capture: true });
   }, [visible]);
 
   if (!visible || !summary) return null;
@@ -239,10 +325,13 @@ export function DawnSummaryModal(): JSX.Element | null {
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       class="hh-modal-backdrop hh-interactive"
       role="dialog"
       aria-modal="true"
       aria-label="Morning Roll-Up"
+      data-testid="dawn-summary-modal"
       data-focus-scope="dawn"
     >
       <div class={summary.survived ? 'hh-dawn-card hh-pod' : 'hh-dawn-card hh-pod is-recovery'}>
@@ -295,7 +384,13 @@ export function DawnSummaryModal(): JSX.Element | null {
           </div>
         </div>
 
-        <button type="button" class="hh-btn hh-btn--primary hh-btn--lg" onClick={tryDismiss}>
+        <button
+          ref={dismissBtnRef}
+          type="button"
+          data-testid="dawn-dismiss-btn"
+          class="hh-btn hh-btn--primary hh-btn--lg"
+          onClick={tryDismiss}
+        >
           Begin Day {summary.nightNumber + 1}
         </button>
       </div>

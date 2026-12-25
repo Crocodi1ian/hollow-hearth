@@ -36,6 +36,8 @@ jobs:
           npm test
 
       - name: Build production bundle
+        env:
+          VITE_BASE_PATH: /${{ github.event.repository.name }}/
         run: npm run build
 
       - name: Configure Pages

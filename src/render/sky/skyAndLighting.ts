@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { RenderQualityPreset, WorldLayer } from '../../core/types.ts';
+import type { QualityBudget } from '../../platform/types.ts';
 import type { LightEmitterSnapshot, WorldSnapshot } from '../../sim/types.ts';
 import { clamp, clamp01, lerp, smoothstep, type TerrainHeightSamplerImpl } from '../heightSampler.ts';
 import { createSkyDomeMaterial, type SkyExtraUniforms } from '../shaders/skyShader.ts';
@@ -139,6 +140,25 @@ export class SkyAndLightingSystem {
         break;
     }
 
+    this.applyShadowAndPointBudgets(nextMapSize, nextFrustum, nextPointBudget);
+  }
+
+  /**
+   * Applies closed-loop `AdaptivePerfGovernor` lighting budgets cleanly without reallocating
+   * the shadow map unless `shadowMapSize` crosses a rung boundary (`512 <-> 1024 <-> 2048`).
+   */
+  public applyQualityBudget(budget: QualityBudget): void {
+    const nextFrustum =
+      budget.shadowMapSize >= 2048 ? 36 : budget.shadowMapSize >= 1024 ? 31 : 26;
+    const nextPointBudget = clamp(budget.pointLightBudget, 2, MAX_POOLED_POINT_LIGHTS);
+    this.applyShadowAndPointBudgets(budget.shadowMapSize, nextFrustum, nextPointBudget);
+  }
+
+  private applyShadowAndPointBudgets(
+    nextMapSize: number,
+    nextFrustum: number,
+    nextPointBudget: number,
+  ): void {
     this.activePointLightBudget = nextPointBudget;
     this.shadowFrustumHalf = nextFrustum;
 
@@ -159,7 +179,11 @@ export class SkyAndLightingSystem {
     cam.updateProjectionMatrix();
   }
 
-  public triggerLightningFlash(intensity: number): void {
+  public triggerLightningFlash(intensity: number, suppressFlashes = false): void {
+    if (suppressFlashes) {
+      this.eventLightningBoost = 0;
+      return;
+    }
     this.eventLightningBoost = Math.max(this.eventLightningBoost, clamp(intensity, 0.5, 1.0));
   }
 
@@ -192,7 +216,11 @@ export class SkyAndLightingSystem {
     }
 
     const w = snapshot.weather;
-    const lightningFlash = reducedMotion
+    const suppressFlashes = reducedMotion || uniforms.uReduceFlashes.value > 0.5;
+    if (suppressFlashes) {
+      this.eventLightningBoost = 0;
+    }
+    const lightningFlash = suppressFlashes
       ? 0
       : clamp01(Math.max(w.lightningFlash, this.eventLightningBoost));
 
@@ -509,7 +537,8 @@ export class SkyAndLightingSystem {
 
       let weight = 1.0;
       if (l.kind === 'cabin' || l.kind === 'lighthouse') weight = 2.6;
-      else if (l.kind === 'shrine' || l.kind === 'beacon' || l.kind === 'spire') weight = 1.8;
+      else if (l.kind === 'bonfire' || l.kind === 'fire') weight = 2.1;
+      else if (l.kind === 'shrine' || l.kind === 'beacon' || l.kind === 'spire' || l.kind === 'lantern_arch') weight = 1.8;
       else if (l.kind === 'cavern_lantern' || l.kind === 'portal') weight = 2.0;
 
       const score = weight / (distSq + 8.0);
@@ -546,7 +575,15 @@ export class SkyAndLightingSystem {
         pl.visible = true;
         pl.position.set(l.x, groundY + yHover, l.y);
         pl.color.set(l.color);
-        if (activeLayer === 0 && (l.kind === 'cabin' || l.kind === 'beacon' || l.kind === 'lamp' || l.kind === 'cottage')) {
+        const isWarmPool =
+          l.kind === 'cabin' ||
+          l.kind === 'beacon' ||
+          l.kind === 'lamp' ||
+          l.kind === 'cottage' ||
+          l.kind === 'bonfire' ||
+          l.kind === 'lantern_arch' ||
+          l.kind === 'fire';
+        if (activeLayer === 0 && isWarmPool) {
           // Rich saturated hearth-amber tint so nighttime pools feel warm & inviting
           pl.color.lerp(this.tmpColorA.set('#ff9933'), 0.35);
         }

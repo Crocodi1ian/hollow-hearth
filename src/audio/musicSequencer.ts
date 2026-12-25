@@ -46,6 +46,14 @@ const CAVERN_CRYSTAL_PHRASE: readonly (number | null)[] = [
   62, null, 69, null, 76, null, 74, null, 69, null, 65, null, 69, null, null, null,
 ];
 
+// Rev 5.0 Spontaneous Bonfire Music Night warm acoustic hearth chords (Dm7 -> Bbmaj7 -> C6 -> Fmaj7)
+const BONFIRE_STRUM_CHORDS: readonly (readonly number[])[] = [
+  [50, 57, 60, 65], // Dm7
+  [46, 53, 57, 62], // Bbmaj7
+  [48, 55, 57, 64], // C6
+  [53, 57, 60, 64], // Fmaj7
+];
+
 export interface MusicSequencerDiagnostics {
   readonly currentPhase: Phase | null;
   readonly activeLayer: WorldLayer;
@@ -54,6 +62,8 @@ export interface MusicSequencerDiagnostics {
   readonly cavernDroneGain: number;
   readonly musicFilterCutoffHz: number;
   readonly stepsPlayed: number;
+  readonly bonfireStemActive: boolean;
+  readonly bonfireStepsPlayed: number;
 }
 
 /**
@@ -104,6 +114,11 @@ export class MusicSequencer {
   private cavernStep = 0;
   private festivalStep = 0;
   private stepsPlayed = 0;
+  private bonfireStep = 0;
+  private bonfireStepsPlayed = 0;
+  private bonfireStemActive = false;
+  private eventBonfireOverride: boolean | null = null;
+  private lastSnapshotEventId: string | null = null;
   private loopsStarted = false;
 
   constructor(ctx: AudioContext, musicGain: GainNode, musicFilter: BiquadFilterNode) {
@@ -248,7 +263,21 @@ export class MusicSequencer {
   }
 
   /**
-   * Advances procedural musical phrases, Frost Celesta shimmer, and Cavern Crystal Drone smoothly.
+   * Explicitly engages or releases the Spontaneous Bonfire Music Night acoustic hearth
+   * percussion & strum stem in response to `'event:started'` / `'event:ended'`.
+   */
+  public setBonfireMusicNightActive(active: boolean): void {
+    this.eventBonfireOverride = active;
+    if (active && this.activeLayer === 0) {
+      this.bonfireStemActive = true;
+    } else if (!active) {
+      this.bonfireStemActive = false;
+    }
+  }
+
+  /**
+   * Advances procedural musical phrases, Frost Celesta shimmer, Bonfire Music Night acoustic stem,
+   * and Cavern Crystal Drone smoothly.
    */
   public update(
     snapshot: WorldSnapshot,
@@ -261,6 +290,16 @@ export class MusicSequencer {
     const weather = snapshot.weather;
     const weatherId: WeatherId = weather?.current ?? 'golden_autumn';
     const rawFrost = weather?.frostIntensity ?? 0;
+    const snapEventId = snapshot.activeEvent?.id ?? null;
+
+    if (snapEventId !== this.lastSnapshotEventId) {
+      this.lastSnapshotEventId = snapEventId;
+      this.eventBonfireOverride = null;
+    }
+    const bonfireNight =
+      layer === 0 &&
+      (snapEventId === 'bonfire_music_night' || this.eventBonfireOverride === true);
+    this.bonfireStemActive = bonfireNight;
 
     this.lastWeather = weatherId;
     this.frostOvertoneLevel =
@@ -291,11 +330,12 @@ export class MusicSequencer {
       }
     }
 
-    // Update music low-pass filter cutoff for phase, frost brightness, and cavern warmth
+    // Update music low-pass filter cutoff for phase, frost brightness, bonfire warmth, and cavern warmth
     const baseCutoff =
       phase === 'day' ? 3250 : phase === 'night' ? 3900 : phase === 'dusk' ? 3050 : 2850;
     const frostLift = this.frostOvertoneLevel * 750;
-    const targetCutoff = layer === 1 ? 2450 : baseCutoff + frostLift;
+    const bonfireLift = bonfireNight ? 260 : 0;
+    const targetCutoff = layer === 1 ? 2450 : baseCutoff + frostLift + bonfireLift;
     if (phaseChanged || layerChanged || Math.abs(targetCutoff - this.targetFilterCutoffHz) > 40) {
       this.targetFilterCutoffHz = targetCutoff;
       setParamTarget(this.musicFilter.frequency, targetCutoff, now, 0.45);
@@ -320,6 +360,10 @@ export class MusicSequencer {
       this.playCavernCrystalStep(scheduleTime);
       this.stepTimer = 0.88;
       return;
+    }
+
+    if (bonfireNight) {
+      this.playBonfireAcousticStemStep(scheduleTime);
     }
 
     if (phase === 'day' || phase === 'dusk') {
@@ -427,6 +471,92 @@ export class MusicSequencer {
       }
     }
     this.cavernStep += 1;
+  }
+
+  /**
+   * Rev 5.0 Spontaneous Bonfire Music Night stem:
+   * Layers gentle folk acoustic guitar/lute chord strums + warm hand-drum hearth pulse.
+   */
+  private playBonfireAcousticStemStep(time: number): void {
+    const step = this.bonfireStep % 8;
+    const chordIdx = Math.floor(this.bonfireStep / 4) % BONFIRE_STRUM_CHORDS.length;
+    const chord = BONFIRE_STRUM_CHORDS[chordIdx];
+
+    // Warm hand-drum / bodhrán pulse on beats 0 & 4, soft wooden rim tap on 2 & 6
+    if (step === 0 || step === 4) {
+      this.playHearthDrumPulse(time, true);
+    } else if (step === 2 || step === 6) {
+      this.playHearthDrumPulse(time, false);
+    }
+
+    // Plucked acoustic hearth chord strum on beats 0 & 3 (gentle syncopated folk sway)
+    if (step === 0 || step === 3 || step === 6) {
+      const downward = step !== 3;
+      const amp = step === 0 ? 0.036 : 0.024;
+      this.playAcousticHearthStrum(chord, time, amp, downward);
+    }
+
+    this.bonfireStep += 1;
+    this.bonfireStepsPlayed += 1;
+  }
+
+  private playAcousticHearthStrum(
+    chordMidi: readonly number[],
+    time: number,
+    volume: number,
+    downward: boolean,
+  ): void {
+    const ctx = this.ctx;
+    const count = chordMidi.length;
+    for (let i = 0; i < count; i++) {
+      const idx = downward ? i : count - 1 - i;
+      const freq = midiToFreq(chordMidi[idx]);
+      const start = time + i * 0.014;
+      const dur = 0.52 + i * 0.04;
+
+      const osc = ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq * 1.004, start);
+      osc.frequency.exponentialRampToValueAtTime(freq, start + 0.02);
+
+      const bodyFilter = ctx.createBiquadFilter();
+      bodyFilter.type = 'lowpass';
+      bodyFilter.frequency.setValueAtTime(Math.min(2600, freq * 4.2), start);
+      bodyFilter.frequency.exponentialRampToValueAtTime(Math.max(320, freq * 1.3), start + dur);
+      bodyFilter.Q.value = 0.85;
+
+      const env = ctx.createGain();
+      env.gain.setValueAtTime(0.0001, start);
+      env.gain.linearRampToValueAtTime(volume, start + 0.008);
+      env.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+
+      osc.connect(bodyFilter);
+      bodyFilter.connect(env);
+      env.connect(this.musicGain);
+
+      osc.start(start);
+      osc.stop(start + dur + 0.025);
+    }
+  }
+
+  private playHearthDrumPulse(time: number, accent: boolean): void {
+    const ctx = this.ctx;
+    const dur = accent ? 0.16 : 0.075;
+    const osc = ctx.createOscillator();
+    osc.type = accent ? 'sine' : 'triangle';
+    osc.frequency.setValueAtTime(accent ? 112 : 245, time);
+    osc.frequency.exponentialRampToValueAtTime(accent ? 62 : 148, time + dur);
+
+    const env = ctx.createGain();
+    env.gain.setValueAtTime(0.0001, time);
+    env.gain.linearRampToValueAtTime(accent ? 0.068 : 0.032, time + 0.006);
+    env.gain.exponentialRampToValueAtTime(0.0001, time + dur);
+
+    osc.connect(env);
+    env.connect(this.musicGain);
+
+    osc.start(time);
+    osc.stop(time + dur + 0.02);
   }
 
   private playFestivalChime(time: number): void {
@@ -576,6 +706,8 @@ export class MusicSequencer {
       cavernDroneGain: this.targetDroneGain,
       musicFilterCutoffHz: this.targetFilterCutoffHz,
       stepsPlayed: this.stepsPlayed,
+      bonfireStemActive: this.bonfireStemActive,
+      bonfireStepsPlayed: this.bonfireStepsPlayed,
     };
   }
 

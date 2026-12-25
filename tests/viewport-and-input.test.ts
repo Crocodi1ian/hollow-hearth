@@ -3,6 +3,7 @@ import {
   applyRadialDeadzone,
   GAMEPAD_DEADZONE,
   InputManager,
+  isInteractiveControl,
   TOUCH_HYSTERESIS_MS,
   type GamepadLike,
   type ResizeObserverCtorLike,
@@ -13,16 +14,28 @@ import {
   LEGACY_QUALITY_PREF_KEY_V2,
   LEGACY_TRACKPAD_PREF_KEY_V2,
   LEGACY_UI_SCALE_PREF_KEY_V2,
+  loadUserMinimapPref,
   loadUserPrefsFromSyncStore,
   PREFS_KEY_V3,
   PREFS_KEY_V4,
+  PREFS_KEY_V5,
+  saveUserMinimapPref,
   saveUserPrefsToSyncStore,
   type SyncKeyValueStore,
 } from '../src/platform/storage.ts';
-import type { CameraOrbitDelta, InputAction, InputCallbacks } from '../src/platform/types.ts';
+import type {
+  ActiveInputModality,
+  CameraOrbitDelta,
+  InputAction,
+  InputCallbacks,
+  ViewportMetrics,
+  ViewportSegmentRect,
+} from '../src/platform/types.ts';
 import {
+  AdaptiveViewportObserver,
   classifyViewport,
   computeHudInsetX,
+  computeViewportProfileFromMetrics,
   detectDefaultRenderQuality,
   legacyTierToRenderQuality,
   MAX_CANVAS_EDGE,
@@ -33,6 +46,9 @@ import {
   TV_4K_HUD_SAFE_WIDTH,
   ULTRAWIDE_HUD_SAFE_WIDTH,
   ViewportManager,
+  type MediaQueryListLike,
+  type ViewportResizeObserverCtorLike,
+  type ViewportWindowLike,
 } from '../src/platform/viewport.ts';
 import { WebPlatformAdapter } from '../src/platform/webAdapter.ts';
 
@@ -326,7 +342,10 @@ describe('Multi-OLED 6-Tier Viewport Classifier, RenderQualityPresets & Storage'
       1.6,
     );
     expect(classifyViewport({ cssWidth: 412, cssHeight: 915, uiScalePref: '160' }).uiScale).toBe(
-      1.0,
+      1.6,
+    );
+    expect(classifyViewport({ cssWidth: 412, cssHeight: 915, uiScalePct: 140 }).uiScale).toBe(
+      1.4,
     );
     expect(readSafeAreaInsets(null)).toEqual({ top: 0, right: 0, bottom: 0, left: 0 });
   });
@@ -385,19 +404,56 @@ describe('Multi-OLED 6-Tier Viewport Classifier, RenderQualityPresets & Storage'
     expect(fromV3.hudOpacity).toBe('minimal');
     expect(fromV3.audio.musicVolume).toBe(0.5);
 
-    // 4. Saving v4 prefs persists renderQuality cleanly & takes precedence over v3/v2
+    // 4. Saving v5 prefs persists AccessibilityPrefs, performanceMode & userMinimapPref cleanly
     migrated.uiScalePref = '160';
     migrated.renderQuality = 'ultra';
+    migrated.performanceMode = 'quality';
+    migrated.a11y.fontMode = 'hyperlegible';
+    migrated.a11y.uiScalePct = 145;
+    migrated.a11y.colorVisionMode = 'okabe-ito';
+    migrated.a11y.reduceFlashes = true;
+    migrated.a11y.soundCaptions = 'all';
+    migrated.a11y.spatialSoundRadar = true;
+    migrated.a11y.dockAlignment = 'right';
+    migrated.a11y.pauseOnDrawer = true;
+    migrated.userMinimapPref = false;
     saveUserPrefsToSyncStore(store, migrated);
-    expect(store.getItem(PREFS_KEY_V4)).not.toBeNull();
+    expect(store.getItem(PREFS_KEY_V5)).not.toBeNull();
     const reloaded = loadUserPrefsFromSyncStore(store);
     expect(reloaded.uiScalePref).toBe('160');
     expect(reloaded.renderQuality).toBe('ultra');
+    expect(reloaded.performanceMode).toBe('quality');
+    expect(reloaded.a11y.fontMode).toBe('hyperlegible');
+    expect(reloaded.a11y.uiScalePct).toBe(145);
+    expect(reloaded.a11y.colorVisionMode).toBe('okabe-ito');
+    expect(reloaded.a11y.reduceFlashes).toBe(true);
+    expect(reloaded.a11y.soundCaptions).toBe('all');
+    expect(reloaded.a11y.spatialSoundRadar).toBe(true);
+    expect(reloaded.a11y.dockAlignment).toBe('right');
+    expect(reloaded.a11y.pauseOnDrawer).toBe(true);
+    expect(reloaded.userMinimapPref).toBe(false);
+    expect(loadUserMinimapPref(store)).toBe(false);
+    saveUserMinimapPref(store, true);
+    expect(loadUserMinimapPref(store)).toBe(true);
+
+    // Migrating V4 renderQuality -> V5 performanceMode losslessly
+    const v4OnlyStore = createMemorySyncStore();
+    v4OnlyStore.setItem(
+      PREFS_KEY_V4,
+      JSON.stringify({ renderQuality: 'battery', uiScalePref: '130', reducedMotion: true }),
+    );
+    const fromV4Battery = loadUserPrefsFromSyncStore(v4OnlyStore);
+    expect(fromV4Battery.performanceMode).toBe('performance');
+    expect(fromV4Battery.a11y.uiScalePct).toBe(130);
+    expect(fromV4Battery.a11y.reducedMotion).toBe(true);
+    expect(fromV4Battery.a11y.screenShake).toBe(false);
 
     // Invalid renderQuality in stored JSON falls back safely
+    store.removeItem(PREFS_KEY_V5);
     store.setItem(PREFS_KEY_V4, JSON.stringify({ renderQuality: 'bogus_tier', uiScalePref: '100' }));
     const sanitized = loadUserPrefsFromSyncStore(store, 'desktop-rich', false, 'balanced');
     expect(sanitized.renderQuality).toBe('balanced');
+    expect(sanitized.performanceMode).toBe('auto');
 
     // WebPlatformAdapter works seamlessly in headless Node (sanitized bogus value falls back to host default)
     const adapter = new WebPlatformAdapter(store);
@@ -781,6 +837,382 @@ describe('Rev 4.0 InputManager: Zero Reflows, 3D Orbit, Layer Toggle, Hotkey Fix
       'reset_camera',
       'ring_dusk',
     ]);
+
+    mgr.dispose();
+  });
+});
+
+// ─── Rev 5.0 AdaptiveViewportObserver, Foldable Segments & A11Y-1/A11Y-2 Tests
+describe('Rev 5.0 Continuous AdaptiveViewportObserver, Foldables, Modality & WCAG A11Y-1/A11Y-2 Input Guards', () => {
+  function createMockMediaEnv() {
+    const queries = new Map<
+      string,
+      { matches: boolean; listeners: Set<() => void>; mql: MediaQueryListLike }
+    >();
+
+    const getOrCreate = (query: string) => {
+      let entry = queries.get(query);
+      if (!entry) {
+        const listeners = new Set<() => void>();
+        const state = {
+          matches: query === '(hover: hover)',
+          listeners,
+          mql: {
+            get matches() {
+              return state.matches;
+            },
+            addEventListener(_type: 'change', fn: () => void) {
+              listeners.add(fn);
+            },
+            removeEventListener(_type: 'change', fn: () => void) {
+              listeners.delete(fn);
+            },
+          } as MediaQueryListLike,
+        };
+        entry = state;
+        queries.set(query, entry);
+      }
+      return entry;
+    };
+
+    const setMatch = (query: string, matches: boolean) => {
+      const entry = getOrCreate(query);
+      entry.matches = matches;
+      for (const fn of Array.from(entry.listeners)) fn();
+    };
+
+    return {
+      matchMedia: (q: string) => getOrCreate(q).mql,
+      setMatch,
+    };
+  }
+
+  it('tracks live ResizeObserver morphing, visualViewport keyboard shrink, foldable book/tabletop segments & reactive prefersReducedMotion', () => {
+    const media = createMockMediaEnv();
+    const winListeners = new Map<string, Set<() => void>>();
+    const vvListeners = new Map<string, Set<() => void>>();
+
+    let innerWidth = 1440;
+    let innerHeight = 900;
+    let dpr = 2;
+    let vvWidth = 1440;
+    let vvHeight = 900;
+    let segments: ViewportSegmentRect[] = [{ left: 0, top: 0, width: 1440, height: 900 }];
+    let clockMs = 1000;
+
+    const mockWin: ViewportWindowLike = {
+      get innerWidth() {
+        return innerWidth;
+      },
+      get innerHeight() {
+        return innerHeight;
+      },
+      get devicePixelRatio() {
+        return dpr;
+      },
+      visualViewport: {
+        get width() {
+          return vvWidth;
+        },
+        get height() {
+          return vvHeight;
+        },
+        get scale() {
+          return 1;
+        },
+        addEventListener(type, fn) {
+          let set = vvListeners.get(type);
+          if (!set) {
+            set = new Set();
+            vvListeners.set(type, set);
+          }
+          set.add(fn);
+        },
+        removeEventListener(type, fn) {
+          vvListeners.get(type)?.delete(fn);
+        },
+      },
+      viewport: {
+        get segments() {
+          return segments;
+        },
+      },
+      matchMedia: media.matchMedia,
+      addEventListener(type, fn) {
+        let set = winListeners.get(type);
+        if (!set) {
+          set = new Set();
+          winListeners.set(type, set);
+        }
+        set.add(fn);
+      },
+      removeEventListener(type, fn) {
+        winListeners.get(type)?.delete(fn);
+      },
+    };
+
+    const emitWin = (type: string) => {
+      for (const fn of Array.from(winListeners.get(type) ?? [])) fn();
+    };
+    const emitVV = (type: string) => {
+      for (const fn of Array.from(vvListeners.get(type) ?? [])) fn();
+    };
+
+    const roHolder: {
+      cb:
+        | ((
+            entries: ReadonlyArray<{ readonly contentRect?: { width: number; height: number } }>,
+          ) => void)
+        | null;
+    } = { cb: null };
+    const MockRO: ViewportResizeObserverCtorLike = class {
+      constructor(
+        cb: (
+          entries: ReadonlyArray<{ readonly contentRect?: { width: number; height: number } }>,
+        ) => void,
+      ) {
+        roHolder.cb = cb;
+      }
+      observe(): void {}
+      disconnect(): void {}
+    };
+
+    const seen: ViewportMetrics[] = [];
+    const fakeEl = {} as Element;
+    const observer = new AdaptiveViewportObserver({
+      targetEl: fakeEl,
+      win: mockWin,
+      resizeObserverCtor: MockRO,
+      readSafeArea: () => ({ top: 44, right: 0, bottom: 24, left: 0 }),
+      now: () => clockMs,
+    });
+    const unsub = observer.subscribe((m) => seen.push(m));
+
+    // Initial desktop metrics
+    expect(observer.getMetrics().inlineSize).toBe(1440);
+    expect(observer.getMetrics().blockSize).toBe(900);
+    expect(observer.getMetrics().foldPosture).toBe('flat');
+    expect(observer.getMetrics().hingeRect).toBeNull();
+    expect(observer.getMetrics().canHover).toBe(true);
+    expect(observer.getMetrics().prefersReducedMotion).toBe(false);
+    expect(observer.getMetrics().safeArea).toEqual({ top: 44, right: 0, bottom: 24, left: 0 });
+
+    // 1. Live ResizeObserver morph -> Pixel 11 Pro Portrait (412x915)
+    innerWidth = 412;
+    innerHeight = 915;
+    vvWidth = 412;
+    vvHeight = 915;
+    dpr = 2.625;
+    segments = [{ left: 0, top: 0, width: 412, height: 915 }];
+    roHolder.cb?.([{ contentRect: { width: 412, height: 915 } }]);
+    expect(observer.getMetrics().inlineSize).toBe(412);
+    expect(observer.getMetrics().blockSize).toBe(915);
+    expect(observer.getMetrics().aspectRatio).toBeCloseTo(412 / 915, 4);
+
+    // 2. Android soft keyboard opens -> visualViewport shrinks blockSize smoothly!
+    vvHeight = 520;
+    emitVV('resize');
+    expect(observer.getMetrics().blockSize).toBe(520);
+
+    // 3. Foldable unfolded into BOOK posture (2 horizontal segments with 24px hinge crease!)
+    innerWidth = 884;
+    innerHeight = 1104;
+    vvWidth = 884;
+    vvHeight = 1104;
+    segments = [
+      { left: 0, top: 0, width: 430, height: 1104 },
+      { left: 454, top: 0, width: 430, height: 1104 },
+    ];
+    emitWin('resize');
+    expect(observer.getMetrics().foldPosture).toBe('book');
+    expect(observer.getMetrics().segments).toHaveLength(2);
+    expect(observer.getMetrics().hingeRect).toEqual({
+      left: 430,
+      top: 0,
+      width: 24,
+      height: 1104,
+    });
+
+    // 4. Foldable bent into TABLETOP posture (2 vertical segments with 16px horizontal hinge!)
+    innerWidth = 1104;
+    innerHeight = 884;
+    vvWidth = 1104;
+    vvHeight = 884;
+    segments = [
+      { left: 0, top: 0, width: 1104, height: 434 },
+      { left: 0, top: 450, width: 1104, height: 434 },
+    ];
+    emitWin('orientationchange');
+    expect(observer.getMetrics().foldPosture).toBe('tabletop');
+    expect(observer.getMetrics().hingeRect).toEqual({
+      left: 0,
+      top: 434,
+      width: 1104,
+      height: 16,
+    });
+
+    // 5. Reactive OS prefers-reduced-motion & prefers-contrast flip live mid-session!
+    media.setMatch('(prefers-reduced-motion: reduce)', true);
+    expect(observer.getMetrics().prefersReducedMotion).toBe(true);
+    media.setMatch('(prefers-contrast: more)', true);
+    expect(observer.getMetrics().prefersHighContrast).toBe(true);
+    media.setMatch('(pointer: coarse)', true);
+    expect(observer.getMetrics().pointerCoarse).toBe(true);
+    expect(observer.getMetrics().anyPointerCoarse).toBe(true);
+
+    // 6. Live setActiveInput modality tracking with 700ms touch hysteresis
+    observer.setActiveInput('touch');
+    expect(observer.getMetrics().activeInput).toBe('touch');
+    clockMs += 300;
+    observer.setActiveInput('mouse');
+    expect(observer.getMetrics().activeInput).toBe('touch'); // held by hysteresis
+    clockMs += 500;
+    observer.setActiveInput('mouse');
+    expect(observer.getMetrics().activeInput).toBe('mouse');
+    observer.setActiveInput('keyboard');
+    expect(observer.getMetrics().activeInput).toBe('keyboard');
+    observer.setActiveInput('gamepad');
+    expect(observer.getMetrics().activeInput).toBe('gamepad');
+
+    // 7. Derived transitional profile carries live metrics & allows continuous 85..160% scale on any screen!
+    const derived = computeViewportProfileFromMetrics(observer.getMetrics(), { uiScalePct: 145 });
+    expect(derived.uiScale).toBeCloseTo(1.45, 3);
+    expect(derived.metrics).toBe(observer.getMetrics());
+    expect(seen.length).toBeGreaterThanOrEqual(8);
+
+    unsub();
+    observer.dispose();
+
+    // 8. WebPlatformAdapter exposes getViewportMetrics() + onViewportMetricsChange() & live reducedMotion sync!
+    const syncStore = createMemorySyncStore();
+    media.setMatch('(prefers-reduced-motion: reduce)', false);
+    const adapter = new WebPlatformAdapter(syncStore, { win: mockWin });
+    const receivedMetrics: ViewportMetrics[] = [];
+    const unsubAdapter = adapter.onViewportMetricsChange((m) => receivedMetrics.push(m));
+    expect(adapter.getViewportMetrics().prefersReducedMotion).toBe(false);
+    expect(adapter.loadPrefs().a11y.reducedMotion).toBe(false);
+
+    media.setMatch('(prefers-reduced-motion: reduce)', true);
+    expect(adapter.getViewportMetrics().prefersReducedMotion).toBe(true);
+    expect(adapter.loadPrefs().a11y.reducedMotion).toBe(true);
+    expect(receivedMetrics.length).toBeGreaterThanOrEqual(1);
+
+    unsubAdapter();
+    adapter.dispose();
+  });
+
+  it('FIXES A11Y-1 & A11Y-2: Space and Enter on focused interactive controls NEVER pause sim or click 3D canvas, while Escape closes overlays', () => {
+    const stage = new MockEventTarget();
+    const globalWin = new MockEventTarget();
+    const rec = createRecordingCallbacks();
+    const modalities: ActiveInputModality[] = [];
+    rec.callbacks.onInputModalityChange = (m) => modalities.push(m);
+
+    const observerSetCalls: ActiveInputModality[] = [];
+    const mgr = new InputManager(stage as unknown as HTMLElement, rec.callbacks, {
+      globalTarget: globalWin,
+      viewportObserver: {
+        setActiveInput(m) {
+          observerSetCalls.push(m);
+        },
+      },
+    });
+
+    const interactiveTargets = [
+      { tagName: 'BUTTON' },
+      { tagName: 'SPAN', parentElement: { tagName: 'BUTTON' } },
+      { tagName: 'A', href: '#guide' },
+      { tagName: 'INPUT' },
+      { tagName: 'SELECT' },
+      { tagName: 'TEXTAREA' },
+      { tagName: 'SUMMARY' },
+      { tagName: 'DIV', role: 'button' },
+      { tagName: 'DIV', role: 'tab' },
+      { tagName: 'DIV', role: 'menuitem' },
+      { tagName: 'DIV', role: 'switch' },
+      { tagName: 'DIV', role: 'slider' },
+      { tagName: 'DIV', getAttribute: (k: string) => (k === 'contenteditable' ? 'true' : null) },
+      {
+        tagName: 'DIV',
+        tabIndex: 0,
+        parentElement: { tagName: 'DIV', role: 'dialog' },
+      },
+    ];
+
+    for (const target of interactiveTargets) {
+      expect(isInteractiveControl(target as unknown as EventTarget)).toBe(true);
+
+      const spacePrevent = vi.fn();
+      globalWin.emit('keydown', {
+        key: ' ',
+        code: 'Space',
+        target,
+        preventDefault: spacePrevent,
+      });
+      globalWin.emit('keyup', {
+        key: ' ',
+        code: 'Space',
+        target,
+      });
+      expect(spacePrevent).not.toHaveBeenCalled();
+
+      const enterPrevent = vi.fn();
+      globalWin.emit('keydown', {
+        key: 'Enter',
+        code: 'Enter',
+        target,
+        preventDefault: enterPrevent,
+      });
+      expect(enterPrevent).not.toHaveBeenCalled();
+    }
+
+    // Zero toggle_pause, primary_act, or reticle_act actions fired on ANY interactive control!
+    expect(rec.actions).toEqual([]);
+
+    // Escape ALWAYS cleanly fires 'cancel' even when focused on a button, select, input, or dialog!
+    globalWin.emit('keydown', { key: 'Escape', code: 'Escape', target: { tagName: 'BUTTON' } });
+    globalWin.emit('keydown', { key: 'Escape', code: 'Escape', target: { tagName: 'SELECT' } });
+    globalWin.emit('keydown', {
+      key: 'Escape',
+      code: 'Escape',
+      target: { tagName: 'DIV', tabIndex: 0, parentElement: { tagName: 'DIV', role: 'dialog' } },
+    });
+    expect(rec.actions).toEqual(['cancel', 'cancel', 'cancel']);
+
+    // When canvas/stage or body owns focus, Space pauses & Enter acts cleanly!
+    const canvasTarget = { tagName: 'CANVAS' };
+    expect(isInteractiveControl(canvasTarget as unknown as EventTarget)).toBe(false);
+    globalWin.emit('keydown', { key: ' ', code: 'Space', target: canvasTarget });
+    globalWin.emit('keyup', { key: ' ', code: 'Space', target: canvasTarget });
+    globalWin.emit('keydown', { key: 'Enter', code: 'Enter', target: canvasTarget });
+
+    // Keyboard 3D World Reticle: Alt+W enters reticle mode, arrows/WASD step tiles, Enter fires reticle_act, Escape exits!
+    globalWin.emit('keydown', { key: 'w', code: 'KeyW', altKey: true, target: canvasTarget });
+    expect(mgr.isReticleActive()).toBe(true);
+    globalWin.emit('keydown', { key: 'ArrowUp', code: 'ArrowUp', target: canvasTarget });
+    globalWin.emit('keydown', { key: 'd', code: 'KeyD', target: canvasTarget });
+    globalWin.emit('keydown', { key: 'Enter', code: 'Enter', target: canvasTarget });
+    // Even while reticle is active, focusing a HUD button + Enter MUST NOT fire reticle_act!
+    globalWin.emit('keydown', { key: 'Enter', code: 'Enter', target: { tagName: 'BUTTON' } });
+    globalWin.emit('keydown', { key: 'Escape', code: 'Escape', target: canvasTarget });
+    expect(mgr.isReticleActive()).toBe(false);
+
+    expect(rec.actions).toEqual([
+      'cancel',
+      'cancel',
+      'cancel',
+      'toggle_pause',
+      'primary_act',
+      'toggle_reticle',
+      'reticle_up',
+      'reticle_right',
+      'reticle_act',
+      'cancel',
+    ]);
+
+    // Modality notifications reached both onInputModalityChange and AdaptiveViewportObserver!
+    expect(modalities).toContain('keyboard');
+    expect(observerSetCalls).toContain('keyboard');
 
     mgr.dispose();
   });

@@ -1,5 +1,10 @@
 import * as THREE from 'three';
-import type { BuildingId, CropId, ShrineId } from '../../core/types.ts';
+import type {
+  BuildingId,
+  CropId,
+  ShrineId,
+  WildlifeOfferingResourceId,
+} from '../../core/types.ts';
 import { GeometryBuilder, STORY_COLORS } from './geometryKit.ts';
 
 /**
@@ -71,7 +76,7 @@ function addLantern(
 }
 
 /**
- * Builds unmistakable storybook 3D BufferGeometry for ALL 28 BuildingIds across upgrade levels.
+ * Builds unmistakable storybook 3D BufferGeometry for ALL 33 BuildingIds across upgrade levels.
  * Base rests at y = 0, centered horizontally around (0, 0).
  */
 export function buildBuildingGeometry(defId: BuildingId, level = 1): THREE.BufferGeometry {
@@ -859,6 +864,316 @@ export function buildBuildingGeometry(defId: BuildingId, level = 1): THREE.Buffe
           sway: 0.12,
         });
       }
+      break;
+    }
+
+    // ── REV 5.0 LIVING-WORLD SANDBOX PROP KITS (5 -> 33 TOTAL STRUCTURES!) ──
+
+    case 'hearth_bonfire': {
+      // 2x2 Circular Mossy River-Stone Hearth Ring + Stacked Autumn Timber Logs + Blazing HDR Amber-Gold Fire Core!
+      // Packed warm earth hearth pad
+      b.addCylinder(0, 0.04, 0, 0.88, 0.94, 0.08, 12, STORY_COLORS.soilDry);
+      // Glowing charcoal & ash bed (HDR > 1.6!)
+      b.addCylinder(0, 0.08, 0, 0.56, 0.6, 0.08, 10, STORY_COLORS.emberOrange, {
+        emissive: 1.75,
+      });
+      // Circular ring of 10 beveled mossy river stones
+      for (let i = 0; i < 10; i++) {
+        const a = (i / 10) * Math.PI * 2;
+        const rx = Math.cos(a) * 0.68;
+        const rz = Math.sin(a) * 0.68;
+        const col = i % 3 === 0 ? STORY_COLORS.mossStone : i % 2 === 0 ? STORY_COLORS.stoneLight : STORY_COLORS.stoneMid;
+        b.addRoundedBox(rx, 0.17, rz, 0.34, 0.24 + (i % 2) * 0.05, 0.28, 0.075, col, {
+          rotY: -a + 0.15,
+          crestColor: i % 3 === 0 ? STORY_COLORS.mossBright : STORY_COLORS.stoneLight,
+        });
+        if (i % 3 === 1) {
+          b.addSphere(rx * 1.04, 0.29, rz * 1.04, 0.11, 0.055, 0.1, 6, 4, STORY_COLORS.mossBright);
+        }
+      }
+      // 6 criss-crossed autumn timber logs stacked cleanly into a campfire pyramid
+      for (let i = 0; i < 6; i++) {
+        const a = (i / 6) * Math.PI * 2 + 0.25;
+        const lx = Math.cos(a) * 0.22;
+        const lz = Math.sin(a) * 0.22;
+        b.addCylinder(
+          lx,
+          0.32,
+          lz,
+          0.075,
+          0.095,
+          0.74,
+          6,
+          i % 2 === 0 ? STORY_COLORS.timberWarm : STORY_COLORS.timberMid,
+          {
+            rotY: -a,
+            rotZ: 0.68,
+          },
+        );
+      }
+      // Blazing HDR Amber-Gold Fire Core (emissive 2.1..2.85 for crisp selective Kawase Bloom!)
+      b.addCone(0, 0.68, 0, 0.3, 0.92, 7, STORY_COLORS.fireCoreGold, {
+        emissive: 2.85,
+        sway: 0.14,
+      });
+      b.addCone(0.11, 0.56, 0.08, 0.22, 0.66, 6, STORY_COLORS.hearthAmber, {
+        emissive: 2.4,
+        rotZ: -0.14,
+        sway: 0.2,
+      });
+      b.addCone(-0.12, 0.54, -0.07, 0.2, 0.62, 6, STORY_COLORS.pumpkinBright, {
+        emissive: 2.25,
+        rotZ: 0.16,
+        sway: 0.2,
+      });
+      b.addCone(0.04, 0.48, -0.13, 0.18, 0.54, 5, STORY_COLORS.emberOrange, {
+        emissive: 2.0,
+        rotX: -0.15,
+        sway: 0.22,
+      });
+      // Cozy rustic fireside log benches tucked neatly around the perimeter
+      b.addCylinder(0, 0.16, 0.94, 0.13, 0.14, 0.82, 7, STORY_COLORS.timberLight, {
+        rotZ: Math.PI * 0.5,
+      });
+      b.addCylinder(-0.92, 0.15, 0.06, 0.12, 0.13, 0.72, 7, STORY_COLORS.timberWarm, {
+        rotX: Math.PI * 0.5,
+        rotY: 0.14,
+      });
+      break;
+    }
+
+    case 'wind_chime_post': {
+      // 1x1 Curved Timber Post + Mossy Stone Base + Suspension Crown (animated swaying golden-brass chimes attach at (0.24, 1.54, 0)!)
+      b.addRoundedBox(0, 0.1, 0, 0.44, 0.2, 0.44, 0.06, STORY_COLORS.stoneMid, {
+        crestColor: STORY_COLORS.mossBright,
+      });
+      b.addSphere(-0.12, 0.2, 0.12, 0.12, 0.06, 0.11, 6, 4, STORY_COLORS.mossBright);
+      // Gracefully curved timber shepherd's-crook post (built from gently bent segments)
+      b.addCylinder(-0.12, 0.54, 0, 0.075, 0.095, 0.78, 7, STORY_COLORS.timberMid, {
+        rotZ: -0.06,
+      });
+      b.addCylinder(-0.07, 1.18, 0, 0.065, 0.078, 0.62, 7, STORY_COLORS.timberWarm, {
+        rotZ: -0.22,
+      });
+      b.addCylinder(0.08, 1.56, 0, 0.055, 0.065, 0.44, 7, STORY_COLORS.timberLight, {
+        rotZ: -0.95,
+      });
+      // Brass collar bands & carved wooden chime crown at (0.24, 1.58, 0)
+      b.addCylinder(-0.1, 0.88, 0, 0.088, 0.088, 0.07, 7, STORY_COLORS.brassGold);
+      b.addCylinder(0.24, 1.58, 0, 0.14, 0.16, 0.06, 8, STORY_COLORS.timberDark);
+      b.addSphere(0.24, 1.66, 0, 0.065, 0.065, 0.065, 6, 5, STORY_COLORS.hearthAmber, {
+        emissive: 1.9,
+      });
+      // Decorative fluttering autumn leaf ribbons tied near the crook
+      b.addBlade(-0.06, 1.38, 0.05, 0.08, 0.2, 0.08, 0.4, STORY_COLORS.mapleCrimson, STORY_COLORS.mapleGold, 0.48);
+      b.addBlade(-0.08, 1.32, -0.05, 0.07, 0.18, 0.07, 2.3, STORY_COLORS.mapleOrange, STORY_COLORS.mapleGold, 0.46);
+      break;
+    }
+
+    case 'autumn_birdhouse': {
+      // 1x1 Carved Miniature Gabled Timber Birdhouse on Leafy Mossy Post + Perch + Perched Songbird/Crow Silhouette!
+      b.addRoundedBox(0, 0.09, 0, 0.42, 0.18, 0.42, 0.06, STORY_COLORS.stoneMid, {
+        crestColor: STORY_COLORS.mossStone,
+      });
+      // Leafy mossy timber post
+      b.addCylinder(0, 0.64, 0, 0.07, 0.09, 1.06, 7, STORY_COLORS.timberMid);
+      // Clinging moss tufts & colorful autumn ivy leaves climbing the post
+      b.addSphere(-0.09, 0.34, 0.05, 0.1, 0.08, 0.09, 6, 4, STORY_COLORS.mossBright, { sway: 0.08 });
+      b.addSphere(0.08, 0.62, -0.04, 0.09, 0.08, 0.09, 6, 4, STORY_COLORS.mossBright, { sway: 0.12 });
+      b.addSphere(0.07, 0.88, 0.07, 0.095, 0.07, 0.09, 6, 4, STORY_COLORS.mapleOrange, { sway: 0.16 });
+      b.addSphere(-0.08, 0.96, -0.05, 0.085, 0.07, 0.085, 6, 4, STORY_COLORS.mapleGold, { sway: 0.18 });
+      // Support bracket & beveled miniature birdhouse body
+      b.addRoundedBox(0, 1.16, 0, 0.46, 0.07, 0.46, 0.025, STORY_COLORS.timberDark);
+      b.addRoundedBox(0, 1.4, 0, 0.38, 0.42, 0.4, 0.035, STORY_COLORS.timberWarm, {
+        crestColor: STORY_COLORS.timberLight,
+      });
+      // Steep storybook plum-cedar gabled roof + ridge beam
+      b.addGableRoof(0, 1.76, 0, 0.56, 0.34, 0.54, STORY_COLORS.roofCrimson, {
+        crestColor: STORY_COLORS.roofAmber,
+      });
+      b.addBox(0, 1.93, 0, 0.055, 0.05, 0.56, STORY_COLORS.timberDark);
+      // Carved cream entrance rim + cozy dark interior nest hole + tiny wooden perch peg!
+      b.addCylinder(0, 1.44, 0.205, 0.085, 0.085, 0.03, 8, STORY_COLORS.plasterCream, {
+        rotX: Math.PI * 0.5,
+      });
+      b.addCylinder(0, 1.44, 0.218, 0.06, 0.06, 0.02, 8, 0x16101e, {
+        rotX: Math.PI * 0.5,
+        aoStrength: 0,
+      });
+      b.addCylinder(0, 1.29, 0.28, 0.022, 0.024, 0.18, 5, STORY_COLORS.timberLight, {
+        rotX: Math.PI * 0.5,
+      });
+      // Tiny glowing hearth charm tucked under front eaves
+      b.addSphere(0, 1.62, 0.25, 0.04, 0.04, 0.04, 5, 4, STORY_COLORS.hearthCore, { emissive: 1.9 });
+      // Charming perched songbird / miniature crow silhouette resting cleanly on roof ridge & perch!
+      b.addSphere(0.11, 2.02, 0.1, 0.07, 0.065, 0.11, 6, 5, STORY_COLORS.songbirdBlue);
+      b.addSphere(0.11, 2.08, 0.19, 0.052, 0.052, 0.055, 6, 4, STORY_COLORS.songbirdBlue);
+      b.addCone(0.11, 2.08, 0.26, 0.02, 0.065, 4, STORY_COLORS.brassGold, { rotX: Math.PI * 0.5 });
+      b.addBox(0.11, 2.02, -0.04, 0.05, 0.022, 0.11, STORY_COLORS.crowBlack, { rotX: 0.32 });
+      break;
+    }
+
+    case 'wishing_lantern_arch': {
+      // 2x1 Sculpted Arched Storybook Timber Gate with Twin Glowing Hanging Paper Lanterns!
+      // Twin beveled stone foundation plinths (centered on left/right so middle path is clear!)
+      for (const sx of [-0.78, 0.78]) {
+        b.addRoundedBox(sx, 0.14, 0, 0.38, 0.28, 0.42, 0.055, STORY_COLORS.stoneMid, {
+          crestColor: STORY_COLORS.stoneLight,
+        });
+        // Stout upright timber gate pillar + decorative stone/brass band
+        b.addRoundedBox(sx, 1.0, 0, 0.19, 1.54, 0.2, 0.03, STORY_COLORS.timberMid);
+        b.addBox(sx, 1.62, 0, 0.23, 0.08, 0.24, STORY_COLORS.brassGold);
+        // Diagonal timber knee-brace supporting the arch
+        b.addBox(sx * 0.78, 1.52, 0, 0.34, 0.09, 0.12, STORY_COLORS.timberDark, {
+          rotZ: sx < 0 ? 0.68 : -0.68,
+        });
+      }
+      // Graceful curved segmented timber arch spanning between pillars
+      b.addArch(0, 1.24, 0, 0.78, 0.14, 0.2, 8, STORY_COLORS.timberWarm);
+      // Upper carved storybook lintel & curved gate canopy roof
+      b.addRoundedBox(0, 1.94, 0, 2.06, 0.13, 0.32, 0.03, STORY_COLORS.timberDark);
+      b.addGableRoof(0, 2.18, 0, 0.56, 0.38, 2.18, STORY_COLORS.roofPlumMid, {
+        rotY: Math.PI * 0.5,
+        crestColor: STORY_COLORS.roofPlumLight,
+      });
+      // Ornate curled ridge beam & brass sky-lantern finials
+      b.addRoundedBox(0, 2.38, 0, 2.24, 0.08, 0.1, 0.025, STORY_COLORS.brassGold);
+      b.addSphere(-1.12, 2.44, 0, 0.075, 0.075, 0.075, 6, 5, STORY_COLORS.hearthCore, { emissive: 2.1 });
+      b.addSphere(1.12, 2.44, 0, 0.075, 0.075, 0.075, 6, 5, STORY_COLORS.hearthCore, { emissive: 2.1 });
+      // Twin glowing hanging paper lanterns emitting soft golden HDR light (with gentle breeze sway!)
+      for (const lx of [-0.54, 0.54]) {
+        b.addCylinder(lx, 1.78, 0, 0.016, 0.016, 0.24, 4, STORY_COLORS.ironDark, { sway: 0.06 });
+        b.addCylinder(lx, 1.65, 0, 0.09, 0.11, 0.04, 8, STORY_COLORS.timberDark, { sway: 0.1 });
+        b.addSphere(lx, 1.5, 0, 0.16, 0.19, 0.16, 8, 6, STORY_COLORS.lanternPaperWarm, {
+          emissive: 2.45,
+          sway: 0.15,
+        });
+        b.addCylinder(lx, 1.33, 0, 0.1, 0.08, 0.04, 8, STORY_COLORS.timberDark, { sway: 0.16 });
+        b.addCone(lx, 1.24, 0, 0.04, 0.14, 5, STORY_COLORS.roofCrimson, {
+          rotX: Math.PI,
+          sway: 0.24,
+        });
+      }
+      break;
+    }
+
+    case 'stone_stepping_ford': {
+      // 1x1 Rounded Mossy River Stepping Stones set organically across shallow stream water!
+      // Arranged along X (-0.38..+0.38) so perpendicular stream orientation matches `timber_bridge` cleanly.
+      const stones: readonly [number, number, number, number, number, number, number, number][] = [
+        // [cx, cy, cz, sx, sy, sz, rotY, colorHex]
+        [-0.36, 0.07, -0.1, 0.3, 0.18, 0.28, 0.24, STORY_COLORS.stoneMid],
+        [-0.12, 0.09, 0.14, 0.32, 0.2, 0.3, -0.32, STORY_COLORS.stoneLight],
+        [0.14, 0.09, -0.12, 0.34, 0.2, 0.28, 0.18, STORY_COLORS.mossStone],
+        [0.37, 0.07, 0.09, 0.29, 0.18, 0.27, -0.22, STORY_COLORS.stoneMid],
+        [0.01, 0.06, -0.34, 0.22, 0.15, 0.2, 0.45, STORY_COLORS.stoneDark],
+      ];
+      for (const [cx, cy, cz, sx, sy, sz, rotY, col] of stones) {
+        b.addRoundedBox(cx, cy, cz, sx, sy, sz, 0.065, col, {
+          rotY,
+          crestColor: STORY_COLORS.stoneLight,
+        });
+      }
+      // Subtle mossy caps & smooth river pebbles nestled between stepping stones
+      b.addSphere(-0.34, 0.16, -0.16, 0.09, 0.035, 0.08, 6, 4, STORY_COLORS.mossBright);
+      b.addSphere(0.16, 0.19, -0.17, 0.11, 0.04, 0.09, 6, 4, STORY_COLORS.mossBright);
+      b.addSphere(-0.14, 0.19, 0.2, 0.08, 0.035, 0.075, 6, 4, STORY_COLORS.mossBright);
+      b.addSphere(0.32, 0.15, 0.15, 0.07, 0.03, 0.065, 5, 4, STORY_COLORS.mossStone);
+      b.addSphere(-0.24, 0.05, 0.3, 0.09, 0.055, 0.08, 5, 4, STORY_COLORS.cobbleDark);
+      b.addSphere(0.26, 0.05, -0.28, 0.08, 0.05, 0.075, 5, 4, STORY_COLORS.cobbleLight);
+      break;
+    }
+  }
+
+  return b.build();
+}
+
+/**
+ * Animated hanging golden-brass chime tubes & wooden maple-leaf wind catcher for `wind_chime_post`.
+ * Pivot sits at (0, 0, 0); tubes hang downward (-Y) so X/Z rotation sways organically with live wind!
+ */
+export function buildWindChimeClusterGeometry(): THREE.BufferGeometry {
+  const b = new GeometryBuilder();
+  // Brass suspension hub & center striker cord
+  b.addCylinder(0, -0.03, 0, 0.12, 0.12, 0.03, 8, STORY_COLORS.brassDark);
+  // 5 graduated pentatonic golden-brass chime tubes arranged around ring
+  const tubeLengths = [0.26, 0.32, 0.38, 0.34, 0.29] as const;
+  for (let i = 0; i < 5; i++) {
+    const a = (i / 5) * Math.PI * 2;
+    const tx = Math.cos(a) * 0.095;
+    const tz = Math.sin(a) * 0.095;
+    const len = tubeLengths[i];
+    b.addCylinder(tx, -0.05 - len * 0.5, tz, 0.022, 0.022, len, 6, STORY_COLORS.brassGold, {
+      crestColor: STORY_COLORS.hearthCore,
+    });
+  }
+  // Wooden striker disk + glowing crimson-gold maple wind-catcher sail underneath
+  b.addCylinder(0, -0.26, 0, 0.052, 0.052, 0.025, 7, STORY_COLORS.timberWarm);
+  b.addCylinder(0, -0.39, 0, 0.01, 0.01, 0.28, 4, STORY_COLORS.timberDark);
+  b.addRoundedBox(0, -0.56, 0, 0.12, 0.15, 0.025, 0.01, STORY_COLORS.mapleOrange, {
+    crestColor: STORY_COLORS.mapleGold,
+    emissive: 0.45,
+  });
+  return b.build();
+}
+
+/**
+ * Stylized low-poly ground offering props for active `WildlifeOffering` items
+ * (mini glowing pumpkin, berry basket, or cinder apple resting cleanly on the ground at `offering.tx, offering.ty`).
+ */
+export function buildWildlifeOfferingGeometry(
+  resourceId: WildlifeOfferingResourceId,
+): THREE.BufferGeometry {
+  const b = new GeometryBuilder();
+
+  switch (resourceId) {
+    case 'cinder_pumpkin': {
+      // Mossy wooden offering saucer + mini glowing ribbed Cinder Pumpkin!
+      b.addCylinder(0, 0.035, 0, 0.26, 0.28, 0.07, 8, STORY_COLORS.timberMid);
+      b.addSphere(0, 0.18, 0, 0.2, 0.15, 0.2, 8, 6, STORY_COLORS.pumpkinBright, {
+        emissive: 1.65,
+      });
+      b.addCone(0, 0.35, 0, 0.04, 0.1, 5, STORY_COLORS.fernGreen);
+      b.addBlade(0.12, 0.07, 0.08, 0.08, 0.14, 0.06, 0.6, STORY_COLORS.fernGreen, STORY_COLORS.mapleGold, 0.12);
+      break;
+    }
+
+    case 'wisp_berry': {
+      // Woven wicker berry basket brimming with glowing turquoise-mint Wisp Berries!
+      b.addCylinder(0, 0.12, 0, 0.23, 0.17, 0.22, 8, STORY_COLORS.burlapStraw);
+      b.addCylinder(0, 0.23, 0, 0.24, 0.23, 0.04, 8, STORY_COLORS.timberWarm);
+      b.addArch(0, 0.22, 0, 0.21, 0.032, 0.035, 6, STORY_COLORS.timberWarm);
+      const berries: readonly [number, number, number][] = [
+        [0, 0.26, 0],
+        [-0.09, 0.24, 0.07],
+        [0.09, 0.25, 0.06],
+        [-0.06, 0.24, -0.09],
+        [0.08, 0.24, -0.07],
+        [0, 0.31, 0.02],
+      ];
+      for (const [bx, by, bz] of berries) {
+        b.addSphere(bx, by, bz, 0.058, 0.058, 0.058, 6, 4, STORY_COLORS.wispBerry, {
+          emissive: 2.0,
+        });
+      }
+      break;
+    }
+
+    case 'cinder_apple': {
+      // Beveled oak offering tray holding 3 gleaming scarlet Cinder Apples + autumn leaf garnish!
+      b.addRoundedBox(0, 0.04, 0, 0.44, 0.08, 0.38, 0.025, STORY_COLORS.timberLight);
+      const apples: readonly [number, number, number][] = [
+        [-0.09, 0.16, 0.05],
+        [0.1, 0.16, 0.04],
+        [0, 0.17, -0.09],
+      ];
+      for (const [ax, ay, az] of apples) {
+        b.addSphere(ax, ay, az, 0.095, 0.088, 0.095, 7, 5, STORY_COLORS.appleScarlet, {
+          emissive: 1.5,
+        });
+        b.addCylinder(ax, ay + 0.095, az, 0.012, 0.014, 0.05, 4, STORY_COLORS.timberDark);
+      }
+      b.addBlade(0.14, 0.08, -0.08, 0.08, 0.14, 0.05, 2.2, STORY_COLORS.mapleOrange, STORY_COLORS.mapleGold, 0.1);
       break;
     }
   }

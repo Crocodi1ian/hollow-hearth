@@ -6,15 +6,19 @@ import type {
   HudActionCallbacks,
   IHudShell,
   UserPrefs,
+  ViewportMetrics,
   ViewportProfile,
 } from '../platform/types.ts';
 import type { UiViewModel } from '../sim/types.ts';
+import { AriaLiveAnnouncer } from './components/AriaLiveAnnouncer.tsx';
 import { HudRoot } from './components/HudRoot.tsx';
 import { navigateSpatialFocus, resolveActiveFocusScope } from './focusNav.ts';
-import { UiSignalStore } from './store.ts';
+import { extractViewportMetrics, UiSignalStore } from './store.ts';
 
 export * from './store.ts';
 export * from './focusNav.ts';
+export { useFloatingPopover } from './hooks/useFloatingPopover.ts';
+export { useFocusTrap } from './hooks/useFocusTrap.ts';
 export { HudRoot } from './components/HudRoot.tsx';
 export { TopBar } from './components/TopBar.tsx';
 export { WeatherDial } from './components/WeatherDial.tsx';
@@ -23,13 +27,18 @@ export { SideDrawer } from './components/SideDrawer.tsx';
 export { TownPanel } from './components/TownPanel.tsx';
 export { PetsPanel } from './components/PetsPanel.tsx';
 export { CabinPanel } from './components/CabinPanel.tsx';
+export { SandboxPanel } from './components/SandboxPanel.tsx';
 export { InspectorPanel } from './components/InspectorPanel.tsx';
 export { FieldGuidePanel } from './components/FieldGuidePanel.tsx';
 export { SettingsPanel } from './components/SettingsPanel.tsx';
 export { TitleOverlay } from './components/TitleOverlay.tsx';
 export { NewIslandStudio } from './components/NewIslandStudio.tsx';
+export { SoundCaptionsOverlay } from './components/SoundCaptionsOverlay.tsx';
+export { PwaUpdateBanner } from './components/PwaUpdateBanner.tsx';
+export { AriaLiveAnnouncer };
 export {
   CursorChip,
+  DAWN_DISMISS_GRACE_MS,
   DawnSummaryModal,
   OnboardingPill,
   ThreatIndicators,
@@ -46,13 +55,13 @@ export interface HudSafeMargins {
 
 export interface MountedHud extends IHudShell {
   readonly store: UiSignalStore;
+  getShellElement(): HTMLElement | null;
   getHudSafeMargins(): HudSafeMargins;
   syncViewModel(vm: UiViewModel, hasSavedGame?: boolean, forceImmediate?: boolean): void;
 }
 
 /**
- * Mounts the Rev 4.0 Preact 11 + Signals Storybook HUD into `rootEl` and returns a clean
- * `MountedHud` handle implementing `IHudShell` with zero imperative DOM teardowns.
+ * Mounts the Rev 5.0 Fluid & Foldable Preact 11 + Signals Storybook HUD into `rootEl`.
  */
 export function mountHud(
   rootEl: HTMLElement,
@@ -91,6 +100,9 @@ export function mountHud(
 
   return {
     store,
+    getShellElement(): HTMLElement | null {
+      return shellRef.current;
+    },
     getGameCanvas(): HTMLCanvasElement {
       const el = gameCanvasRef.current;
       if (!el) throw new Error('[Hollow Hearth UI] Game canvas not mounted');
@@ -106,18 +118,24 @@ export function mountHud(
       if (!el) throw new Error('[Hollow Hearth UI] Minimap canvas not mounted');
       return el;
     },
-    applyViewport(profile: ViewportProfile, prefs: UserPrefs): void {
+    applyViewport(viewportInput: ViewportMetrics | ViewportProfile, prefs: UserPrefs): void {
+      const metrics = extractViewportMetrics(viewportInput);
+      const scale = Math.max(0.85, Math.min(1.6, (prefs.a11y?.uiScalePct ?? 100) / 100));
       if (typeof document !== 'undefined' && document.documentElement) {
-        const rootStyle = document.documentElement.style;
-        rootStyle.setProperty('--ui-scale', String(profile.uiScale));
-        const insetX = Math.max(12, Math.round((profile.cssWidth - profile.hudSafeWidth) / 2));
-        rootStyle.setProperty('--hud-inset-x', `${insetX}px`);
-        rootStyle.setProperty('--safe-top', `${profile.safeArea.top}px`);
-        rootStyle.setProperty('--safe-right', `${profile.safeArea.right}px`);
-        rootStyle.setProperty('--safe-bottom', `${profile.safeArea.bottom}px`);
-        rootStyle.setProperty('--safe-left', `${profile.safeArea.left}px`);
+        const html = document.documentElement;
+        html.style.setProperty('--user-ui-scale', String(scale));
+        html.style.setProperty('--ui-scale', String(scale));
+        html.style.setProperty('--safe-top', `${metrics.safeArea.top}px`);
+        html.style.setProperty('--safe-right', `${metrics.safeArea.right}px`);
+        html.style.setProperty('--safe-bottom', `${metrics.safeArea.bottom}px`);
+        html.style.setProperty('--safe-left', `${metrics.safeArea.left}px`);
+        if (prefs.a11y) {
+          html.dataset.font = prefs.a11y.fontMode;
+          html.dataset.cvd = prefs.a11y.colorVisionMode;
+          html.dataset.contrast = prefs.a11y.highContrast ? 'high' : 'standard';
+        }
       }
-      store.setViewportAndPrefs(profile, prefs);
+      store.setViewportAndPrefs(viewportInput, prefs);
     },
     syncViewModel(vm: UiViewModel, hasSavedGame = false, forceImmediate = false): void {
       store.syncFromViewModel(vm, hasSavedGame, forceImmediate);
@@ -137,51 +155,63 @@ export function mountHud(
         lower.includes('invalid') ||
         lower.includes('miasma') ||
         lower.includes('requires') ||
+        lower.includes('protected') ||
+        lower.includes('steep') ||
         lower.includes('wrong layer')
           ? 'blocked'
-          : lower.includes('harvest') || lower.includes('cleanse') || lower.includes('enter cavern')
+          : lower.includes('harvest') ||
+              lower.includes('cleanse') ||
+              lower.includes('enter cavern') ||
+              lower.includes('douse') ||
+              lower.includes('offering')
             ? 'good'
             : 'normal';
       store.updateCursorChip({ text, tone, x, y });
     },
     getHudSafeMargins(): HudSafeMargins {
-      const vp = store.viewportSignal.peek();
+      const m = store.viewportMetricsSignal.peek();
       const drawerOpen = store.activeDrawerSignal.peek() !== 'none';
       const minimapVisible = store.minimapVisibleSignal.peek();
       const time = store.timeSignal.peek();
       const status = store.townStatusSignal.peek();
+      const measuredDock = store.dockHeightSignal.peek();
+      const scale = Math.max(0.85, Math.min(1.6, (store.prefsSignal.peek().a11y?.uiScalePct ?? 100) / 100));
       const hasNightSpark =
         time.phase === 'night' && (!time.peacefulMode || status.activeBoss !== null);
-      const insetX = Math.max(12, Math.round((vp.cssWidth - vp.hudSafeWidth) / 2));
 
-      if (vp.isCompact) {
-        const topSafe = vp.isCompactLandscape
-          ? Math.max(60, vp.safeArea.top + 58)
-          : Math.max(112, vp.safeArea.top + 108);
-        const bottomSafe = vp.isCompactLandscape
-          ? Math.max(hasNightSpark ? 118 : 74, vp.safeArea.bottom + (hasNightSpark ? 114 : 70))
-          : Math.max(hasNightSpark ? 166 : 122, vp.safeArea.bottom + (hasNightSpark ? 162 : 118));
-        return {
-          top: topSafe,
-          bottom: bottomSafe,
-          left: Math.max(16, vp.safeArea.left + 12),
-          right: Math.max(16, vp.safeArea.right + 12),
-        };
-      }
+      const isNarrowPortrait = m.inlineSize < 760 && m.blockSize >= 540;
+      const isShortLandscape = m.blockSize < 540;
 
-      const rightSafe = drawerOpen
-        ? insetX + 404
-        : minimapVisible
-          ? insetX + 224
-          : insetX + 24;
+      const topBase = isNarrowPortrait
+        ? Math.round(112 * scale)
+        : isShortLandscape
+          ? Math.round(58 * scale)
+          : Math.round(92 * scale);
+      const bottomBase = Math.max(
+        measuredDock + 26,
+        isShortLandscape
+          ? hasNightSpark
+            ? 122
+            : 78
+          : hasNightSpark
+            ? Math.round(234 * Math.min(scale, 1.3))
+            : Math.round(176 * Math.min(scale, 1.3)),
+      );
 
-      // Clear slim Desktop Build Dock + Night Hearth Spark strip with generous margin
-      const desktopBottom = hasNightSpark ? 236 : 178;
+      const maxRail = Math.min(m.inlineSize - 16, Math.max(1920, m.blockSize * 1.55));
+      const railMargin = Math.max(12, Math.round((m.inlineSize - maxRail) / 2));
+
+      const rightSafe =
+        drawerOpen && !isNarrowPortrait
+          ? Math.max(railMargin, m.safeArea.right) + Math.round(410 * Math.min(scale, 1.25))
+          : minimapVisible
+            ? Math.max(railMargin, m.safeArea.right) + 224
+            : Math.max(railMargin + 16, m.safeArea.right + 16);
 
       return {
-        top: Math.max(96, vp.safeArea.top + 92),
-        bottom: Math.max(desktopBottom, vp.safeArea.bottom + desktopBottom - 4),
-        left: insetX + 24,
+        top: Math.max(topBase, m.safeArea.top + topBase - 4),
+        bottom: Math.max(bottomBase, m.safeArea.bottom + bottomBase),
+        left: Math.max(railMargin + 16, m.safeArea.left + 16),
         right: rightSafe,
       };
     },

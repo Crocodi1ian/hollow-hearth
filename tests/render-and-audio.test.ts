@@ -10,20 +10,25 @@ import {
 import { DEFAULT_CONTENT } from '../src/content/index.ts';
 import { SimulationEventBus, type SimEvent } from '../src/core/events.ts';
 import { PET_IDS } from '../src/core/types.ts';
-import type {
-  AudioPrefs,
-  IPlatformAdapter,
-  MinimapMode,
-  ProjectedScreenPoint,
-  RenderOverlayState,
-  UserPrefs,
-  ViewportProfile,
+import {
+  DEFAULT_ACCESSIBILITY_PREFS,
+  type AudioPrefs,
+  type IPlatformAdapter,
+  type MinimapMode,
+  type ProjectedScreenPoint,
+  type RenderOverlayState,
+  type UserPrefs,
+  type ViewportMetrics,
+  type ViewportProfile,
 } from '../src/platform/types.ts';
 import {
+  AdaptivePerfGovernor,
   DioramaCamera3D,
   evaluateBuildGhostFootprint,
   GameRenderer3D,
+  getBloomMipLevels,
   MinimapRenderer,
+  QUALITY_LADDER,
   TerrainHeightSamplerImpl,
   WorldFieldTexture,
 } from '../src/render/index.ts';
@@ -678,6 +683,8 @@ describe('Rev 4.0 SoundEngine Typed Events, Weather & Cavern Acoustics, and Head
     delete (globalThis as Record<string, unknown>).AudioContext;
 
     let storedPrefs: UserPrefs = {
+      performanceMode: 'auto',
+      a11y: { ...DEFAULT_ACCESSIBILITY_PREFS },
       qualityTier: 'desktop-rich',
       renderQuality: 'high',
       uiScalePref: 'auto',
@@ -692,6 +699,23 @@ describe('Rev 4.0 SoundEngine Typed Events, Weather & Cavern Acoustics, and Head
         sfxVolume: 0.75,
         ambienceVolume: 0.7,
       },
+    };
+
+    const defaultMetrics: ViewportMetrics = {
+      inlineSize: 1280,
+      blockSize: 800,
+      aspectRatio: 1.6,
+      rawDpr: 1,
+      safeArea: { top: 0, right: 0, bottom: 0, left: 0 },
+      segments: [{ left: 0, top: 0, width: 1280, height: 800 }],
+      foldPosture: 'flat',
+      hingeRect: null,
+      pointerCoarse: false,
+      anyPointerCoarse: false,
+      canHover: true,
+      activeInput: 'mouse',
+      prefersReducedMotion: false,
+      prefersHighContrast: false,
     };
 
     const mockPlatform: IPlatformAdapter = {
@@ -709,6 +733,8 @@ describe('Rev 4.0 SoundEngine Typed Events, Weather & Cavern Acoustics, and Head
       savePrefs: (p) => {
         storedPrefs = p;
       },
+      getViewportMetrics: () => defaultMetrics,
+      onViewportMetricsChange: () => () => {},
       getViewportProfile: () => ({} as ViewportProfile),
       onViewportChange: () => () => {},
       requestWakeLock: async () => {},
@@ -1002,5 +1028,518 @@ describe('Rev 4.0 SoundEngine Typed Events, Weather & Cavern Acoustics, and Head
     expect(savedLog[0].musicVolume).toBe(0.5);
 
     sound.dispose();
+  });
+});
+
+describe('Rev 5.0 AdaptivePerfGovernor Closed-Loop Ladder, Refresh Detection, Hysteresis & Mode Overrides', () => {
+  it('exposes the 8-rung continuous ladder and detects 60 / 90 / 120 / 144 Hz display cadences via p10', () => {
+    expect(QUALITY_LADDER.length).toBe(8);
+    expect(QUALITY_LADDER[0].dprCap).toBe(0.75);
+    expect(QUALITY_LADDER[7].dprCap).toBe(2.0);
+    expect(getBloomMipLevels(QUALITY_LADDER[0])).toBe(0);
+    expect(getBloomMipLevels(QUALITY_LADDER[2])).toBe(3);
+    expect(getBloomMipLevels(QUALITY_LADDER[4])).toBe(4);
+    expect(getBloomMipLevels(QUALITY_LADDER[5])).toBe(5);
+
+    const cases: ReadonlyArray<{ wallMs: number; expectedHz: 60 | 90 | 120 | 144 }> = [
+      { wallMs: 16.67, expectedHz: 60 },
+      { wallMs: 11.11, expectedHz: 90 },
+      { wallMs: 8.33, expectedHz: 120 },
+      { wallMs: 6.94, expectedHz: 144 },
+    ];
+
+    for (const c of cases) {
+      const gov = new AdaptivePerfGovernor({ warmupMs: 0, windowFrames: 16, rawDpr: 2.5 });
+      for (let i = 0; i < 30; i++) {
+        // Inject occasional frame drop to prove p10 still detects real display refresh rate!
+        const sample = i % 7 === 0 ? c.wallMs * 2.2 : c.wallMs;
+        gov.recordFrame(sample, 2.0);
+      }
+      expect(gov.getTelemetry().detectedRefreshHz).toBe(c.expectedHz);
+    }
+  });
+
+  it('performs asymmetric downstep/upstep hysteresis, dual-signal JS detection, thermal backoff, and smart 120Hz OLED fallback', () => {
+    const gov = new AdaptivePerfGovernor({
+      initialMode: 'auto',
+      initialRung: 5,
+      warmupMs: 200,
+      windowFrames: 15,
+      rawDpr: 2.0,
+    });
+
+    // Warm-up ignores slow frames
+    for (let i = 0; i < 10; i++) {
+      expect(gov.recordFrame(22, 18)).toBeNull();
+    }
+    expect(gov.getBudget().rung).toBe(5);
+
+    // Sustained slow frames on 60Hz (2 consecutive slow windows + cooldown) trigger fast downstep
+    let steppedDown = false;
+    for (let i = 0; i < 140; i++) {
+      const next = gov.recordFrame(26.0, 12.0);
+      if (next && next.rung < 5) {
+        steppedDown = true;
+        break;
+      }
+    }
+    expect(steppedDown).toBe(true);
+    const rungAfterDrop = gov.getBudget().rung;
+    expect(rungAfterDrop).toBeLessThan(5);
+
+    // Sustained vsync 60Hz headroom (p75Wall=16.67ms, low JS=2.0ms -> 4 fast windows + 4s cooldown) cautiously steps UP!
+    let steppedUp = false;
+    for (let i = 0; i < 420; i++) {
+      const next = gov.recordFrame(16.67, 2.0);
+      if (next && next.rung > rungAfterDrop) {
+        steppedUp = true;
+        break;
+      }
+    }
+    expect(steppedUp).toBe(true);
+
+    // Deadband check: heavy JS right inside deadband (10.5ms * 1.35 = 14.17ms on 60Hz) neither upgrades nor downgrades
+    const deadbandGov = new AdaptivePerfGovernor({
+      initialMode: 'auto',
+      initialRung: 4,
+      warmupMs: 0,
+      windowFrames: 10,
+      rawDpr: 2.0,
+    });
+    for (let i = 0; i < 400; i++) {
+      expect(deadbandGov.recordFrame(16.67, 10.5)).toBeNull();
+    }
+    expect(deadbandGov.getBudget().rung).toBe(4);
+
+    // Thermal backoff check: upgrade at 120Hz followed immediately by JS spike downgrade within 15s doubles cooldown!
+    const thermalGov = new AdaptivePerfGovernor({
+      initialMode: 'auto',
+      initialRung: 4,
+      warmupMs: 0,
+      windowFrames: 10,
+      rawDpr: 2.0,
+    });
+    let upgradedRung = 4;
+    for (let i = 0; i < 900; i++) {
+      const res = thermalGov.recordFrame(8.33, 2.0);
+      if (res && res.rung > upgradedRung) {
+        upgradedRung = res.rung;
+        break;
+      }
+    }
+    expect(upgradedRung).toBeGreaterThan(4);
+
+    // Immediately spike CPU JS time (dual-signal p75JsMs * 1.35) within 15s of upgrade -> downgrade + thermal backoff!
+    let droppedAfterUpgrade = false;
+    for (let i = 0; i < 200; i++) {
+      const res = thermalGov.recordFrame(8.33, 10.5);
+      if (res && res.rung < upgradedRung) {
+        droppedAfterUpgrade = true;
+        break;
+      }
+    }
+    expect(droppedAfterUpgrade).toBe(true);
+    expect(thermalGov.getTelemetry().thermalBackoffMs).toBeGreaterThanOrEqual(8000);
+
+    // Interrupt prevents transient slow frames from causing false downgrade
+    const preInterruptRung = thermalGov.getBudget().rung;
+    thermalGov.interrupt();
+    for (let i = 0; i < 30; i++) {
+      expect(thermalGov.recordFrame(28, 20)).toBeNull();
+    }
+    expect(thermalGov.getBudget().rung).toBe(preInterruptRung);
+
+    // Smart 120Hz OLED fallback: at rung 4 on 120Hz under 11.5ms load, locks to 60Hz keeping bloom alive!
+    const oledGov = new AdaptivePerfGovernor({
+      initialMode: 'auto',
+      initialRung: 4,
+      warmupMs: 0,
+      windowFrames: 10,
+      rawDpr: 2.5,
+    });
+    for (let i = 0; i < 20; i++) oledGov.recordFrame(8.33, 2.0);
+    expect(oledGov.getTelemetry().detectedRefreshHz).toBe(120);
+    expect(oledGov.getTargetFps()).toBe(120);
+
+    for (let i = 0; i < 180; i++) {
+      // Keep p10 at 8.33ms (120Hz panel) while p75 is 11.8ms (> 10.5ms thermal limit)
+      const wall = i % 5 === 0 ? 8.33 : 11.8;
+      oledGov.recordFrame(wall, 6.0);
+    }
+    expect(oledGov.getTargetFps()).toBe(60);
+    expect(oledGov.getBudget().bloomMode).not.toBe('off');
+  });
+
+  it('enforces PerformanceMode overrides (auto / performance / quality)', () => {
+    const gov = new AdaptivePerfGovernor({ initialMode: 'auto', rawDpr: 3.0 });
+
+    const perfBudget = gov.setMode('performance');
+    expect(perfBudget.rung).toBeLessThanOrEqual(4);
+    expect(perfBudget.dprCap).toBeLessThanOrEqual(1.25);
+    expect(gov.getTelemetry().mode).toBe('performance');
+
+    const qualBudget = gov.setMode('quality');
+    expect(qualBudget.rung).toBeGreaterThanOrEqual(4);
+    expect(qualBudget.rung).toBeLessThanOrEqual(7);
+    expect(qualBudget.bloomMode).toBe('full');
+    expect(gov.getTelemetry().mode).toBe('quality');
+
+    // Quality mode tolerates 20ms frames without stepping down (threshold is 24ms)
+    const startQualRung = gov.getBudget().rung;
+    for (let i = 0; i < 300; i++) {
+      gov.recordFrame(20.0, 4.0);
+    }
+    expect(gov.getBudget().rung).toBe(startQualRung);
+
+    gov.setMode('auto');
+    expect(gov.getTelemetry().mode).toBe('auto');
+  });
+});
+
+describe('Rev 5.0 Continuous Foldable Camera, chemTex, Live Terraform, Reticle, A11y & 6-Mode Chemistry Minimap', () => {
+  const originalOffscreenCanvas = (globalThis as Record<string, unknown>).OffscreenCanvas;
+
+  afterEach(() => {
+    if (originalOffscreenCanvas === undefined) {
+      delete (globalThis as Record<string, unknown>).OffscreenCanvas;
+    } else {
+      (globalThis as Record<string, unknown>).OffscreenCanvas = originalOffscreenCanvas;
+    }
+    vi.restoreAllMocks();
+  });
+
+  it('frames smoothly across continuous aspect morphs and applies foldable tabletop setViewOffset cleanly', () => {
+    const { snapshot } = createRev4Snapshot(80, 'FOLD-CAM-TEST');
+    const sampler = new TerrainHeightSamplerImpl();
+    sampler.bind(snapshot.grid, snapshot.cavern);
+    const cam = new DioramaCamera3D(sampler, 80, 80, snapshot.cabinCenterX, snapshot.cabinCenterY);
+
+    const makeMetrics = (
+      inlineSize: number,
+      blockSize: number,
+      foldPosture: ViewportMetrics['foldPosture'] = 'flat',
+      hingeRect: ViewportMetrics['hingeRect'] = null,
+    ): ViewportMetrics => ({
+      inlineSize,
+      blockSize,
+      aspectRatio: inlineSize / blockSize,
+      rawDpr: 2,
+      safeArea: { top: 0, right: 0, bottom: 0, left: 0 },
+      segments:
+        foldPosture === 'tabletop' && hingeRect
+          ? [
+              { left: 0, top: 0, width: inlineSize, height: hingeRect.top },
+              {
+                left: 0,
+                top: hingeRect.top + hingeRect.height,
+                width: inlineSize,
+                height: blockSize - hingeRect.top - hingeRect.height,
+              },
+            ]
+          : [{ left: 0, top: 0, width: inlineSize, height: blockSize }],
+      foldPosture,
+      hingeRect,
+      pointerCoarse: false,
+      anyPointerCoarse: false,
+      canHover: true,
+      activeInput: 'mouse',
+      prefersReducedMotion: false,
+      prefersHighContrast: false,
+    });
+
+    // Verify continuous framing across the old 899 <-> 900px cliff (zero sudden jump!)
+    cam.resize(makeMetrics(899, 800));
+    const d899 = cam.getDefaultDistance();
+    cam.resize(makeMetrics(900, 800));
+    const d900 = cam.getDefaultDistance();
+    expect(Math.abs(d899 - d900)).toBeLessThan(0.1);
+
+    // Portrait pulls back smoothly further than ultrawide
+    cam.resize(makeMetrics(412, 915));
+    const dPortrait = cam.getDefaultDistance();
+    cam.resize(makeMetrics(2560, 1080));
+    const dUltrawide = cam.getDefaultDistance();
+    expect(dPortrait).toBeGreaterThan(dUltrawide);
+
+    // Foldable tabletop posture applies Three.js camera.setViewOffset so diorama centers in upper pane
+    const tabletop = makeMetrics(884, 1104, 'tabletop', { left: 0, top: 520, width: 884, height: 24 });
+    cam.resize(tabletop);
+    const view = cam.getThreeCamera().view;
+    expect(view).not.toBeNull();
+    expect(view!.enabled).toBe(true);
+    expect(view!.offsetY).toBeGreaterThan(100);
+
+    // Optical center (cabin) projects into upper pane (~260px, well above hinge at 520px!)
+    cam.setCenterImmediate(snapshot.cabinCenterX, snapshot.cabinCenterY);
+    const groundY = sampler.sampleSurfaceHeight(snapshot.cabinCenterX, snapshot.cabinCenterY);
+    const projected: ProjectedScreenPoint = { sx: 0, sy: 0, visible: false };
+    cam.projectWorldToScreen(snapshot.cabinCenterX, snapshot.cabinCenterY, groundY, projected);
+    expect(projected.visible).toBe(true);
+    expect(projected.sy).toBeCloseTo(260, 0);
+
+    // Unfolding to flat clears view offset cleanly
+    cam.resize(makeMetrics(884, 1104, 'flat', null));
+    expect(cam.getThreeCamera().view?.enabled ?? false).toBe(false);
+
+    // Screen shake toggle respected cleanly
+    cam.setScreenShakeEnabled(false);
+    expect(cam.isScreenShakeEnabled()).toBe(false);
+    cam.setShakeOffset(1.0, 1.0, 1.0);
+    cam.setScreenShakeEnabled(true);
+    cam.setReducedMotion(true);
+    expect(cam.isScreenShakeEnabled()).toBe(false);
+  });
+
+  it('uploads 128x128 chemTex strictly when chemistryVersion changes with RGBA = ash, ice/frost, fire/heat, fertility/aroma', () => {
+    const { state, snapshot } = createRev4Snapshot(80, 'CHEM-TEX-TEST');
+    const fieldTex = new WorldFieldTexture();
+
+    expect(fieldTex.chemTex.image.width).toBe(128);
+    expect(fieldTex.chemTex.image.height).toBe(128);
+
+    fieldTex.sync(snapshot, 0, 1.0, 0.2, false);
+    const v1 = fieldTex.chemTex.version;
+
+    // Unchanged chemistryVersion -> ZERO re-upload
+    fieldTex.sync(snapshot, 0, 1.016, 0.016, false);
+    expect(fieldTex.chemTex.version).toBe(v1);
+
+    // Stamp chemistry values and bump chemistryVersion -> immediate upload!
+    state.chemistry.ash.fill(0.9);
+    state.chemistry.ice.fill(240);
+    state.chemistry.fire.fill(220);
+    state.chemistry.aroma.fill(0.85);
+    state.chemistry.chemistryVersion += 1;
+
+    const updatedSnap = buildWorldSnapshot(state, DEFAULT_CONTENT);
+    fieldTex.sync(updatedSnap, 0, 1.032, 0.016, false);
+    expect(fieldTex.chemTex.version).toBeGreaterThan(v1);
+
+    const bytes = fieldTex.chemTex.image.data as Uint8Array;
+    const midOff = (64 * 128 + 64) * 4;
+    expect(bytes[midOff]).toBeGreaterThan(200); // R = ash
+    expect(bytes[midOff + 1]).toBeGreaterThan(220); // G = ice/frost
+    expect(bytes[midOff + 2]).toBeGreaterThan(200); // B = fire/heat
+    expect(bytes[midOff + 3]).toBeGreaterThan(190); // A = fertility/aroma
+
+    fieldTex.dispose();
+  });
+
+  it('wires GameRenderer3D reticle, accessibility visuals, live terraform sync, bridge/ford water validation, and 6-mode Chemistry Minimap + Rumor pins', () => {
+    const canvas = createMockCanvas(1280, 800);
+    const renderer = new GameRenderer3D(canvas, DEFAULT_CONTENT);
+    const { world, state, snapshot } = createRev4Snapshot(80, 'REV5-RENDER-TEST');
+
+    renderer.setWorldBounds(80, 80, snapshot.cabinCenterX, snapshot.cabinCenterY);
+
+    // 1. setReticleTile supports both (tx, ty, layer, active) and (tile, layer)
+    renderer.setReticleTile(42, 41, 0, true);
+    expect(renderer.getReticleState()).toEqual({ tile: { tx: 42, ty: 41 }, layer: 0, active: true });
+    renderer.setReticleTile(42, 41, 0, false);
+    expect(renderer.getReticleState().active).toBe(false);
+    renderer.setReticleTile({ tx: 39, ty: 38 }, 1);
+    expect(renderer.getReticleState()).toEqual({ tile: { tx: 39, ty: 38 }, layer: 1, active: true });
+
+    // 2. setAccessibilityVisuals drives uReduceFlashes & uReducedMotion and suppresses lightning spikes!
+    renderer.setAccessibilityVisuals({
+      reducedMotion: true,
+      screenShake: false,
+      reduceFlashes: true,
+      colorVisionMode: 'okabe-ito',
+      highContrast: true,
+    });
+    expect(renderer.getUniforms().uReduceFlashes.value).toBe(1);
+    expect(renderer.getUniforms().uReducedMotion.value).toBe(1);
+
+    const baseOverlay: RenderOverlayState = {
+      mode: 'tend',
+      activeLayer: 0,
+      selectedBuildId: null,
+      selectedSeedId: 'cinder_pumpkin',
+      hoveredTile: { tx: 40, ty: 40 },
+      selectedTile: null,
+      selectedEntityId: null,
+      showWaveForecast: false,
+      qualityTier: 'desktop-rich',
+      renderQuality: 'high',
+      reducedMotion: false,
+    };
+
+    const flashSnap: WorldSnapshot = {
+      ...snapshot,
+      weather: { ...snapshot.weather, lightningFlash: 1.0 },
+    };
+    renderer.consumeEvents([
+      {
+        seq: 10,
+        type: 'weather:lightning',
+        payload: { wx: 42, wz: 42, distanceFactor: 0.2, intensity: 1.0 },
+      },
+    ]);
+    renderer.render(flashSnap, 0.5, baseOverlay, 1 / 60);
+    expect(renderer.getUniforms().uLightningFlash.value).toBe(0);
+
+    // Disable reduceFlashes + reducedMotion -> lightning flash works normally again
+    renderer.setAccessibilityVisuals({
+      reducedMotion: false,
+      screenShake: true,
+      reduceFlashes: false,
+      colorVisionMode: 'standard',
+      highContrast: false,
+    });
+    renderer.render(flashSnap, 0.5, baseOverlay, 1 / 60);
+    expect(renderer.getUniforms().uLightningFlash.value).toBeGreaterThan(0.5);
+
+    // 3. PerformanceMode & GovernorTelemetry on GameRenderer3D
+    renderer.setPerformanceMode('performance');
+    expect(renderer.getGovernorTelemetry().mode).toBe('performance');
+    expect(renderer.getPerfStats().governorRung).toBeLessThanOrEqual(4);
+    renderer.setPerformanceMode('quality');
+    expect(renderer.getGovernorTelemetry().mode).toBe('quality');
+    expect(renderer.getPerfStats().governorRung).toBeGreaterThanOrEqual(4);
+
+    // 4. Live Terraforming incrementally rebuilds ONLY dirty chunks and refreshes freshwater mesh on waterVersion!
+    const waterBefore = renderer.getWaterSyncStats();
+    let sculptTile: { tx: number; ty: number } | null = null;
+    for (let ty = 12; ty < 68 && !sculptTile; ty++) {
+      for (let tx = 12; tx < 68 && !sculptTile; tx++) {
+        const res = world.applyTerraformBrush?.('sculpt_water', tx, ty);
+        if (res?.ok && res.waterChanged) {
+          sculptTile = { tx, ty };
+        }
+      }
+    }
+    expect(sculptTile).not.toBeNull();
+    const afterTerraformSnap = buildWorldSnapshot(state, DEFAULT_CONTENT);
+    renderer.render(afterTerraformSnap, 0.5, baseOverlay, 1 / 60);
+    const statsAfterTerraform = renderer.getPerfStats();
+    expect(statsAfterTerraform.chunksRebuiltLastFrame).toBeGreaterThan(0);
+    expect(statsAfterTerraform.chunksRebuiltLastFrame).toBeLessThan(statsAfterTerraform.chunksResident);
+    expect(renderer.getWaterSyncStats().freshwaterRebuilds).toBeGreaterThan(waterBefore.freshwaterRebuilds);
+
+    // 5. Bridge & Stone Stepping Ford valid-water placement validation
+    const fordValid = evaluateBuildGhostFootprint(
+      afterTerraformSnap,
+      DEFAULT_CONTENT,
+      'stone_stepping_ford',
+      sculptTile!.tx,
+      sculptTile!.ty,
+      0,
+    );
+    const bridgeValid = evaluateBuildGhostFootprint(
+      afterTerraformSnap,
+      DEFAULT_CONTENT,
+      'timber_bridge',
+      sculptTile!.tx,
+      sculptTile!.ty,
+      0,
+    );
+    // Ensure reclaimed so miasma doesn't mask water check
+    state.world.grid.islandMiasma[sculptTile!.ty * 80 + sculptTile!.tx] = 0;
+    const fordOnReclaimedWater = evaluateBuildGhostFootprint(
+      buildWorldSnapshot(state, DEFAULT_CONTENT),
+      DEFAULT_CONTENT,
+      'stone_stepping_ford',
+      sculptTile!.tx,
+      sculptTile!.ty,
+      0,
+    );
+    expect(fordValid.requiresWater).toBe(true);
+    expect(bridgeValid.requiresWater).toBe(true);
+    expect(fordOnReclaimedWater.valid).toBe(true);
+
+    // 6. 6-Mode 'chemistry' Minimap + discoveredRumors pulsing compass diamond pins
+    const pixelCapture: { lastData: Uint8ClampedArray | null } = { lastData: null };
+    class FakeOffscreenCanvas {
+      width: number;
+      height: number;
+      private readonly ctx = createMock2DContext(pixelCapture);
+      constructor(w: number, h: number) {
+        this.width = w;
+        this.height = h;
+      }
+      getContext() {
+        return this.ctx;
+      }
+    }
+    (globalThis as Record<string, unknown>).OffscreenCanvas = FakeOffscreenCanvas;
+
+    const strokeCalls: string[] = [];
+    const fillCalls: string[] = [];
+    const miniCtx = createMock2DContext();
+    vi.spyOn(miniCtx, 'fill').mockImplementation(() => {
+      fillCalls.push(String(miniCtx.fillStyle));
+    });
+    vi.spyOn(miniCtx, 'stroke').mockImplementation(() => {
+      strokeCalls.push(String(miniCtx.strokeStyle));
+    });
+    const miniCanvas = {
+      width: 200,
+      height: 200,
+      getContext: (type: string) => (type === '2d' ? miniCtx : null),
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 200, height: 200 }),
+    } as unknown as HTMLCanvasElement;
+
+    // Seed chemistry signatures (fire, ash, frozen ice, aroma) + a discovered rumor pin
+    const fireIdx = 38 * 80 + 38;
+    const ashIdx = 40 * 80 + 44;
+    const iceIdx = sculptTile!.ty * 80 + sculptTile!.tx;
+    state.chemistry.fire[fireIdx] = 250;
+    state.chemistry.activeFireIndices[0] = fireIdx;
+    state.chemistry.activeFireCount = 1;
+    state.chemistry.ash[ashIdx] = 1.0;
+    state.chemistry.ice[iceIdx] = 220;
+    state.chemistry.aroma[42 * 80 + 42] = 0.9;
+    state.chemistry.chemistryVersion += 1;
+    state.discoveredRumors.push({
+      id: 'rumor-portal-1',
+      kind: 'undiscovered_portal',
+      text: 'Hidden cave mouth to the northwest!',
+      tx: 25,
+      ty: 25,
+      layer: 0,
+      originVillagerId: 1,
+      hops: 1,
+      expiresDay: 10,
+      sharedWithPlayer: true,
+    });
+
+    const chemSnap = buildWorldSnapshot(state, DEFAULT_CONTENT);
+    const minimap = new MinimapRenderer(miniCanvas, DEFAULT_CONTENT);
+    const all6Modes: readonly MinimapMode[] = [
+      'biomes',
+      'fog',
+      'town',
+      'waves',
+      'caverns',
+      'chemistry',
+    ];
+    for (const m of all6Modes) {
+      minimap.setMode(m);
+      expect(minimap.getMode()).toBe(m);
+    }
+
+    minimap.setMode('chemistry');
+    minimap.render(chemSnap, renderer.getCamera().getViewport());
+    expect(pixelCapture.lastData).not.toBeNull();
+
+    // Verify fire pixel is vivid amber-red (R >> B), ice pixel is icy cyan (B & G high), ash is warm violet-gold
+    const data = pixelCapture.lastData!;
+    const fOff = fireIdx * 4;
+    expect(data[fOff]).toBeGreaterThan(200);
+    expect(data[fOff]).toBeGreaterThan(data[fOff + 2] + 100);
+
+    const iOff = iceIdx * 4;
+    expect(data[iOff + 2]).toBeGreaterThan(200); // High cyan-blue
+    expect(data[iOff + 1]).toBeGreaterThan(190); // High cyan-green
+
+    const aOff = ashIdx * 4;
+    expect(data[aOff]).toBeGreaterThan(160); // Warm violet-gold ash
+
+    // Verify rumor compass diamond marker was drawn with '#76f7df'
+    expect(fillCalls).toContain('#76f7df');
+    expect(strokeCalls).toContain('#76f7df');
+
+    renderer.dispose();
   });
 });

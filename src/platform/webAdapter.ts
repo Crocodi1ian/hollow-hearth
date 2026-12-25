@@ -1,4 +1,5 @@
 import {
+  clampUiScalePct,
   createMemoryStorageAdapter,
   DEFAULT_AUDIO_PREFS,
   getBrowserLocalStorage,
@@ -10,28 +11,40 @@ import {
   LEGACY_QUALITY_PREF_KEY_V2,
   LEGACY_TRACKPAD_PREF_KEY_V2,
   LEGACY_UI_SCALE_PREF_KEY_V2,
+  loadUserMinimapPref,
   loadUserPrefsFromSyncStore,
+  MAX_UI_SCALE_PCT,
+  MIN_UI_SCALE_PCT,
+  normalizePrefsForSave,
   PREFS_KEY_V3,
   PREFS_KEY_V4,
+  PREFS_KEY_V5,
+  saveUserMinimapPref,
   saveUserPrefsToSyncStore,
   WebStorageAdapter,
+  type StoredUserPrefsV5,
   type SyncKeyValueStore,
 } from './storage.ts';
 import type {
+  ActiveInputModality,
   IHapticsAdapter,
   IPlatformAdapter,
   IStorageAdapter,
   PlatformKind,
   UserPrefs,
+  ViewportMetrics,
   ViewportProfile,
 } from './types.ts';
 import {
+  AdaptiveViewportObserver,
+  computeViewportProfileFromMetrics,
   detectDefaultQualityTier,
   detectDefaultRenderQuality,
-  ViewportManager,
+  type AdaptiveViewportObserverOptions,
 } from './viewport.ts';
 
 export {
+  clampUiScalePct,
   createMemoryStorageAdapter,
   DEFAULT_AUDIO_PREFS,
   IDB_NAME,
@@ -42,24 +55,19 @@ export {
   LEGACY_QUALITY_PREF_KEY_V2,
   LEGACY_TRACKPAD_PREF_KEY_V2,
   LEGACY_UI_SCALE_PREF_KEY_V2,
+  loadUserMinimapPref,
   loadUserPrefsFromSyncStore,
+  MAX_UI_SCALE_PCT,
+  MIN_UI_SCALE_PCT,
   PREFS_KEY_V3,
   PREFS_KEY_V4,
+  PREFS_KEY_V5,
+  saveUserMinimapPref,
   saveUserPrefsToSyncStore,
   WebStorageAdapter,
+  type StoredUserPrefsV5,
   type SyncKeyValueStore,
 };
-
-function detectPrefersReducedMotion(): boolean {
-  try {
-    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-      return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    }
-  } catch {
-    // Ignore matchMedia failure
-  }
-  return false;
-}
 
 // ─── Web Haptics Adapter (Vibration + Gamepad Rumble) ────────────────────────
 const HAPTIC_MS: Record<'light' | 'medium' | 'heavy', number> = {
@@ -142,92 +150,156 @@ export class WebPlatformAdapter implements IPlatformAdapter {
   readonly haptics: IHapticsAdapter;
 
   private readonly syncStore: SyncKeyValueStore | null;
-  private readonly viewportManager: ViewportManager;
-  private cachedPrefs: UserPrefs;
+  private readonly viewportObserver: AdaptiveViewportObserver;
+  private readonly profileListeners = new Set<(profile: ViewportProfile) => void>();
+  private readonly unsubInternalObserver: () => void;
+
+  private cachedPrefs: StoredUserPrefsV5;
+  private hasExplicitReducedMotionPref = false;
+  private hasExplicitHighContrastPref = false;
   private wakeLockSentinel: WakeLockSentinelLike | null = null;
 
-  constructor(syncStore?: SyncKeyValueStore | null) {
+  constructor(
+    syncStore?: SyncKeyValueStore | null,
+    viewportOptions?: AdaptiveViewportObserverOptions,
+  ) {
     this.syncStore = syncStore === undefined ? getBrowserLocalStorage() : syncStore;
     this.storage = new WebStorageAdapter(this.syncStore);
     this.haptics = new WebHapticsAdapter();
 
-    this.viewportManager = new ViewportManager({ uiScalePref: 'auto' });
-    const initialProfile = this.viewportManager.getProfile();
+    this.viewportObserver = new AdaptiveViewportObserver(viewportOptions);
+    const initialMetrics = this.viewportObserver.getMetrics();
+    const initialProfile = computeViewportProfileFromMetrics(initialMetrics);
     const defaultQuality = detectDefaultQualityTier(initialProfile);
     const defaultRenderQuality = detectDefaultRenderQuality(initialProfile);
+
+    // Detect if user previously saved an explicit reducedMotion / highContrast preference
+    if (this.syncStore) {
+      try {
+        const rawV5 = this.syncStore.getItem(PREFS_KEY_V5);
+        if (rawV5) {
+          const parsed = JSON.parse(rawV5) as { a11y?: { reducedMotion?: unknown; highContrast?: unknown } };
+          if (typeof parsed?.a11y?.reducedMotion === 'boolean') {
+            this.hasExplicitReducedMotionPref = true;
+          }
+          if (typeof parsed?.a11y?.highContrast === 'boolean') {
+            this.hasExplicitHighContrastPref = true;
+          }
+        }
+      } catch {
+        // Ignore parse failure
+      }
+    }
 
     this.cachedPrefs = loadUserPrefsFromSyncStore(
       this.syncStore,
       defaultQuality,
-      detectPrefersReducedMotion(),
+      initialMetrics.prefersReducedMotion,
       defaultRenderQuality,
+      initialMetrics.prefersHighContrast,
     );
-    this.viewportManager.setUiScalePref(this.cachedPrefs.uiScalePref);
+
+    // Keep OS accessibility media changes live-synced when user hasn't explicitly overridden them (A11Y-6)
+    this.unsubInternalObserver = this.viewportObserver.subscribe((metrics) => {
+      if (!this.hasExplicitReducedMotionPref) {
+        this.cachedPrefs.a11y.reducedMotion = metrics.prefersReducedMotion;
+        this.cachedPrefs.reducedMotion = metrics.prefersReducedMotion;
+      }
+      if (!this.hasExplicitHighContrastPref) {
+        this.cachedPrefs.a11y.highContrast = metrics.prefersHighContrast;
+      }
+      if (this.profileListeners.size > 0) {
+        const profile = this.deriveProfile(metrics);
+        for (const cb of this.profileListeners) {
+          cb(profile);
+        }
+      }
+    });
   }
 
-  getViewportManager(): ViewportManager {
-    return this.viewportManager;
+  getViewportObserver(): AdaptiveViewportObserver {
+    return this.viewportObserver;
   }
 
-  loadPrefs(): UserPrefs {
+  observeViewportElement(el: Element | null): void {
+    this.viewportObserver.observeElement(el);
+  }
+
+  loadPrefs(): StoredUserPrefsV5 {
     return {
       ...this.cachedPrefs,
+      a11y: { ...this.cachedPrefs.a11y },
       audio: { ...this.cachedPrefs.audio },
     };
   }
 
-  savePrefs(prefs: UserPrefs): void {
+  savePrefs(prefs: UserPrefs & { userMinimapPref?: boolean }): void {
+    const prevScalePct = this.cachedPrefs.a11y.uiScalePct;
     const prevScalePref = this.cachedPrefs.uiScalePref;
-    this.cachedPrefs = {
-      ...prefs,
-      audio: { ...prefs.audio },
-    };
-    saveUserPrefsToSyncStore(this.syncStore, this.cachedPrefs);
-    if (prevScalePref !== this.cachedPrefs.uiScalePref) {
-      this.viewportManager.setUiScalePref(this.cachedPrefs.uiScalePref);
+
+    if (
+      prefs.a11y &&
+      prefs.a11y.reducedMotion !== this.cachedPrefs.a11y.reducedMotion
+    ) {
+      this.hasExplicitReducedMotionPref = true;
     }
+    if (
+      prefs.a11y &&
+      prefs.a11y.highContrast !== this.cachedPrefs.a11y.highContrast
+    ) {
+      this.hasExplicitHighContrastPref = true;
+    }
+
+    this.cachedPrefs = normalizePrefsForSave(prefs, this.cachedPrefs.userMinimapPref);
+    saveUserPrefsToSyncStore(this.syncStore, this.cachedPrefs);
+
+    if (
+      (prevScalePct !== this.cachedPrefs.a11y.uiScalePct ||
+        prevScalePref !== this.cachedPrefs.uiScalePref) &&
+      this.profileListeners.size > 0
+    ) {
+      const profile = this.deriveProfile(this.viewportObserver.getMetrics());
+      for (const cb of this.profileListeners) {
+        cb(profile);
+      }
+    }
+  }
+
+  getUserMinimapPref(): boolean {
+    return this.cachedPrefs.userMinimapPref;
+  }
+
+  setUserMinimapPref(open: boolean): void {
+    this.cachedPrefs.userMinimapPref = Boolean(open);
+    saveUserPrefsToSyncStore(this.syncStore, this.cachedPrefs);
+  }
+
+  setActiveInput(modality: ActiveInputModality): void {
+    this.viewportObserver.setActiveInput(modality);
   }
 
   setTouchActive(active: boolean): void {
-    this.viewportManager.setTouchActive(active);
+    this.viewportObserver.setTouchActive(active);
   }
 
+  getViewportMetrics(): ViewportMetrics {
+    return this.viewportObserver.getMetrics();
+  }
+
+  onViewportMetricsChange(cb: (metrics: ViewportMetrics) => void): () => void {
+    return this.viewportObserver.subscribe(cb);
+  }
+
+  /** @deprecated Transitional Wave 3 compatibility helper; prefer `getViewportMetrics()`. */
   getViewportProfile(): ViewportProfile {
-    return this.viewportManager.getProfile();
+    return this.deriveProfile(this.viewportObserver.getMetrics());
   }
 
+  /** @deprecated Transitional Wave 3 compatibility helper; prefer `onViewportMetricsChange()`. */
   onViewportChange(cb: (profile: ViewportProfile) => void): () => void {
-    const unsubManager = this.viewportManager.subscribe(cb);
-
-    const handleWindowChange = () => {
-      this.viewportManager.refresh(true);
-    };
-
-    let mql: MediaQueryList | null = null;
-    if (typeof window !== 'undefined') {
-      window.addEventListener('resize', handleWindowChange, { passive: true });
-      window.addEventListener('orientationchange', handleWindowChange, { passive: true });
-      try {
-        if (typeof window.matchMedia === 'function') {
-          mql = window.matchMedia('(pointer: coarse)');
-          mql.addEventListener?.('change', handleWindowChange);
-        }
-      } catch {
-        // Ignore matchMedia listener errors
-      }
-    }
-
+    this.profileListeners.add(cb);
     return () => {
-      unsubManager();
-      if (typeof window !== 'undefined') {
-        window.removeEventListener('resize', handleWindowChange);
-        window.removeEventListener('orientationchange', handleWindowChange);
-      }
-      try {
-        mql?.removeEventListener?.('change', handleWindowChange);
-      } catch {
-        // Ignore
-      }
+      this.profileListeners.delete(cb);
     };
   }
 
@@ -241,6 +313,19 @@ export class WebPlatformAdapter implements IPlatformAdapter {
     } catch {
       // WakeLock unavailable or rejected by browser power policy
     }
+  }
+
+  dispose(): void {
+    this.unsubInternalObserver();
+    this.viewportObserver.dispose();
+    this.profileListeners.clear();
+  }
+
+  private deriveProfile(metrics: ViewportMetrics): ViewportProfile {
+    return computeViewportProfileFromMetrics(metrics, {
+      uiScalePct: this.cachedPrefs.a11y.uiScalePct,
+      uiScalePref: this.cachedPrefs.uiScalePref,
+    });
   }
 }
 

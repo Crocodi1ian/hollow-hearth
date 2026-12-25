@@ -1,13 +1,20 @@
 import type { EntityId, WorldLayer } from '../core/types.ts';
-import { isTraversableCavernTile, isTraversableSurfaceTile } from './autotile.ts';
+import {
+  isFreshwaterTerrainId,
+  isTileFrozenIce,
+  isTraversableCavernTile,
+  isTraversableSurfaceTile,
+} from './autotile.ts';
 import {
   MOVE_COST_BUILDING_BREACH,
   MOVE_COST_IMPASSABLE,
+  MOVE_COST_NORMAL,
   MOVE_COST_PATH,
   MOVE_COST_WALL_BREACH,
   TILE_FLAG_PATH,
   type CavePortal,
   type CavernGrid,
+  type ChemistryGrid,
   type PathHandle,
   type PathWaypoint,
   type WorldGrid,
@@ -42,6 +49,7 @@ interface PendingPathJob {
   readonly allowMiasma: boolean;
   readonly startInMiasma: boolean;
   readonly activePortals: readonly ActivePortalEdge[];
+  readonly chemistry?: ChemistryGrid;
   initialized: boolean;
 }
 
@@ -166,6 +174,7 @@ export class TimeSlicedAStar {
     cavern?: CavernGrid,
     portals?: readonly CavePortal[],
     options?: LayeredPathRequestOptions,
+    chemistry?: ChemistryGrid,
   ): PathHandle {
     const { width, height, size } = this;
     if (
@@ -199,7 +208,7 @@ export class TimeSlicedAStar {
     }
 
     if (gLayer === 0) {
-      if (!isTraversableSurfaceTile(grid, goalIdx)) {
+      if (!isTraversableSurfaceTile(grid, goalIdx, chemistry)) {
         return { id: this.nextHandleId++, status: 'failed', waypoints: [] };
       }
     } else if (!cavern || !isTraversableCavernTile(cavern, goalIdx)) {
@@ -283,6 +292,7 @@ export class TimeSlicedAStar {
       allowMiasma,
       startInMiasma,
       activePortals,
+      chemistry,
       initialized: false,
     };
 
@@ -299,6 +309,7 @@ export class TimeSlicedAStar {
     grid: WorldGrid,
     maxNodes = DEFAULT_ASTAR_BUDGET,
     cavern?: CavernGrid,
+    chemistry?: ChemistryGrid,
   ): number {
     if (maxNodes <= 0) return 0;
     let expanded = 0;
@@ -344,7 +355,7 @@ export class TimeSlicedAStar {
         continue;
       }
 
-      this.expandNeighbors(grid, cavern, job, curr);
+      this.expandNeighbors(grid, cavern, job, curr, chemistry ?? job.chemistry);
     }
 
     return expanded;
@@ -413,10 +424,15 @@ export class TimeSlicedAStar {
     grid: WorldGrid,
     job: PendingPathJob,
     idx: number,
+    chemistry?: ChemistryGrid,
   ): number {
-    if (!isTraversableSurfaceTile(grid, idx)) return -1;
+    if (!isTraversableSurfaceTile(grid, idx, chemistry)) return -1;
 
+    const frozenIce =
+      isFreshwaterTerrainId(grid.terrainId[idx]) && isTileFrozenIce(chemistry, idx);
     const rawCost = grid.moveCost[idx];
+    const effectiveCost =
+      frozenIce && rawCost >= MOVE_COST_IMPASSABLE ? MOVE_COST_NORMAL : rawCost;
     const isGoal = job.goalLayer === 0 && idx === job.goalNode;
     const bId = grid.buildingAt[idx];
     const isOwnBuildingFootprint =
@@ -425,9 +441,9 @@ export class TimeSlicedAStar {
         (job.goalLayer === 0 && bId === job.goalBuildingId));
 
     if (!isGoal) {
-      if (rawCost >= MOVE_COST_IMPASSABLE) return -1;
+      if (effectiveCost >= MOVE_COST_IMPASSABLE) return -1;
       if (grid.obstacleAt[idx] !== 0) return -1;
-      if (bId !== 0 && rawCost === MOVE_COST_BUILDING_BREACH && !isOwnBuildingFootprint) {
+      if (bId !== 0 && effectiveCost === MOVE_COST_BUILDING_BREACH && !isOwnBuildingFootprint) {
         return -1;
       }
     }
@@ -444,16 +460,16 @@ export class TimeSlicedAStar {
       }
     }
 
-    if ((grid.tileFlags[idx] & TILE_FLAG_PATH) !== 0 || rawCost === MOVE_COST_PATH) {
+    if ((grid.tileFlags[idx] & TILE_FLAG_PATH) !== 0 || effectiveCost === MOVE_COST_PATH) {
       return 1 + miasmaPenalty;
     }
-    if (rawCost === MOVE_COST_WALL_BREACH) {
+    if (effectiveCost === MOVE_COST_WALL_BREACH) {
       return 1 + miasmaPenalty;
     }
-    if ((isGoal || isOwnBuildingFootprint) && rawCost >= MOVE_COST_BUILDING_BREACH) {
+    if ((isGoal || isOwnBuildingFootprint) && effectiveCost >= MOVE_COST_BUILDING_BREACH) {
       return 2 + miasmaPenalty;
     }
-    return rawCost + miasmaPenalty;
+    return effectiveCost + miasmaPenalty;
   }
 
   private cavernTileCostForVillager(
@@ -493,6 +509,7 @@ export class TimeSlicedAStar {
     cavern: CavernGrid | undefined,
     job: PendingPathJob,
     curr: number,
+    chemistry?: ChemistryGrid,
   ): void {
     const { width, height, size } = this;
     const layer: WorldLayer = curr >= size ? 1 : 0;
@@ -504,7 +521,7 @@ export class TimeSlicedAStar {
 
     const tileCost = (idx: number): number =>
       layer === 0
-        ? this.surfaceTileCostForVillager(grid, job, idx)
+        ? this.surfaceTileCostForVillager(grid, job, idx, chemistry)
         : cavern
           ? this.cavernTileCostForVillager(cavern, job, idx)
           : -1;
@@ -551,7 +568,7 @@ export class TimeSlicedAStar {
             this.relaxNeighbor(job, curr, size + p.cavernIdx, baseG + PORTAL_TRAVERSAL_COST);
           }
         } else if (layer === 1 && tileIdx === p.cavernIdx) {
-          if (isTraversableSurfaceTile(grid, p.surfaceExitIdx)) {
+          if (isTraversableSurfaceTile(grid, p.surfaceExitIdx, chemistry)) {
             this.relaxNeighbor(job, curr, p.surfaceExitIdx, baseG + PORTAL_TRAVERSAL_COST);
           }
         }

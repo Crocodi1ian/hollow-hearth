@@ -1,6 +1,12 @@
 import * as THREE from 'three';
 import type { EntityId, WorldLayer } from '../core/types.ts';
-import type { CameraViewport, ICamera3D, ProjectedScreenPoint } from '../platform/types.ts';
+import type {
+  CameraViewport,
+  ICamera3D,
+  ProjectedScreenPoint,
+  ViewportMetrics,
+  ViewportProfile,
+} from '../platform/types.ts';
 import { clamp, clamp01, lerp, smoothstep, type TerrainHeightSamplerImpl } from './heightSampler.ts';
 
 const FOV_DEG = 30;
@@ -83,16 +89,17 @@ export class DioramaCamera3D implements ICamera3D {
   private targetLayerBlend = 0;
   private layerAnimElapsed = LAYER_TRANSITION_DURATION;
 
-  // Title Showcase Orbit state
+  // Title Showcase Orbit & Accessibility state
   private titleShowcaseActive = false;
   private titleShowcaseTime = 0;
   private reducedMotion = false;
+  private screenShakeEnabled = true;
 
-  // Viewport
+  // Viewport & Foldable Tabletop View Offset
   private cssWidth = 1280;
   private cssHeight = 800;
-  private isCompact = false;
   private initialized = false;
+  private tabletopOffsetY = 0;
 
   // Micro camera shake
   private shakeX = 0;
@@ -125,6 +132,24 @@ export class DioramaCamera3D implements ICamera3D {
 
   public setReducedMotion(reduced: boolean): void {
     this.reducedMotion = reduced;
+    if (reduced) {
+      this.shakeX = 0;
+      this.shakeY = 0;
+      this.shakeZ = 0;
+    }
+  }
+
+  public setScreenShakeEnabled(enabled: boolean): void {
+    this.screenShakeEnabled = enabled;
+    if (!enabled) {
+      this.shakeX = 0;
+      this.shakeY = 0;
+      this.shakeZ = 0;
+    }
+  }
+
+  public isScreenShakeEnabled(): boolean {
+    return this.screenShakeEnabled && !this.reducedMotion;
   }
 
   public setTitleShowcaseMode(active: boolean): void {
@@ -166,6 +191,12 @@ export class DioramaCamera3D implements ICamera3D {
   }
 
   public setShakeOffset(dx: number, dy: number, dz: number): void {
+    if (!this.screenShakeEnabled || this.reducedMotion) {
+      this.shakeX = 0;
+      this.shakeY = 0;
+      this.shakeZ = 0;
+      return;
+    }
     this.shakeX = dx;
     this.shakeY = dy;
     this.shakeZ = dz;
@@ -196,13 +227,50 @@ export class DioramaCamera3D implements ICamera3D {
     this.syncThreeCamera();
   }
 
-  public resize(cssWidth: number, cssHeight: number, isCompact?: boolean): void {
-    this.cssWidth = Math.max(1, cssWidth);
-    this.cssHeight = Math.max(1, cssHeight);
-    this.isCompact = isCompact ?? isCompactCameraViewport(this.cssWidth, this.cssHeight);
+  public resize(metricsOrProfile: ViewportMetrics | ViewportProfile): void;
+  public resize(cssWidth: number, cssHeight: number, isCompact?: boolean): void;
+  public resize(
+    widthOrMetrics: number | ViewportMetrics | ViewportProfile,
+    cssHeightArg?: number,
+    _isCompactArg?: boolean,
+  ): void {
+    let nextW = this.cssWidth;
+    let nextH = this.cssHeight;
+    let foldMetrics: ViewportMetrics | null = null;
+
+    if (typeof widthOrMetrics === 'number') {
+      nextW = widthOrMetrics;
+      nextH = cssHeightArg ?? this.cssHeight;
+    } else if ('inlineSize' in widthOrMetrics) {
+      nextW = widthOrMetrics.inlineSize;
+      nextH = widthOrMetrics.blockSize;
+      foldMetrics = widthOrMetrics;
+    } else {
+      nextW = widthOrMetrics.cssWidth;
+      nextH = widthOrMetrics.cssHeight;
+      foldMetrics = widthOrMetrics.metrics ?? null;
+    }
+
+    this.cssWidth = Math.max(1, nextW);
+    this.cssHeight = Math.max(1, nextH);
 
     this.threeCamera.aspect = this.cssWidth / this.cssHeight;
-    this.threeCamera.updateProjectionMatrix();
+
+    if (foldMetrics) {
+      this.applyFoldPostureInternal(foldMetrics);
+    } else if (this.tabletopOffsetY !== 0) {
+      // Keep tabletop view offset scaled cleanly until next metrics update or reset
+      this.threeCamera.setViewOffset(
+        this.cssWidth,
+        this.cssHeight,
+        0,
+        this.tabletopOffsetY,
+        this.cssWidth,
+        this.cssHeight,
+      );
+    } else {
+      this.threeCamera.updateProjectionMatrix();
+    }
 
     const prevDefault = this.defaultDistance;
     this.recomputeDefaultDistance();
@@ -211,29 +279,69 @@ export class DioramaCamera3D implements ICamera3D {
       this.initialized = true;
       this.distance = this.defaultDistance;
       this.targetDistance = this.defaultDistance;
-    } else if (prevDefault > 0 && Math.abs(this.defaultDistance - prevDefault) / prevDefault > 0.25) {
-      const ratio = clamp(this.distance / prevDefault, 0.72, 1.35);
-      this.distance = clamp(this.defaultDistance * ratio, MIN_DISTANCE, MAX_DISTANCE);
-      this.targetDistance = this.distance;
+    } else if (prevDefault > 0 && Math.abs(this.defaultDistance - prevDefault) > 0.01) {
+      // Smooth continuous framing ratio across live aspect morphs (zero jarring zoom cliff snaps!)
+      const ratio = clamp(this.targetDistance / prevDefault, 0.55, 1.85);
+      this.targetDistance = clamp(this.defaultDistance * ratio, MIN_DISTANCE, MAX_DISTANCE);
+      if (this.reducedMotion) {
+        this.distance = this.targetDistance;
+      }
     }
 
     this.syncThreeCamera();
   }
 
-  private recomputeDefaultDistance(): void {
-    const compactLandscape = isCompactLandscapeViewport(this.cssWidth, this.cssHeight);
-    const aspect = this.cssWidth / Math.max(1, this.cssHeight);
-    if (compactLandscape) {
-      this.defaultDistance = 26.5;
-    } else if (this.isCompact) {
-      // Narrow portrait needs slightly more pullback so horizontal clearing stays readable
-      this.defaultDistance = clamp(34.0 + (0.6 - Math.min(aspect, 0.6)) * 16, 30, 42);
-    } else if (aspect >= 2.4) {
-      // 32:9 super-ultrawide diorama framing
-      this.defaultDistance = 28.0;
-    } else {
-      this.defaultDistance = 30.0;
+  /**
+   * Applies foldable tabletop posture projection offset via `threeCamera.setViewOffset(...)`
+   * so the focal 3D island diorama centers naturally inside the upper hinge pane!
+   */
+  public applyFoldPosture(metrics: ViewportMetrics): void {
+    this.cssWidth = Math.max(1, metrics.inlineSize);
+    this.cssHeight = Math.max(1, metrics.blockSize);
+    this.threeCamera.aspect = this.cssWidth / this.cssHeight;
+    this.applyFoldPostureInternal(metrics);
+    this.syncThreeCamera();
+  }
+
+  private applyFoldPostureInternal(metrics: ViewportMetrics): void {
+    const hinge = metrics.hingeRect;
+    if (
+      metrics.foldPosture === 'tabletop' &&
+      hinge !== null &&
+      Number.isFinite(hinge.top) &&
+      hinge.top > 0
+    ) {
+      const upperPaneH = clamp(hinge.top, this.cssHeight * 0.25, this.cssHeight * 0.85);
+      const upperCenterY = upperPaneH * 0.5;
+      // Positive offsetY shifts the projected optical axis UP from cssHeight/2 to upperCenterY
+      const offsetY = clamp(this.cssHeight * 0.5 - upperCenterY, 0, this.cssHeight * 0.35);
+      this.tabletopOffsetY = offsetY;
+      this.threeCamera.setViewOffset(
+        this.cssWidth,
+        this.cssHeight,
+        0,
+        offsetY,
+        this.cssWidth,
+        this.cssHeight,
+      );
+      return;
     }
+
+    this.tabletopOffsetY = 0;
+    this.threeCamera.clearViewOffset();
+    this.threeCamera.updateProjectionMatrix();
+  }
+
+  public getDefaultDistance(): number {
+    return this.defaultDistance;
+  }
+
+  private recomputeDefaultDistance(): void {
+    // Pure continuous aspect-compensated framing (zero 900px / 560px tier cliffs!)
+    const aspect = this.cssWidth / Math.max(1, this.cssHeight);
+    const aspectComp = clamp(1.0 + Math.max(0, 1.35 - aspect) * 0.42, 1.0, 1.38);
+    const wideEase = clamp(1.0 - Math.max(0, aspect - 1.85) * 0.035, 0.94, 1.0);
+    this.defaultDistance = 29.0 * aspectComp * wideEase;
   }
 
   public orbitYawBy(deltaRad: number): void {

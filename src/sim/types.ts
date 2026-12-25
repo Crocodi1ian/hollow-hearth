@@ -2,49 +2,62 @@ import type { ContentRegistries } from '../content/registry.ts';
 import type { SimulationEventBus } from '../core/events.ts';
 import type { SeededRng } from '../core/prng.ts';
 import type { SpatialHashGrid } from '../core/spatialHash.ts';
-import type {
-  BiomeId,
-  BuildingId,
-  CommandResult,
-  CropId,
-  DifficultyPreset,
-  EnemyId,
-  EntityId,
-  JobId,
-  MapSizePreset,
-  MoonModifier,
-  ObstacleKind,
-  OnboardingStepId,
-  PetId,
-  Phase,
-  ProjectileKind,
-  RecipeId,
-  ResourceId,
-  ResourceWallet,
-  ScheduleBlock,
-  SeedWallet,
-  ShrineId,
-  SimSpeed,
-  SpeechTopic,
-  StartPreset,
-  TowerTargeting,
-  TraitId,
-  VillagerArchetypeId,
-  VillagerMood,
-  WarmthTier,
-  WeatherId,
-  WildlifeId,
-  WorldLayer,
+import {
+  DEFAULT_SANDBOX_RULES,
+  type BiomeId,
+  type BuildingId,
+  type CommandResult,
+  type CropId,
+  type DifficultyPreset,
+  type EmergentEventId,
+  type EnemyId,
+  type EntityId,
+  type GrovePlantKind,
+  type JobId,
+  type MapSizePreset,
+  type MoodletId,
+  type MoonModifier,
+  type ObstacleKind,
+  type OnboardingStepId,
+  type PetId,
+  type Phase,
+  type ProjectileKind,
+  type RecipeId,
+  type ResourceId,
+  type ResourceWallet,
+  type RumorKind,
+  type SandboxRules,
+  type ScheduleBlock,
+  type SeedWallet,
+  type ShrineId,
+  type SimSpeed,
+  type SpeechTopic,
+  type StartPreset,
+  type TerraformToolId,
+  type TowerTargeting,
+  type TraitId,
+  type UtilityActionId,
+  type VillagerArchetypeId,
+  type VillagerMood,
+  type WarmthTier,
+  type WeatherId,
+  type WildlifeId,
+  type WildlifeOfferingResourceId,
+  type WorldLayer,
 } from '../core/types.ts';
 import type {
   CavePortal,
   CavernGrid,
+  ChemistryGrid,
   IWorldState,
   PathHandle,
   PathWaypoint,
   WaterfallAnchor,
   WorldGrid,
 } from '../world/types.ts';
+
+export { DEFAULT_SANDBOX_RULES };
+export type { RumorKind, SandboxRules, WildlifeOfferingResourceId };
 
 export interface BuildingEntity {
   readonly id: EntityId;
@@ -113,6 +126,106 @@ export interface CozyFavor {
   readonly rewardFriendship: number;
 }
 
+export interface VillagerNeeds {
+  warmth: number; // 0..100
+  nourishment: number; // 0..100
+  rest: number; // 0..100
+  belonging: number; // 0..100
+  craft: number; // 0..100
+  wonder: number; // 0..100
+}
+
+export interface MoodletInstance {
+  readonly id: MoodletId;
+  readonly label: string;
+  readonly delta: number;
+  expiresTick: number;
+  readonly sourceTag?: string;
+}
+
+export type MemoryKind =
+  | 'fought_fire'
+  | 'storm_huddle'
+  | 'shared_bonfire'
+  | 'received_gift'
+  | 'discovered_spot'
+  | 'wish_granted';
+
+export interface MemoryEntry {
+  readonly kind: MemoryKind;
+  readonly partnerId?: EntityId;
+  readonly summary: string;
+  readonly tx: number;
+  readonly ty: number;
+  readonly layer: WorldLayer;
+  readonly day: number;
+  readonly valence: number; // -10..+20
+}
+
+export interface RumorEntry {
+  readonly id: string;
+  readonly kind: RumorKind;
+  readonly text: string;
+  readonly tx: number;
+  readonly ty: number;
+  readonly layer: WorldLayer;
+  readonly originVillagerId: EntityId;
+  hops: number;
+  readonly expiresDay: number;
+  sharedWithPlayer: boolean;
+}
+
+export type VillagerWishKind =
+  | 'place_near_landmark'
+  | 'place_in_biome'
+  | 'terraform_landscape'
+  | 'place_building'
+  | 'gift_item'
+  | 'harvest_crop';
+
+export interface VillagerWish {
+  readonly id: string;
+  readonly kind: VillagerWishKind;
+  readonly title: string;
+  readonly objectiveText: string; // Always explicit human-readable text (resolves BUG-2)
+  readonly targetId: string;
+  readonly targetTx?: number;
+  readonly targetTy?: number;
+  readonly targetRadius?: number;
+  readonly requiredCount: number;
+  progress: number;
+  readonly rewardEmbers: number;
+  readonly rewardFriendship: number;
+}
+
+export interface PeddlerOffer {
+  readonly giveResource: ResourceId;
+  readonly giveAmount: number;
+  readonly receiveResource: ResourceId;
+  readonly receiveAmount: number;
+  purchased: boolean;
+}
+
+export interface ActiveEmergentEvent {
+  readonly id: EmergentEventId;
+  readonly label: string;
+  readonly description: string;
+  readonly focusX: number;
+  readonly focusY: number;
+  readonly startedTick: number;
+  readonly endsTick: number;
+  readonly peddlerOffers?: readonly PeddlerOffer[];
+}
+
+export interface WildlifeOffering {
+  readonly id: EntityId;
+  readonly resourceId: WildlifeOfferingResourceId;
+  readonly tx: number;
+  readonly ty: number;
+  readonly spawnedTick: number;
+  remainingCharges: number;
+}
+
 export interface VillagerEntity {
   readonly id: EntityId;
   readonly archetypeId: VillagerArchetypeId | string;
@@ -147,11 +260,23 @@ export interface VillagerEntity {
   wearingCloak: boolean;
   shelteredInCave: boolean;
 
+  // Legacy mirrored scalars (synced from `needs` for smooth backward compatibility)
   warmth: number;
   rest: number;
   social: number;
   mood: VillagerMood;
   spookedTimer: number;
+
+  // Rev 5.0 IAUS Utility AI, Moodlets, Episodic Memories, Rumors & Wishes
+  needs: VillagerNeeds;
+  currentAction: UtilityActionId;
+  actionLabel: string;
+  actionCommitUntilTick: number;
+  carryingWaterBucket: boolean;
+  moodlets: MoodletInstance[];
+  memories: MemoryEntry[];
+  rumors: RumorEntry[];
+  activeWish: VillagerWish | null;
 
   playerFriendship: number;
   chattedToday: boolean;
@@ -282,7 +407,9 @@ export type WildlifeStateKind =
   | 'shelter'
   | 'emerge'
   | 'burrow'
-  | 'leap';
+  | 'leap'
+  | 'curled'
+  | 'forage_offering';
 
 export interface WildlifeEntity {
   readonly id: EntityId;
@@ -301,6 +428,9 @@ export interface WildlifeEntity {
   stateTimer: number;
   homeX: number;
   homeY: number;
+  tameLevel: number; // 0..3 individual trust/tame stage
+  curledByFire?: boolean;
+  targetOfferingId?: EntityId | null;
 }
 
 export interface FloraBloomEvent {
@@ -406,14 +536,18 @@ export interface LightEmitterSnapshot {
     | 'crop'
     | 'cavern_lantern'
     | 'crystal'
-    | 'portal';
+    | 'portal'
+    | 'bonfire'
+    | 'lantern_arch'
+    | 'fire';
 }
 
 export interface SimState {
-  readonly saveVersion: 4;
+  readonly saveVersion: 5;
   tick: number;
   nextEntityId: EntityId;
   readonly world: IWorldState;
+  readonly chemistry: ChemistryGrid;
   readonly rngSim: SeededRng;
   readonly rngWeather: SeededRng;
   readonly rngEcology: SeededRng;
@@ -430,11 +564,18 @@ export interface SimState {
   peacefulMode: boolean;
   moonModifier: MoonModifier;
   isLanternNight: boolean;
+  sandboxRules: SandboxRules;
 
   activeLayer: WorldLayer;
   weather: WeatherState;
   discoveredPortalsCount: number;
   deepheartCleansed: boolean;
+
+  activeEvent: ActiveEmergentEvent | null;
+  lastEventEndDay: number;
+  wildlifeTrust: Record<WildlifeId, number>;
+  wildlifeOfferings: WildlifeOffering[];
+  discoveredRumors: RumorEntry[];
 
   wallet: ResourceWallet;
   seeds: SeedWallet;
@@ -490,6 +631,7 @@ export interface SimState {
   uiRevision: number;
 }
 
+export type SimStateV5 = SimState;
 export type SimStateV4 = SimState;
 
 /**
@@ -507,11 +649,19 @@ export interface WorldSnapshot {
   readonly warmthTier: WarmthTier;
   readonly lighthouseLit: boolean;
   readonly reclaimedPct: number;
+  readonly terrainVersion: number;
+  readonly waterVersion: number;
   readonly miasmaVersion: number;
   readonly seaFogVersion: number;
   readonly cavernVersion: number;
+  readonly chemistryVersion: number;
   readonly grid: WorldGrid;
   readonly cavern: CavernGrid;
+  readonly chemistry: ChemistryGrid;
+  readonly sandboxRules: Readonly<SandboxRules>;
+  readonly activeEvent: ActiveEmergentEvent | null;
+  readonly wildlifeOfferings: readonly WildlifeOffering[];
+  readonly discoveredRumors: readonly RumorEntry[];
   readonly portals: readonly CavePortal[];
   readonly waterfalls: readonly WaterfallAnchor[];
   readonly weather: Readonly<WeatherState>;
@@ -544,6 +694,12 @@ export interface UiViewModel {
   readonly peacefulMode: boolean;
   readonly moonModifier: MoonModifier;
   readonly isLanternNight: boolean;
+  readonly sandboxRules: Readonly<SandboxRules>;
+  readonly activeEvent: ActiveEmergentEvent | null;
+  readonly activeFireCount: number;
+  readonly frozenTileCount: number;
+  readonly wildlifeTrust: Readonly<Record<WildlifeId, number>>;
+  readonly discoveredRumors: readonly RumorEntry[];
   readonly activeLayer: WorldLayer;
   readonly weather: Readonly<WeatherState>;
   readonly portals: readonly CavePortal[];
@@ -592,10 +748,11 @@ export interface NewGameOptions {
   readonly difficulty: DifficultyPreset;
   readonly peacefulMode: boolean;
   readonly startPreset: StartPreset;
+  readonly sandboxRules?: Partial<SandboxRules>;
 }
 
 export interface SimSystemBundle {
-  // Living World, Time, Weather, Wildlife & Caverns (sim-living)
+  // Living World, Time, Weather, Chemistry, Sandbox, Wildlife & Caverns
   stepTime(state: SimState, content: ContentRegistries, bus: SimulationEventBus, dt: number): PhaseTransitionSignal;
   onDayStart(state: SimState, content: ContentRegistries, bus: SimulationEventBus): void;
   resolveDawn(state: SimState, content: ContentRegistries, bus: SimulationEventBus, survived: boolean): DawnSummary;
@@ -607,6 +764,56 @@ export interface SimSystemBundle {
     content: ContentRegistries,
     bus: SimulationEventBus,
     weatherId: WeatherId | null,
+  ): CommandResult;
+  stepChemistry2Hz(
+    state: SimState,
+    content: ContentRegistries,
+    bus: SimulationEventBus,
+    spatialHash: SpatialHashGrid,
+    dtChem: number,
+  ): void;
+  stepChemistry1Hz(
+    state: SimState,
+    content: ContentRegistries,
+    bus: SimulationEventBus,
+    spatialHash: SpatialHashGrid,
+  ): void;
+  igniteBrushfire(
+    state: SimState,
+    bus: SimulationEventBus,
+    tx: number,
+    ty: number,
+    cause: 'lightning' | 'gale_spark' | 'test',
+  ): boolean;
+  douseFire(
+    state: SimState,
+    bus: SimulationEventBus,
+    tx: number,
+    ty: number,
+    by: 'rain' | 'stream' | 'pip' | 'villager' | 'player' | 'burnout',
+    villagerId?: EntityId,
+  ): CommandResult;
+  terraformTile(
+    state: SimState,
+    content: ContentRegistries,
+    bus: SimulationEventBus,
+    tool: TerraformToolId,
+    tx: number,
+    ty: number,
+    groveKind?: GrovePlantKind,
+  ): CommandResult;
+  setSandboxRules(
+    state: SimState,
+    bus: SimulationEventBus,
+    patch: Partial<SandboxRules>,
+  ): CommandResult;
+  leaveWildlifeOffering(
+    state: SimState,
+    content: ContentRegistries,
+    bus: SimulationEventBus,
+    tx: number,
+    ty: number,
+    resourceId: WildlifeOfferingResourceId,
   ): CommandResult;
   stepWildlife10Hz(
     state: SimState,
@@ -651,7 +858,7 @@ export interface SimSystemBundle {
     runDiffusionTick: boolean,
   ): void;
 
-  // Town, Farming, Villagers, Pets & Combat (sim-town-combat)
+  // Town, Farming, Utility AI, Social Memory, Emergent Events, Pets & Combat
   computeOnboardingPointer(state: SimState, content: ContentRegistries): OnboardingPointer | null;
   tendTile(
     state: SimState,
@@ -737,6 +944,55 @@ export interface SimSystemBundle {
     staggerSlot: number,
     spatialHash?: SpatialHashGrid,
   ): void;
+  stepUtilityAi(
+    state: SimState,
+    content: ContentRegistries,
+    bus: SimulationEventBus,
+    spatialHash: SpatialHashGrid,
+    dt: number,
+    staggerSlot: number,
+  ): void;
+  stepSocialMemory1Hz(
+    state: SimState,
+    content: ContentRegistries,
+    bus: SimulationEventBus,
+    spatialHash: SpatialHashGrid,
+  ): void;
+  grantMoodlet(
+    state: SimState,
+    content: ContentRegistries,
+    bus: SimulationEventBus,
+    villager: VillagerEntity,
+    moodletId: MoodletId,
+  ): void;
+  learnRumorFromVillager(
+    state: SimState,
+    bus: SimulationEventBus,
+    villagerId: EntityId,
+    rumorId?: string,
+  ): CommandResult;
+  checkVillagerWishes(
+    state: SimState,
+    content: ContentRegistries,
+    bus: SimulationEventBus,
+  ): void;
+  stepEmergentEvents1Hz(
+    state: SimState,
+    content: ContentRegistries,
+    bus: SimulationEventBus,
+  ): void;
+  acceptPeddlerOffer(
+    state: SimState,
+    content: ContentRegistries,
+    bus: SimulationEventBus,
+    offerIndex: number,
+  ): CommandResult;
+  setActiveEventDebug(
+    state: SimState,
+    content: ContentRegistries,
+    bus: SimulationEventBus,
+    eventId: EmergentEventId | null,
+  ): CommandResult;
   welcomeVisitor(
     state: SimState,
     content: ContentRegistries,

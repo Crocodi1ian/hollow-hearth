@@ -1,4 +1,9 @@
-import type { InputAction, InputCallbacks, TrackpadMode } from './types.ts';
+import type {
+  ActiveInputModality,
+  InputAction,
+  InputCallbacks,
+  TrackpadMode,
+} from './types.ts';
 
 export const TOUCH_HYSTERESIS_MS = 700;
 export const GAMEPAD_DEADZONE = 0.15;
@@ -69,13 +74,66 @@ export type ResizeObserverCtorLike = new (
   callback: (entries: ReadonlyArray<{ readonly contentRect?: DOMRectReadOnly }>) => void,
 ) => ResizeObserverLike;
 
+export interface InputModalityReceiver {
+  setActiveInput(modality: ActiveInputModality): unknown;
+}
+
 export interface InputManagerOptions {
   readonly trackpadMode?: TrackpadMode;
   readonly globalTarget?: EventTarget | null;
   readonly now?: () => number;
   readonly getGamepads?: () => readonly (GamepadLike | null)[];
   readonly resizeObserverCtor?: ResizeObserverCtorLike | null;
+  readonly viewportObserver?: InputModalityReceiver | null;
 }
+
+interface ElementLike {
+  tagName?: string;
+  isContentEditable?: boolean;
+  href?: string;
+  role?: string;
+  tabIndex?: number;
+  parentElement?: ElementLike | null;
+  getAttribute?(name: string): string | null;
+  hasAttribute?(name: string): boolean;
+  closest?(selector: string): Element | null;
+}
+
+const INTERACTIVE_ROLES = new Set<string>([
+  'button',
+  'tab',
+  'menuitem',
+  'menuitemcheckbox',
+  'menuitemradio',
+  'switch',
+  'slider',
+  'checkbox',
+  'radio',
+  'option',
+  'combobox',
+  'link',
+  'spinbutton',
+]);
+
+const ARROW_NAV_ROLES = new Set<string>([
+  'tab',
+  'tablist',
+  'menuitem',
+  'menuitemcheckbox',
+  'menuitemradio',
+  'slider',
+  'radio',
+  'radiogroup',
+  'listbox',
+  'option',
+  'combobox',
+  'spinbutton',
+]);
+
+const INTERACTIVE_CONTROL_SELECTOR =
+  'button, a[href], input, select, textarea, summary, [role="button"], [role="tab"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="switch"], [role="slider"], [role="checkbox"], [role="radio"], [role="option"], [role="combobox"], [role="link"], [contenteditable="true"], [contenteditable=""]';
+
+const DIALOG_SELECTOR = '[role="dialog"], [aria-modal="true"], dialog';
 
 /**
  * Applies a smooth radial deadzone to a 2D analog stick vector, rescaling
@@ -99,12 +157,176 @@ export function applyRadialDeadzone(
   };
 }
 
+function getElementAttr(el: ElementLike, name: string): string | null {
+  if (typeof el.getAttribute === 'function') {
+    try {
+      return el.getAttribute(name);
+    } catch {
+      return null;
+    }
+  }
+  if (name === 'role' && typeof el.role === 'string') return el.role;
+  if (name === 'href' && typeof el.href === 'string') return el.href;
+  return null;
+}
+
+function hasElementAttr(el: ElementLike, name: string): boolean {
+  if (typeof el.hasAttribute === 'function') {
+    try {
+      return el.hasAttribute(name);
+    } catch {
+      return false;
+    }
+  }
+  const val = getElementAttr(el, name);
+  return val !== null && val !== '';
+}
+
+function isContentEditableNode(el: ElementLike): boolean {
+  if (el.isContentEditable) return true;
+  const attr = getElementAttr(el, 'contenteditable');
+  return attr === '' || attr === 'true';
+}
+
+function hasNonNegativeTabIndex(el: ElementLike): boolean {
+  const attr = getElementAttr(el, 'tabindex');
+  if (attr !== null) {
+    const parsed = Number.parseInt(attr, 10);
+    return Number.isFinite(parsed) && parsed >= 0;
+  }
+  return typeof el.tabIndex === 'number' && Number.isFinite(el.tabIndex) && el.tabIndex >= 0;
+}
+
 export function isEditableElement(target: EventTarget | null): boolean {
   if (!target || typeof target !== 'object') return false;
-  const el = target as { tagName?: string; isContentEditable?: boolean };
-  if (el.isContentEditable) return true;
+  const el = target as ElementLike;
+  if (isContentEditableNode(el)) return true;
   const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (typeof el.closest === 'function') {
+    try {
+      if (el.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""]')) {
+        return true;
+      }
+    } catch {
+      // Ignore selector error on mock nodes
+    }
+  }
+  return false;
+}
+
+export function isInsideDialog(target: EventTarget | null): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const el = target as ElementLike;
+  if (typeof el.closest === 'function') {
+    try {
+      return Boolean(el.closest(DIALOG_SELECTOR));
+    } catch {
+      // Fall through to ancestor walk
+    }
+  }
+  let cur: ElementLike | null | undefined = el;
+  while (cur) {
+    const tag = typeof cur.tagName === 'string' ? cur.tagName.toUpperCase() : '';
+    const role = (getElementAttr(cur, 'role') ?? '').toLowerCase();
+    const ariaModal = getElementAttr(cur, 'aria-modal');
+    if (tag === 'DIALOG' || role === 'dialog' || ariaModal === 'true') {
+      return true;
+    }
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+function isDirectlyInteractiveNode(el: ElementLike): boolean {
+  if (isContentEditableNode(el)) return true;
+  const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+  if (
+    tag === 'BUTTON' ||
+    tag === 'INPUT' ||
+    tag === 'SELECT' ||
+    tag === 'TEXTAREA' ||
+    tag === 'SUMMARY'
+  ) {
+    return true;
+  }
+  if (tag === 'A' && hasElementAttr(el, 'href')) {
+    return true;
+  }
+  const role = (getElementAttr(el, 'role') ?? '').toLowerCase();
+  if (role && INTERACTIVE_ROLES.has(role)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * WCAG 2.1.1 / A11Y-1 & A11Y-2 guard: returns true whenever keyboard focus rests on an
+ * interactive HUD control (`button`, `a[href]`, `input`, `select`, `textarea`, `summary`,
+ * ARIA button/tab/menuitem/switch/slider/checkbox/radio, `[contenteditable="true"]`, or any
+ * focusable element inside `[role="dialog"]`), preventing global `Space` and `Enter` bindings
+ * from pausing the simulation or firing 3D canvas clicks behind the UI.
+ */
+export function isInteractiveControl(target: EventTarget | null): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const el = target as ElementLike;
+
+  if (isEditableElement(target)) return true;
+  if (isDirectlyInteractiveNode(el)) return true;
+
+  if (typeof el.closest === 'function') {
+    try {
+      if (el.closest(INTERACTIVE_CONTROL_SELECTOR)) {
+        return true;
+      }
+    } catch {
+      // Fall through to ancestor walk
+    }
+  }
+
+  let cur: ElementLike | null | undefined = el.parentElement;
+  while (cur) {
+    if (isDirectlyInteractiveNode(cur)) return true;
+    cur = cur.parentElement;
+  }
+
+  // Any focusable element inside `[role="dialog"]` / `[aria-modal="true"]` / `<dialog>`
+  if (isInsideDialog(target)) {
+    let dlgCur: ElementLike | null | undefined = el;
+    while (dlgCur) {
+      const tag = typeof dlgCur.tagName === 'string' ? dlgCur.tagName.toUpperCase() : '';
+      const role = (getElementAttr(dlgCur, 'role') ?? '').toLowerCase();
+      if (tag === 'DIALOG' || role === 'dialog') {
+        break;
+      }
+      if (hasNonNegativeTabIndex(dlgCur)) {
+        return true;
+      }
+      dlgCur = dlgCur.parentElement;
+    }
+  }
+
+  return false;
+}
+
+function usesNativeArrowNavigation(target: EventTarget | null): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const el = target as ElementLike;
+  if (isEditableElement(target)) return true;
+  const role = (getElementAttr(el, 'role') ?? '').toLowerCase();
+  if (role && ARROW_NAV_ROLES.has(role)) return true;
+  if (typeof el.closest === 'function') {
+    try {
+      return Boolean(
+        el.closest(
+          '[role="tab"], [role="tablist"], [role="menuitem"], [role="slider"], [role="radiogroup"], [role="listbox"], [role="combobox"], select, input[type="range"]',
+        ),
+      );
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 function clamp(v: number, min: number, max: number): number {
@@ -145,24 +367,17 @@ function defaultResizeObserverCtor(): ResizeObserverCtorLike | null {
 }
 
 /**
- * Unified Rev 4.0 multi-device 3D diorama input controller:
+ * Unified Rev 5.0 multi-device 3D diorama input controller:
  * - Zero `getBoundingClientRect()` calls on `pointermove` / `wheel` / `pollGamepad`:
  *   caches stage bounds once on attach and refreshes via `ResizeObserver` + `resize`/`scroll`.
- * - PointerEvents: 1-finger tap/pan/fling/hold-drag paint-tend, 2-finger pinch-zoom + midpoint pan
- *   + 2-finger twist orbital yaw, mouse left-click/paint-tend, right-drag 3D orbital yaw
- *   (or right-click tap cancel; Shift+Right-Drag / Middle-Drag / Space+Left-Drag pan).
- * - Laptop trackpad: ctrlKey pinch-zoom + 2-finger pan (`auto`) vs direct zoom (`zoom`).
- * - Hybrid touch hysteresis (`700ms`) for OLED touchscreen laptops.
- * - Collision-free keyboard hotkeys:
- *   - Pan: `WASD` / `Arrow` keys
- *   - 3D Orbital Yaw: `Q`/`E`, `[`/`]`, `Shift+A`/`Shift+D`, `Shift+ArrowLeft`/`Shift+ArrowRight`
- *   - Reset Orbit: `Backspace` / `\`
- *   - Camera Home + Reset Orbit: `R` / `Home` / `0` (fixes Rev 3 `[H]` vs `[R]` bug)
- *   - Surface <-> Cavern Layer Toggle: `V` (fires `onToggleLayer` if supplied, else `onAction('toggle_layer')`)
- *   - Field Guide / Almanac: `G` / `H` / `?`
- *   - Drawers/Tools: `B` Build/Tend, `T` Town, `P` Pets, `C` Cabin, `M` Minimap, `O`/`,` Settings, `N` Dusk Bell, `F` Speed, `Space`/`Pause` Pause
- * - Gamepad API polling (`0.15` radial deadzones): L-stick pan, R-stick Y zoom + R-stick X orbit,
- *   LB/RB orbit yaw, LB+RB chord layer toggle, LT/RT zoom, L3 home, R3 dusk bell, D-pad focus nav.
+ * - WCAG 2.1.1 / A11Y-1 & A11Y-2 compliant: `Space` & `Enter` strictly respect
+ *   `isInteractiveControl(target)` and never pause the sim or click the 3D world when a HUD
+ *   button, tab, select, slider, link, or dialog control owns keyboard focus.
+ * - Keyboard 3D World Reticle (`Alt+W` or `setReticleActive(true)`): steps tile-by-tile on
+ *   arrow keys / WASD and activates the targeted world tile on `Enter` ONLY when the canvas/stage
+ *   or body owns focus; `Escape` cleanly closes overlays and exits reticle mode.
+ * - Live active input modality tracking (`mouse | touch | keyboard | gamepad`) notifying
+ *   `AdaptiveViewportObserver` and `onInputModalityChange` seamlessly with 700ms touch hysteresis.
  */
 export class InputManager {
   private readonly stageEl: HTMLElement;
@@ -170,6 +385,7 @@ export class InputManager {
   private readonly globalTarget: EventTarget | null;
   private readonly now: () => number;
   private readonly getGamepads: () => readonly (GamepadLike | null)[];
+  private readonly viewportObserver: InputModalityReceiver | null;
 
   private trackpadMode: TrackpadMode;
   private disposed = false;
@@ -179,9 +395,13 @@ export class InputManager {
   private cachedRect: CachedStageRect = { left: 0, top: 0, width: 1280, height: 800 };
   private resizeObserver: ResizeObserverLike | null = null;
 
-  // Hybrid touch hysteresis state
+  // Hybrid touch hysteresis & live modality state
   private touchActive = false;
+  private activeModality: ActiveInputModality = 'mouse';
   private lastTouchEventAt = -Infinity;
+
+  // Keyboard 3D World Reticle state
+  private reticleActive = false;
 
   // Active touch map (pointerId -> client coords)
   private readonly activeTouches = new Map<number, { x: number; y: number }>();
@@ -232,6 +452,7 @@ export class InputManager {
           : null;
     this.now = options?.now ?? defaultNow;
     this.getGamepads = options?.getGamepads ?? defaultGetGamepads;
+    this.viewportObserver = options?.viewportObserver ?? null;
 
     // Seed cached DOMRect ONCE on setup (never inside pointermove!)
     this.refreshStageRect();
@@ -286,6 +507,18 @@ export class InputManager {
     return this.touchActive;
   }
 
+  getActiveModality(): ActiveInputModality {
+    return this.activeModality;
+  }
+
+  isReticleActive(): boolean {
+    return this.reticleActive;
+  }
+
+  setReticleActive(active: boolean): void {
+    this.reticleActive = active;
+  }
+
   /**
    * Returns the ResizeObserver-cached stage bounding rect with zero DOM reflow.
    */
@@ -335,6 +568,7 @@ export class InputManager {
     const leftStick = applyRadialDeadzone(pad.axes[0] ?? 0, pad.axes[1] ?? 0, GAMEPAD_DEADZONE);
     if (leftStick.x !== 0 || leftStick.y !== 0) {
       this.unlockAudioOnce();
+      this.notifyModality('gamepad');
       if (Math.hypot(leftStick.x, leftStick.y) > 0.35) {
         this.gamepadFocusActive = false;
       }
@@ -348,12 +582,14 @@ export class InputManager {
     const rightStick = applyRadialDeadzone(pad.axes[2] ?? 0, pad.axes[3] ?? 0, GAMEPAD_DEADZONE);
     if (rightStick.x !== 0) {
       this.unlockAudioOnce();
+      this.notifyModality('gamepad');
       this.callbacks.onOrbitDelta?.({
         yawRad: -rightStick.x * GAMEPAD_ORBIT_SPEED_RAD * safeDt,
       });
     }
     if (rightStick.y !== 0) {
       this.unlockAudioOnce();
+      this.notifyModality('gamepad');
       const factor = Math.exp(-rightStick.y * GAMEPAD_ZOOM_SPEED * safeDt);
       const center = this.getCachedStageCenter();
       this.callbacks.onZoomAtScreen(factor, center.x, center.y);
@@ -366,6 +602,7 @@ export class InputManager {
       const wasPressed = this.prevButtons[idx];
       if (pressed) {
         this.unlockAudioOnce();
+        this.notifyModality('gamepad');
         this.gamepadFocusActive = true;
         if (!wasPressed) {
           this.dpadHoldTimers[idx] = DPAD_INITIAL_REPEAT_DELAY;
@@ -400,6 +637,7 @@ export class InputManager {
     if (lbNow && rbNow) {
       if (!this.shoulderChordConsumed && (!lbPrev || !rbPrev)) {
         this.unlockAudioOnce();
+        this.notifyModality('gamepad');
         this.shoulderChordConsumed = true;
         this.triggerLayerToggle();
       }
@@ -418,6 +656,7 @@ export class InputManager {
 
       if (pressed && !wasPressed) {
         this.unlockAudioOnce();
+        this.notifyModality('gamepad');
         const mapped = GAMEPAD_BUTTON_MAP[idx];
         if (mapped) {
           if (idx === 0) {
@@ -473,6 +712,13 @@ export class InputManager {
     }
   }
 
+  private notifyModality(modality: ActiveInputModality): void {
+    if (this.activeModality === modality) return;
+    this.activeModality = modality;
+    this.callbacks.onInputModalityChange?.(modality);
+    this.viewportObserver?.setActiveInput(modality);
+  }
+
   private triggerLayerToggle(): void {
     if (this.callbacks.onToggleLayer) {
       this.callbacks.onToggleLayer();
@@ -519,12 +765,40 @@ export class InputManager {
         this.touchActive = true;
         this.callbacks.onTouchActiveChange(true);
       }
-    } else if (pointerType === 'mouse' && t - this.lastTouchEventAt > TOUCH_HYSTERESIS_MS) {
+      this.notifyModality('touch');
+    } else if (
+      (pointerType === 'mouse' || pointerType === 'pen') &&
+      t - this.lastTouchEventAt > TOUCH_HYSTERESIS_MS
+    ) {
       if (this.touchActive) {
         this.touchActive = false;
         this.callbacks.onTouchActiveChange(false);
       }
+      this.notifyModality('mouse');
     }
+  }
+
+  /**
+   * Returns true when keyboard focus belongs to the 3D world canvas/stage or document body
+   * (never an interactive HUD control or modal dialog).
+   */
+  private isWorldFocusOwner(target: EventTarget | null): boolean {
+    if (!target) return true;
+    if (isInteractiveControl(target) || isInsideDialog(target)) return false;
+    if (target === this.globalTarget || target === this.stageEl) return true;
+    if (typeof document !== 'undefined') {
+      if (target === document || target === document.body || target === document.documentElement) {
+        return true;
+      }
+    }
+    if (typeof Node !== 'undefined' && target instanceof Node) {
+      if (typeof this.stageEl.contains === 'function' && this.stageEl.contains(target)) {
+        return true;
+      }
+    }
+    const el = target as ElementLike;
+    const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+    return tag === 'BODY' || tag === 'HTML' || tag === 'CANVAS' || tag === 'MAIN';
   }
 
   private readonly onContextMenu = (ev: Event): void => {
@@ -842,6 +1116,7 @@ export class InputManager {
     const ev = rawEv as WheelEvent;
     ev.preventDefault();
     this.unlockAudioOnce();
+    this.updateTouchHysteresis('mouse');
 
     // 1. Trackpad pinch-to-zoom (browsers synthesize ctrlKey + fractional deltaY)
     if (ev.ctrlKey) {
@@ -874,24 +1149,97 @@ export class InputManager {
 
   private readonly onKeyDown = (rawEv: Event): void => {
     const ev = rawEv as KeyboardEvent;
-    if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
 
-    if (isEditableElement(ev.target)) {
-      if (ev.key === 'Escape') {
-        this.callbacks.onAction('cancel');
-      }
+    // Alt+W toggles Keyboard 3D World Reticle from anywhere outside text inputs
+    if (
+      ev.altKey &&
+      !ev.ctrlKey &&
+      !ev.metaKey &&
+      (ev.key === 'w' || ev.key === 'W' || ev.code === 'KeyW') &&
+      !isEditableElement(ev.target)
+    ) {
+      ev.preventDefault();
+      this.unlockAudioOnce();
+      this.notifyModality('keyboard');
+      this.reticleActive = !this.reticleActive;
+      this.callbacks.onAction('toggle_reticle');
       return;
     }
 
-    this.unlockAudioOnce();
+    if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
 
+    // Escape cleanly dismisses drawers/modals/popovers/reticle regardless of focus target,
+    // yielding when an active focus-trap/dialog already handled Escape (`ev.defaultPrevented`)
+    // so focus restoration back to the triggering control never races global cancel.
+    if (ev.key === 'Escape') {
+      this.notifyModality('keyboard');
+      if (ev.defaultPrevented) {
+        return;
+      }
+      if (this.reticleActive) {
+        this.reticleActive = false;
+      }
+      this.callbacks.onAction('cancel');
+      return;
+    }
+
+    if (isEditableElement(ev.target)) {
+      return;
+    }
+
+    // Notify live keyboard modality for non-modifier keys
+    if (ev.key !== 'Shift' && ev.key !== 'Control' && ev.key !== 'Alt' && ev.key !== 'Meta') {
+      this.notifyModality('keyboard');
+    }
+
+    const interactiveTarget = isInteractiveControl(ev.target);
+    const worldOwnsFocus = this.isWorldFocusOwner(ev.target);
+
+    // FIX A11Y-1: Never hijack Space when a HUD button, tab, switch, link, or dialog control has focus!
     if (ev.code === 'Space' || ev.key === ' ') {
+      if (interactiveTarget || !worldOwnsFocus) {
+        return;
+      }
+      this.unlockAudioOnce();
       ev.preventDefault();
       if (!this.spaceHeld) {
         this.spaceHeld = true;
         this.spaceDragged = false;
       }
       return;
+    }
+
+    // FIX A11Y-2: Never fire world primary_act / reticle_act on Enter when a HUD control or dialog owns focus!
+    if (ev.key === 'Enter') {
+      if (interactiveTarget || !worldOwnsFocus) {
+        return;
+      }
+      this.unlockAudioOnce();
+      this.callbacks.onAction(this.reticleActive ? 'reticle_act' : 'primary_act');
+      return;
+    }
+
+    // Never hijack native arrow navigation on tabs, sliders, menuitems, listboxes, or selects
+    if (
+      (ev.key === 'ArrowUp' ||
+        ev.key === 'ArrowDown' ||
+        ev.key === 'ArrowLeft' ||
+        ev.key === 'ArrowRight') &&
+      usesNativeArrowNavigation(ev.target)
+    ) {
+      return;
+    }
+
+    this.unlockAudioOnce();
+
+    // Keyboard 3D World Reticle directional stepping when reticle mode is active and canvas owns focus
+    if (this.reticleActive && worldOwnsFocus && !ev.shiftKey) {
+      const reticleAction = this.mapKeyToReticleMove(ev.key);
+      if (reticleAction) {
+        ev.preventDefault();
+        this.callbacks.onAction(reticleAction);
+        return;
+      }
     }
 
     const action = this.mapKeyToAction(ev.key, ev.code, Boolean(ev.shiftKey));
@@ -923,14 +1271,43 @@ export class InputManager {
   private readonly onKeyUp = (rawEv: Event): void => {
     const ev = rawEv as KeyboardEvent;
     if (ev.code === 'Space' || ev.key === ' ') {
+      const wasHeldOnWorld = this.spaceHeld;
       const didDrag = this.spaceDragged;
       this.spaceHeld = false;
       this.spaceDragged = false;
-      if (!didDrag && !isEditableElement(ev.target)) {
+      if (
+        wasHeldOnWorld &&
+        !didDrag &&
+        !isInteractiveControl(ev.target) &&
+        this.isWorldFocusOwner(ev.target)
+      ) {
         this.callbacks.onAction('toggle_pause');
       }
     }
   };
+
+  private mapKeyToReticleMove(key: string): InputAction | null {
+    switch (key) {
+      case 'ArrowUp':
+      case 'w':
+      case 'W':
+        return 'reticle_up';
+      case 'ArrowDown':
+      case 's':
+      case 'S':
+        return 'reticle_down';
+      case 'ArrowLeft':
+      case 'a':
+      case 'A':
+        return 'reticle_left';
+      case 'ArrowRight':
+      case 'd':
+      case 'D':
+        return 'reticle_right';
+      default:
+        return null;
+    }
+  }
 
   private mapKeyToAction(key: string, code: string, shiftKey: boolean): InputAction | null {
     switch (key) {
@@ -970,13 +1347,17 @@ export class InputManager {
       case '-':
       case '_':
         return 'zoom_out';
-      case 'Enter':
-        return 'primary_act';
       case 'Escape':
         return 'cancel';
       case 'b':
       case 'B':
         return 'toggle_build';
+      case 'l':
+      case 'L':
+        return 'toggle_terraform';
+      case 'x':
+      case 'X':
+        return 'toggle_sandbox';
       case 't':
       case 'T':
         return 'toggle_town';

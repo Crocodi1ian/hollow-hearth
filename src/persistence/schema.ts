@@ -2,16 +2,25 @@ import {
   BIOME_IDS,
   BUILDING_IDS,
   CROP_IDS,
+  EMERGENT_EVENT_IDS,
   ENEMY_IDS,
   JOB_IDS,
+  MOODLET_IDS,
   OBSTACLE_KINDS,
   ONBOARDING_STEP_IDS,
   PET_IDS,
   RESOURCE_IDS,
+  RUMOR_KINDS,
+  SANDBOX_FRONTIER_MODES,
+  SANDBOX_TIME_FLOWS,
+  SANDBOX_WEATHER_INTENSITIES,
+  SANDBOX_WILDLIFE_ABUNDANCES,
   SHRINE_IDS,
   TRAIT_IDS,
+  UTILITY_ACTION_IDS,
   WEATHER_IDS,
   WILDLIFE_IDS,
+  WILDLIFE_OFFERING_RESOURCES,
   type BiomeId,
   type BuildingId,
   type CropId,
@@ -25,33 +34,44 @@ import {
   type Phase,
   type ProjectileKind,
   type ResourceId,
+  type SandboxRules,
   type ScheduleBlock,
   type ShrineId,
   type SimSpeed,
   type SpeechTopic,
   type TowerTargeting,
   type TraitId,
+  type UtilityActionId,
   type VillagerMood,
   type WildlifeId,
   type WorldLayer,
 } from '../core/types.ts';
 import type {
   ActiveBuffs,
+  ActiveEmergentEvent,
   CozyFavor,
   DawnSummary,
   FloraBloomEvent,
+  MemoryEntry,
+  MoodletInstance,
   OnboardingState,
   PendingVisitor,
+  RumorEntry,
   SimState,
+  VillagerNeeds,
+  VillagerWish,
   WaveForecast,
   WaveSpawnEntry,
   WeatherState,
+  WildlifeOffering,
   WildlifeStateKind,
 } from '../sim/types.ts';
 
 // ─── Canonical Storage & Portable Save Code Constants ────────────────────────
-export const SAVE_VERSION = 4 as const;
+export const SAVE_VERSION = 5 as const;
 
+export const SAVE_KEY_V5 = 'hollow_hearth_save_v5';
+export const SAVE_BACKUP_KEY_V5 = 'hollow_hearth_save_v5_backup';
 export const SAVE_KEY_V4 = 'hollow_hearth_save_v4';
 export const SAVE_BACKUP_KEY_V4 = 'hollow_hearth_save_v4_backup';
 export const SAVE_KEY_V3 = 'hollow_hearth_save_v3';
@@ -60,6 +80,8 @@ export const LEGACY_SAVE_KEY_V2 = 'hollow_hearth_save_v2';
 export const LEGACY_SAVE_KEY_V1 = 'hollow_hearth_save_v1';
 export const LEGACY_BACKUP_KEY = 'hollow_hearth_legacy_backup';
 
+export const HH5_COMPRESSED_PREFIX = 'HH5.';
+export const HH5_UNCOMPRESSED_PREFIX = 'HH5U.';
 export const HH4_COMPRESSED_PREFIX = 'HH4.';
 export const HH4_UNCOMPRESSED_PREFIX = 'HH4U.';
 export const HH3_COMPRESSED_PREFIX = 'HH3.';
@@ -334,20 +356,32 @@ export interface LegacyV2State extends LegacyBaseState {
   tiles: LegacyV2Tile[][];
 }
 
-// ─── Frozen Rev 3.0 Save Payload Shapes ──────────────────────────────────────
+// ─── Frozen Rev 3.0 & Rev 4.0 Save Payload Shapes ────────────────────────────
 export type TileDeltaRecord = [idx: number, flags: number];
 export type AddedObstacleRecord = [tx: number, ty: number, kind: ObstacleKind, hp: number];
 export type PartialFogRecord = [idx: number, value1000: number];
 
 /**
- * Sparse surface terrain override emitted for auto-terraced tiles (e.g. v3 -> v4 migration)
- * so subsequent HH4 saves preserve exact terraced elevations and walkable pads on reload.
+ * Sparse surface terrain override emitted for auto-terraced tiles (e.g. v3 -> v4 migration).
  */
 export type SurfaceTerrainOverrideRecord = [
   idx: number,
   terrainId: number,
   elevation100: number,
   slope1000: number,
+];
+
+/**
+ * Sparse Rev 5.0 live terraforming delta record:
+ * `[idx, terrainId, elevation100, slope1000, waterDepth100, canopyDensity]`.
+ */
+export type TerraformDeltaRecord = [
+  idx: number,
+  terrainId: number,
+  elevation100: number,
+  slope1000: number,
+  waterDepth100: number,
+  canopyDensity: number,
 ];
 
 export interface SerializedBuffsV3 {
@@ -578,7 +612,7 @@ export interface SavePayloadV3 {
   waveQueue: WaveSpawnEntry[];
 }
 
-// ─── Rev 4.0 Multi-Layer Living Island Save Payload ──────────────────────────
+// ─── Frozen Rev 4.0 Multi-Layer Living Island Save Payload ───────────────────
 export interface SerializedBuildingV4 extends SerializedBuilding {
   layer: WorldLayer;
   crystalLensInstalled?: boolean;
@@ -725,6 +759,62 @@ export interface SavePayloadV4 {
   waveQueue: WaveSpawnEntry[];
 }
 
+// ─── Rev 5.0 Systemic Sandbox, Chemistry & Emergent Life-Sim Save Payload ───
+export interface SerializedChemistryV5 {
+  ashRle?: string; // 0..1000
+  fertilityRle?: string; // 0..1500
+  fertilityDeltas?: PartialFogRecord[]; // sparse [idx, val1000] (0..1500) deltas from baseline
+  iceRle?: string; // 0..255
+  iceMaskRle?: string; // 0..255 (exact frozen walkability hysteresis mask)
+  fireRle?: string; // 0..255
+  heatRle?: string; // 0..1000
+  frostRle?: string; // 0..1000
+  aromaRle?: string; // 0..1000
+  soundRle?: string; // 0..1000
+}
+
+export interface SerializedVillagerV5 extends SerializedVillagerV4 {
+  needs: VillagerNeeds;
+  currentAction: UtilityActionId;
+  actionLabel: string;
+  actionCommitUntilTick: number;
+  carryingWaterBucket: boolean;
+  moodlets: MoodletInstance[];
+  memories: MemoryEntry[];
+  rumors: RumorEntry[];
+  activeWish: VillagerWish | null;
+}
+
+export interface SerializedWildlifeV5 extends SerializedWildlifeV4 {
+  tameLevel: number;
+  curledByFire?: boolean;
+  targetOfferingId?: EntityId | null;
+}
+
+export interface SavePayloadV5
+  extends Omit<SavePayloadV4, 'version' | 'worldConfig' | 'villagers' | 'wildlife'> {
+  version: 5;
+  worldConfig: {
+    seed: string;
+    width: number;
+    height: number;
+    generatorVersion: 4 | 5;
+  };
+
+  // Rev 5.0 Sandbox, World Chemistry, Social & Emergent Event State
+  sandboxRules: SandboxRules;
+  chemistry?: SerializedChemistryV5;
+  terraformDeltas?: TerraformDeltaRecord[];
+  wildlifeTrust: Partial<Record<WildlifeId, number>>;
+  wildlifeOfferings: WildlifeOffering[];
+  discoveredRumors: RumorEntry[];
+  activeEvent: ActiveEmergentEvent | null;
+  lastEventEndDay: number;
+
+  villagers: SerializedVillagerV5[];
+  wildlife: SerializedWildlifeV5[];
+}
+
 // ─── Primitive Type Guards ───────────────────────────────────────────────────
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -820,7 +910,7 @@ const LEGACY_PROJECTILE_KINDS = new Set<string>([
   'cabin_ward',
 ]);
 
-// ─── Rev 3.0 & Rev 4.0 Validation Enum Sets ──────────────────────────────────
+// ─── Rev 3.0 / Rev 4.0 / Rev 5.0 Validation Enum Sets ────────────────────────
 const PHASES = new Set<string>(['day', 'dusk', 'night', 'dawn_summary']);
 const DIFFICULTIES = new Set<string>(['cozy_breeze', 'standard_hearth', 'spooky_challenge']);
 const MOON_MODIFIERS = new Set<string>([
@@ -845,7 +935,33 @@ const SHRINES = new Set<string>(SHRINE_IDS);
 const TRAITS = new Set<string>(TRAIT_IDS);
 const WEATHERS = new Set<string>(WEATHER_IDS);
 const WILDLIFE_KINDS = new Set<string>(WILDLIFE_IDS);
-const WILDLIFE_STATES = new Set<string>([
+const WILDLIFE_OFFERING_RES = new Set<string>(WILDLIFE_OFFERING_RESOURCES);
+const MOODLET_SET = new Set<string>(MOODLET_IDS);
+const EMERGENT_EVENT_SET = new Set<string>(EMERGENT_EVENT_IDS);
+const UTILITY_ACTION_SET = new Set<string>(UTILITY_ACTION_IDS);
+const RUMOR_KIND_SET = new Set<string>(RUMOR_KINDS);
+const SANDBOX_WEATHER_SET = new Set<string>(SANDBOX_WEATHER_INTENSITIES);
+const SANDBOX_WILDLIFE_SET = new Set<string>(SANDBOX_WILDLIFE_ABUNDANCES);
+const SANDBOX_FRONTIER_SET = new Set<string>(SANDBOX_FRONTIER_MODES);
+const SANDBOX_TIME_SET = new Set<string>(SANDBOX_TIME_FLOWS);
+
+const MEMORY_KINDS = new Set<string>([
+  'fought_fire',
+  'storm_huddle',
+  'shared_bonfire',
+  'received_gift',
+  'discovered_spot',
+  'wish_granted',
+]);
+const WISH_KINDS = new Set<string>([
+  'place_near_landmark',
+  'place_in_biome',
+  'terraform_landscape',
+  'place_building',
+  'gift_item',
+  'harvest_crop',
+]);
+const WILDLIFE_STATES_V4 = new Set<string>([
   'graze',
   'roam',
   'drink',
@@ -855,6 +971,11 @@ const WILDLIFE_STATES = new Set<string>([
   'emerge',
   'burrow',
   'leap',
+]);
+const WILDLIFE_STATES_V5 = new Set<string>([
+  ...WILDLIFE_STATES_V4,
+  'curled',
+  'forage_offering',
 ]);
 const FLORA_BLOOM_KINDS = new Set<string>(['wildflower', 'glowcap']);
 const PROJECTILE_KINDS = new Set<string>([
@@ -914,7 +1035,7 @@ const DIRECTIONS = new Set<string>([
   'northwest',
 ]);
 
-// ─── RLE Reclaimed Bitset Codec ──────────────────────────────────────────────
+// ─── RLE Bitset, Quantized Float & Byte Codecs ───────────────────────────────
 /**
  * Encodes the reclaimed territory bitset (`miasma[i] < threshold`) into a compact
  * alternating run-length string: `"<initialBit>;<run0>,<run1>,..."`.
@@ -940,10 +1061,6 @@ export function encodeReclaimedRle(miasma: Float32Array, threshold = 0.35): stri
   return `${firstBit};${runs.join(',')}`;
 }
 
-/**
- * Decodes an alternating run-length bitset string into a Uint8Array of 0/1 bits.
- * Returns null if the format is invalid or total run length does not equal expectedLen.
- */
 export function decodeReclaimedRle(rle: string, expectedLen: number): Uint8Array | null {
   if (typeof rle !== 'string' || !isNonNegInt(expectedLen)) return null;
   if (expectedLen === 0) return rle === '' ? new Uint8Array(0) : null;
@@ -982,14 +1099,13 @@ export function decodeReclaimedRle(rle: string, expectedLen: number): Uint8Array
     bit = bit === 1 ? 0 : 1;
   }
 
-  // Reject trailing comma
   if (rle.charCodeAt(n - 1) === 44) return null;
   if (cursor !== expectedLen) return null;
   return out;
 }
 
 /**
- * Encodes a [0..maxScale/1000] Float32Array into compact quantized integer run-length format:
+ * Encodes a [0..maxVal/1000] Float32Array into compact quantized integer run-length format:
  * `"val:count,val,val:count"` where `val = Math.round(v * 1000)` and `:1` is omitted for singletons.
  */
 export function encodeQuantizedRle(values: Float32Array, maxVal = 1000): string {
@@ -1018,10 +1134,6 @@ export function encodeQuantizedRle(values: Float32Array, maxVal = 1000): string 
   return parts.join(',');
 }
 
-/**
- * Decodes a quantized integer RLE string back into a Uint16Array of quantized values [0..maxVal].
- * Returns null if malformed or total decoded length !== expectedLen.
- */
 export function decodeQuantizedRle(
   rle: string,
   expectedLen: number,
@@ -1080,6 +1192,42 @@ export function decodeQuantizedRle(
   }
 
   return cursor === expectedLen ? out : null;
+}
+
+/**
+ * Encodes a `Uint8Array` (e.g. chemistry `ice`, `iceMask`, `fire`) into compact integer RLE.
+ */
+export function encodeByteRle(values: Uint8Array): string {
+  const len = values.length;
+  if (len === 0) return '';
+  let cur = values[0];
+  let runLen = 1;
+  const parts: string[] = [];
+  for (let i = 1; i < len; i++) {
+    const v = values[i];
+    if (v === cur) {
+      runLen++;
+    } else {
+      parts.push(runLen === 1 ? `${cur}` : `${cur}:${runLen}`);
+      cur = v;
+      runLen = 1;
+    }
+  }
+  parts.push(runLen === 1 ? `${cur}` : `${cur}:${runLen}`);
+  return parts.join(',');
+}
+
+/**
+ * Decodes a byte RLE string (`0..255`) back into an exact `Uint8Array`.
+ */
+export function decodeByteRle(rle: string, expectedLen: number): Uint8Array | null {
+  const decoded = decodeQuantizedRle(rle, expectedLen, 255);
+  if (!decoded) return null;
+  const out = new Uint8Array(expectedLen);
+  for (let i = 0; i < expectedLen; i++) {
+    out[i] = decoded[i];
+  }
+  return out;
 }
 
 // ─── Legacy v1 & v2 Validators (100% faithful to Rev 2.0 storage) ────────────
@@ -1416,7 +1564,7 @@ export function validateLegacyV2State(data: unknown): data is LegacyV2State {
   return true;
 }
 
-// ─── Shared v3/v4 Sub-Validators ─────────────────────────────────────────────
+// ─── Shared v3 / v4 / v5 Sub-Validators ──────────────────────────────────────
 function validateDawnSummary(summary: unknown): boolean {
   if (!isRecord(summary)) return false;
   return (
@@ -1568,10 +1716,169 @@ function validateWeatherState(weather: unknown): weather is WeatherState {
   return true;
 }
 
+function validateSandboxRules(rules: unknown): rules is SandboxRules {
+  if (!isRecord(rules)) return false;
+  return (
+    isBool(rules.creativeFreeBuild) &&
+    typeof rules.weatherIntensity === 'string' &&
+    SANDBOX_WEATHER_SET.has(rules.weatherIntensity) &&
+    typeof rules.wildlifeAbundance === 'string' &&
+    SANDBOX_WILDLIFE_SET.has(rules.wildlifeAbundance) &&
+    isBool(rules.wildfireSparks) &&
+    isBool(rules.cozyFireSafeHomes) &&
+    typeof rules.frontierMode === 'string' &&
+    SANDBOX_FRONTIER_SET.has(rules.frontierMode) &&
+    typeof rules.timeFlow === 'string' &&
+    SANDBOX_TIME_SET.has(rules.timeFlow)
+  );
+}
+
+function validateRumorEntry(r: unknown, width: number, height: number): boolean {
+  if (!isRecord(r)) return false;
+  return (
+    typeof r.id === 'string' &&
+    r.id.length > 0 &&
+    typeof r.kind === 'string' &&
+    RUMOR_KIND_SET.has(r.kind) &&
+    typeof r.text === 'string' &&
+    isNonNegInt(r.tx) &&
+    r.tx < width &&
+    isNonNegInt(r.ty) &&
+    r.ty < height &&
+    isWorldLayer(r.layer) &&
+    isPosInt(r.originVillagerId) &&
+    isNonNegInt(r.hops) &&
+    isPosInt(r.expiresDay) &&
+    isBool(r.sharedWithPlayer)
+  );
+}
+
+function validateVillagerNeeds(needs: unknown): boolean {
+  if (!isRecord(needs)) return false;
+  const checkNeed = (v: unknown): boolean => isNonNegNum(v) && v <= 100;
+  return (
+    checkNeed(needs.warmth) &&
+    checkNeed(needs.nourishment) &&
+    checkNeed(needs.rest) &&
+    checkNeed(needs.belonging) &&
+    checkNeed(needs.craft) &&
+    checkNeed(needs.wonder)
+  );
+}
+
+function validateMoodletInstance(m: unknown): boolean {
+  if (!isRecord(m)) return false;
+  return (
+    typeof m.id === 'string' &&
+    MOODLET_SET.has(m.id) &&
+    typeof m.label === 'string' &&
+    isFiniteNum(m.delta) &&
+    isNonNegInt(m.expiresTick) &&
+    (m.sourceTag === undefined || typeof m.sourceTag === 'string')
+  );
+}
+
+function validateMemoryEntry(m: unknown, width: number, height: number): boolean {
+  if (!isRecord(m)) return false;
+  return (
+    typeof m.kind === 'string' &&
+    MEMORY_KINDS.has(m.kind) &&
+    (m.partnerId === undefined || isPosInt(m.partnerId)) &&
+    typeof m.summary === 'string' &&
+    isNonNegInt(m.tx) &&
+    m.tx < width &&
+    isNonNegInt(m.ty) &&
+    m.ty < height &&
+    isWorldLayer(m.layer) &&
+    isPosInt(m.day) &&
+    isFiniteNum(m.valence)
+  );
+}
+
+function validateVillagerWish(w: unknown, width: number, height: number): boolean {
+  if (!isRecord(w)) return false;
+  return (
+    typeof w.id === 'string' &&
+    w.id.length > 0 &&
+    typeof w.kind === 'string' &&
+    WISH_KINDS.has(w.kind) &&
+    typeof w.title === 'string' &&
+    typeof w.objectiveText === 'string' &&
+    w.objectiveText.length > 0 &&
+    typeof w.targetId === 'string' &&
+    (w.targetTx === undefined || (isNonNegInt(w.targetTx) && w.targetTx < width)) &&
+    (w.targetTy === undefined || (isNonNegInt(w.targetTy) && w.targetTy < height)) &&
+    (w.targetRadius === undefined || isPosNum(w.targetRadius)) &&
+    isPosInt(w.requiredCount) &&
+    isNonNegInt(w.progress) &&
+    isNonNegNum(w.rewardEmbers) &&
+    isNonNegNum(w.rewardFriendship)
+  );
+}
+
+function validateActiveEmergentEvent(ev: unknown): boolean {
+  if (!isRecord(ev)) return false;
+  if (
+    typeof ev.id !== 'string' ||
+    !EMERGENT_EVENT_SET.has(ev.id) ||
+    typeof ev.label !== 'string' ||
+    typeof ev.description !== 'string' ||
+    !isFiniteNum(ev.focusX) ||
+    !isFiniteNum(ev.focusY) ||
+    !isNonNegInt(ev.startedTick) ||
+    !isNonNegInt(ev.endsTick)
+  ) {
+    return false;
+  }
+  if (ev.peddlerOffers !== undefined) {
+    if (!Array.isArray(ev.peddlerOffers)) return false;
+    for (const offer of ev.peddlerOffers) {
+      if (!isRecord(offer)) return false;
+      if (
+        typeof offer.giveResource !== 'string' ||
+        !RESOURCES.has(offer.giveResource) ||
+        !isPosNum(offer.giveAmount) ||
+        typeof offer.receiveResource !== 'string' ||
+        !RESOURCES.has(offer.receiveResource) ||
+        !isPosNum(offer.receiveAmount) ||
+        !isBool(offer.purchased)
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function validateSerializedChemistryV5(chem: unknown, tileCount: number): boolean {
+  if (!isRecord(chem)) return false;
+  const checkQuantized = (val: unknown, maxVal: number): boolean => {
+    if (val === undefined) return true;
+    return typeof val === 'string' && decodeQuantizedRle(val, tileCount, maxVal) !== null;
+  };
+  const checkByte = (val: unknown): boolean => {
+    if (val === undefined) return true;
+    return typeof val === 'string' && decodeByteRle(val, tileCount) !== null;
+  };
+  return (
+    checkQuantized(chem.ashRle, 1000) &&
+    checkQuantized(chem.fertilityRle, 1500) &&
+    (chem.fertilityDeltas === undefined ||
+      validatePartialFogArray(chem.fertilityDeltas, tileCount, 1500)) &&
+    checkByte(chem.iceRle) &&
+    checkByte(chem.iceMaskRle) &&
+    checkByte(chem.fireRle) &&
+    checkQuantized(chem.heatRle, 1000) &&
+    checkQuantized(chem.frostRle, 1000) &&
+    checkQuantized(chem.aromaRle, 1000) &&
+    checkQuantized(chem.soundRle, 1000)
+  );
+}
+
 function validateCommonPayloadCore(
   data: Record<string, unknown>,
-  expectedVersion: 3 | 4,
-  expectedGeneratorVersion: 3 | 4,
+  expectedVersion: 3 | 4 | 5,
+  allowedGeneratorVersions: readonly number[],
 ): { width: number; height: number; tileCount: number } | null {
   if (data.version !== expectedVersion) return null;
 
@@ -1589,7 +1896,8 @@ function validateCommonPayloadCore(
     wc.height > 256 ||
     wc.width % 16 !== 0 ||
     wc.height % 16 !== 0 ||
-    wc.generatorVersion !== expectedGeneratorVersion
+    typeof wc.generatorVersion !== 'number' ||
+    !allowedGeneratorVersions.includes(wc.generatorVersion)
   ) {
     return null;
   }
@@ -1636,7 +1944,6 @@ function validateCommonPayloadCore(
     return null;
   }
 
-  // Buffs (common v3 fields; v4 checks extra fields separately)
   if (!isRecord(data.buffs)) return null;
   if (
     !isNonNegNum(data.buffs.ciderDaysLeft) ||
@@ -1648,7 +1955,6 @@ function validateCommonPayloadCore(
     return null;
   }
 
-  // Onboarding
   if (!isRecord(data.onboarding)) return null;
   const ob = data.onboarding;
   if (
@@ -1672,7 +1978,6 @@ function validateCommonPayloadCore(
     return null;
   }
 
-  // Stats & NightStats
   if (!isRecord(data.stats)) return null;
   if (
     !isNonNegInt(data.stats.totalNightsSurvived) ||
@@ -1702,7 +2007,6 @@ function validateCommonPayloadCore(
     return null;
   }
 
-  // Surface world deltas
   if (typeof data.reclaimedRle !== 'string') return null;
   if (decodeReclaimedRle(data.reclaimedRle, tileCount) === null) return null;
 
@@ -1728,8 +2032,11 @@ function validateCommonEntities(
   width: number,
   height: number,
   tileCount: number,
-  requireV4Fields: boolean,
+  versionMode: 3 | 4 | 5,
 ): boolean {
+  const requireV4Fields = versionMode >= 4;
+  const requireV5Fields = versionMode >= 5;
+
   // Buildings
   if (!Array.isArray(data.buildings)) return false;
   for (const b of data.buildings) {
@@ -1871,6 +2178,31 @@ function validateCommonEntities(
     if (requireV4Fields) {
       if (!isWorldLayer(v.layer) || !isBool(v.wearingCloak) || !isBool(v.shelteredInCave)) {
         return false;
+      }
+    }
+    if (requireV5Fields) {
+      if (
+        !validateVillagerNeeds(v.needs) ||
+        typeof v.currentAction !== 'string' ||
+        !UTILITY_ACTION_SET.has(v.currentAction) ||
+        typeof v.actionLabel !== 'string' ||
+        !isNonNegInt(v.actionCommitUntilTick) ||
+        !isBool(v.carryingWaterBucket) ||
+        !Array.isArray(v.moodlets) ||
+        !Array.isArray(v.memories) ||
+        !Array.isArray(v.rumors) ||
+        (v.activeWish !== null && !validateVillagerWish(v.activeWish, width, height))
+      ) {
+        return false;
+      }
+      for (const m of v.moodlets) {
+        if (!validateMoodletInstance(m)) return false;
+      }
+      for (const mem of v.memories) {
+        if (!validateMemoryEntry(mem, width, height)) return false;
+      }
+      for (const rum of v.rumors) {
+        if (!validateRumorEntry(rum, width, height)) return false;
       }
     }
     for (const val of Object.values(v.bonds)) {
@@ -2026,40 +2358,29 @@ function validateCommonEntities(
   return true;
 }
 
-// ─── Frozen Rev 3.0 SavePayloadV3 Strict Validator ───────────────────────────
-export function validateSavePayloadV3(data: unknown): data is SavePayloadV3 {
-  if (!isRecord(data)) return false;
-  const dims = validateCommonPayloadCore(data, 3, 3);
-  if (!dims) return false;
-  return validateCommonEntities(data, dims.width, dims.height, dims.tileCount, false);
-}
-
-// ─── Rev 4.0 SavePayloadV4 Strict Validator ──────────────────────────────────
-export function validateSavePayloadV4(data: unknown): data is SavePayloadV4 {
-  if (!isRecord(data)) return false;
-  const dims = validateCommonPayloadCore(data, 4, 4);
-  if (!dims) return false;
-  const { width, height, tileCount } = dims;
-
+function validateV4LayerExtensions(
+  data: Record<string, unknown>,
+  width: number,
+  height: number,
+  tileCount: number,
+  versionMode: 4 | 5,
+): boolean {
   if (!isRngTuple(data.rngWeatherState) || !isRngTuple(data.rngEcologyState)) return false;
   if (!isWorldLayer(data.activeLayer)) return false;
   if (!validateWeatherState(data.weather)) return false;
   if (!isNonNegNum(data.frostwardDaysRemaining)) return false;
   if (!isBool(data.deepheartCleansed)) return false;
 
-  // Rev 4 extra buffs
   const buffs = data.buffs as Record<string, unknown>;
   if (!isNonNegNum(buffs.frostwardDaysLeft) || !isBool(buffs.deepheartShieldToday)) {
     return false;
   }
 
-  // Discovered cave portal IDs
   if (!Array.isArray(data.discoveredPortalIds)) return false;
   for (const pid of data.discoveredPortalIds) {
     if (!isPosInt(pid)) return false;
   }
 
-  // Optional surface wetness & auto-terracing terrain overrides
   if (data.wetnessRle !== undefined) {
     if (typeof data.wetnessRle !== 'string') return false;
     if (decodeQuantizedRle(data.wetnessRle, tileCount, 1000) === null) return false;
@@ -2088,7 +2409,6 @@ export function validateSavePayloadV4(data: unknown): data is SavePayloadV4 {
     }
   }
 
-  // Subterranean Cavern Delta
   if (!isRecord(data.cavernDelta)) return false;
   const cd = data.cavernDelta;
   if (!validateTileFlagDeltas(cd.tileFlagDeltas, tileCount)) return false;
@@ -2101,10 +2421,9 @@ export function validateSavePayloadV4(data: unknown): data is SavePayloadV4 {
     return false;
   }
 
-  // Common layer-aware entities
-  if (!validateCommonEntities(data, width, height, tileCount, true)) return false;
+  if (!validateCommonEntities(data, width, height, tileCount, versionMode)) return false;
 
-  // Wildlife
+  const allowedWildlifeStates = versionMode === 5 ? WILDLIFE_STATES_V5 : WILDLIFE_STATES_V4;
   if (!Array.isArray(data.wildlife)) return false;
   for (const w of data.wildlife) {
     if (!isRecord(w)) return false;
@@ -2120,16 +2439,26 @@ export function validateSavePayloadV4(data: unknown): data is SavePayloadV4 {
       !isFiniteNum(w.vx) ||
       !isFiniteNum(w.vy) ||
       typeof w.state !== 'string' ||
-      !WILDLIFE_STATES.has(w.state) ||
+      !allowedWildlifeStates.has(w.state) ||
       !isNonNegNum(w.stateTimer) ||
       !isFiniteNum(w.homeX) ||
       !isFiniteNum(w.homeY)
     ) {
       return false;
     }
+    if (versionMode === 5) {
+      if (!isNonNegNum(w.tameLevel) || w.tameLevel > 3) return false;
+      if (w.curledByFire !== undefined && !isBool(w.curledByFire)) return false;
+      if (
+        w.targetOfferingId !== undefined &&
+        w.targetOfferingId !== null &&
+        !isPosInt(w.targetOfferingId)
+      ) {
+        return false;
+      }
+    }
   }
 
-  // Flora blooms
   if (!Array.isArray(data.floraBlooms)) return false;
   for (const fb of data.floraBlooms) {
     if (!isRecord(fb)) return false;
@@ -2146,6 +2475,99 @@ export function validateSavePayloadV4(data: unknown): data is SavePayloadV4 {
       return false;
     }
   }
+
+  return true;
+}
+
+// ─── Frozen Rev 3.0 SavePayloadV3 Strict Validator ───────────────────────────
+export function validateSavePayloadV3(data: unknown): data is SavePayloadV3 {
+  if (!isRecord(data)) return false;
+  const dims = validateCommonPayloadCore(data, 3, [3]);
+  if (!dims) return false;
+  return validateCommonEntities(data, dims.width, dims.height, dims.tileCount, 3);
+}
+
+// ─── Frozen Rev 4.0 SavePayloadV4 Strict Validator ───────────────────────────
+export function validateSavePayloadV4(data: unknown): data is SavePayloadV4 {
+  if (!isRecord(data)) return false;
+  const dims = validateCommonPayloadCore(data, 4, [4]);
+  if (!dims) return false;
+  return validateV4LayerExtensions(data, dims.width, dims.height, dims.tileCount, 4);
+}
+
+// ─── Rev 5.0 SavePayloadV5 Strict Validator ──────────────────────────────────
+export function validateSavePayloadV5(data: unknown): data is SavePayloadV5 {
+  if (!isRecord(data)) return false;
+  const dims = validateCommonPayloadCore(data, 5, [4, 5]);
+  if (!dims) return false;
+  const { width, height, tileCount } = dims;
+
+  if (!validateV4LayerExtensions(data, width, height, tileCount, 5)) return false;
+
+  if (!validateSandboxRules(data.sandboxRules)) return false;
+
+  if (data.chemistry !== undefined && !validateSerializedChemistryV5(data.chemistry, tileCount)) {
+    return false;
+  }
+
+  if (data.terraformDeltas !== undefined) {
+    if (!Array.isArray(data.terraformDeltas)) return false;
+    for (const rec of data.terraformDeltas) {
+      if (
+        !Array.isArray(rec) ||
+        rec.length !== 6 ||
+        !isNonNegInt(rec[0]) ||
+        rec[0] >= tileCount ||
+        !isNonNegInt(rec[1]) ||
+        rec[1] > 32 ||
+        !isInt(rec[2]) ||
+        rec[2] < -1000 ||
+        rec[2] > 4000 ||
+        !isNonNegInt(rec[3]) ||
+        rec[3] > 10000 ||
+        !isNonNegInt(rec[4]) ||
+        rec[4] > 500 ||
+        !isNonNegInt(rec[5]) ||
+        rec[5] > 255
+      ) {
+        return false;
+      }
+    }
+  }
+
+  if (!isRecord(data.wildlifeTrust)) return false;
+  for (const [k, v] of Object.entries(data.wildlifeTrust)) {
+    if (!WILDLIFE_KINDS.has(k) || !isNonNegNum(v) || v > 100) return false;
+  }
+
+  if (!Array.isArray(data.wildlifeOfferings)) return false;
+  for (const off of data.wildlifeOfferings) {
+    if (!isRecord(off)) return false;
+    if (
+      !isPosInt(off.id) ||
+      typeof off.resourceId !== 'string' ||
+      !WILDLIFE_OFFERING_RES.has(off.resourceId) ||
+      !isNonNegInt(off.tx) ||
+      off.tx >= width ||
+      !isNonNegInt(off.ty) ||
+      off.ty >= height ||
+      !isNonNegInt(off.spawnedTick) ||
+      !isNonNegInt(off.remainingCharges)
+    ) {
+      return false;
+    }
+  }
+
+  if (!Array.isArray(data.discoveredRumors)) return false;
+  for (const rum of data.discoveredRumors) {
+    if (!validateRumorEntry(rum, width, height)) return false;
+  }
+
+  if (data.activeEvent !== null && !validateActiveEmergentEvent(data.activeEvent)) {
+    return false;
+  }
+
+  if (!isNonNegNum(data.lastEventEndDay)) return false;
 
   return true;
 }

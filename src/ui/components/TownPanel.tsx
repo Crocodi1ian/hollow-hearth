@@ -1,20 +1,24 @@
 import type { JSX } from 'preact';
 import { useState } from 'preact/hooks';
 import { formatClockHour } from '../../core/clock.ts';
+import type { ContentRegistries } from '../../content/registry.ts';
 import type { EntityId, JobId, ResourceId, ScheduleBlock, VillagerMood } from '../../core/types.ts';
-import type { VillagerEntity } from '../../sim/types.ts';
+import type { CozyFavor, VillagerEntity } from '../../sim/types.ts';
 import { useHud } from '../context.ts';
 import {
   CavernArchIcon,
   Check,
   Crosshair,
+  Droplets,
   Gift,
   HeartPips,
   Home,
   JobIcon,
   LanternIcon,
+  MapPin,
   MessageCircle,
   ResourceIcon,
+  ScrollText,
   Shield,
   Sparkles,
   StarPips,
@@ -118,10 +122,43 @@ function scheduleBlockLabel(block: ScheduleBlock): string {
   }
 }
 
-/**
- * Elevated 24-Hour SVG Circadian Schedule Wheel showing live clock hand,
- * active schedule block, AND Storm Shelter / Cavern Mining state!
- */
+/** Synthesizes explicit human-readable text if a migrated villager carries only a legacy CozyFavor (kills BUG-2 forever!). */
+function describeFallbackFavor(favor: CozyFavor, content: ContentRegistries): {
+  readonly title: string;
+  readonly objectiveText: string;
+} {
+  switch (favor.kind) {
+    case 'gift_item': {
+      const label = content.resources.tryGet(favor.targetId)?.label ?? favor.targetId;
+      return {
+        title: `Craving ${label}`,
+        objectiveText: `Gift ${favor.requiredCount} ${label}`,
+      };
+    }
+    case 'harvest_crop': {
+      const label = content.crops.tryGet(favor.targetId)?.label ?? favor.targetId;
+      return {
+        title: `Fresh ${label} Harvest`,
+        objectiveText: `Harvest ${favor.requiredCount} ${label}`,
+      };
+    }
+    case 'place_building': {
+      const label = content.buildings.tryGet(favor.targetId)?.label ?? favor.targetId;
+      return {
+        title: `Build ${label}`,
+        objectiveText: `Place ${favor.requiredCount} ${label} in town`,
+      };
+    }
+    case 'pet_companion': {
+      const label = content.pets.tryGet(favor.targetId)?.name ?? 'a Companion';
+      return {
+        title: `Cozy Companion Cuddle`,
+        objectiveText: `Pet ${label} ${favor.requiredCount} time`,
+      };
+    }
+  }
+}
+
 function CircadianWheel({
   villager,
   clockHour,
@@ -132,13 +169,15 @@ function CircadianWheel({
   const wedges = villager.jobId === 'night_watch' ? NIGHT_WATCH_WEDGES : DAY_SCHEDULE_WEDGES;
   const handEnd = polarToCart(64, 64, 53, clockHour);
 
-  const liveOverlayBadge = villager.shelteredInCave
-    ? 'Cave Shelter'
-    : villager.layer === 1
-      ? 'Cavern Shift'
-      : villager.wearingCloak
-        ? 'Storm Cloak'
-        : null;
+  const liveOverlayBadge = villager.carryingWaterBucket
+    ? 'Bucket Brigade'
+    : villager.shelteredInCave
+      ? 'Cave Shelter'
+      : villager.layer === 1
+        ? 'Cavern Shift'
+        : villager.wearingCloak
+          ? 'Storm Cloak'
+          : null;
 
   return (
     <div class="hh-schedule-wheel-box">
@@ -148,7 +187,7 @@ function CircadianWheel({
         viewBox="0 0 128 128"
         class="hh-schedule-svg"
         role="img"
-        aria-label={`24-hour circadian schedule for ${villager.name}: currently ${scheduleBlockLabel(villager.scheduleBlock)}`}
+        aria-label={`24-hour circadian rhythm for ${villager.name}: ${formatVillagerActivityCopy(villager)}`}
       >
         <circle cx="64" cy="64" r="56" fill="#130e24" stroke="rgba(246,183,86,0.3)" stroke-width="1.2" />
         {wedges.map((w) => {
@@ -165,7 +204,6 @@ function CircadianWheel({
           );
         })}
 
-        {/* Hour cardinal markers */}
         <text x="64" y="18" text-anchor="middle" fill="#e6dccd" font-size="9" font-weight="600">
           00
         </text>
@@ -179,7 +217,6 @@ function CircadianWheel({
           18
         </text>
 
-        {/* Live Clock Hand */}
         <line
           x1="64"
           y1="64"
@@ -193,17 +230,27 @@ function CircadianWheel({
         <text x="64" y="62" text-anchor="middle" fill="#f5ebdc" font-size="11" font-weight="700">
           {formatClockHour(clockHour)}
         </text>
-        <text x="64" y="75" text-anchor="middle" fill="#b9adc9" font-size="8.5">
+        <text x="64" y="75" text-anchor="middle" fill="#d6cce8" font-size="8.5">
           {villager.layer === 1 ? 'Cavern' : villager.indoors ? 'Indoors' : 'Outdoors'}
         </text>
       </svg>
 
       <div class="hh-schedule-caption">
-        <strong>{scheduleBlockLabel(villager.scheduleBlock)}</strong>
-        <span class="hh-muted-note">{formatVillagerActivityCopy(villager)}</span>
+        <strong data-testid="villager-action-label">{formatVillagerActivityCopy(villager)}</strong>
+        <span class="hh-muted-note">{scheduleBlockLabel(villager.scheduleBlock)}</span>
         {liveOverlayBadge && (
-          <span class={villager.layer === 1 || villager.shelteredInCave ? 'hh-tag hh-tag--mint' : 'hh-tag hh-tag--gold'}>
-            {villager.layer === 1 || villager.shelteredInCave ? (
+          <span
+            class={
+              villager.carryingWaterBucket
+                ? 'hh-tag hh-tag--warn'
+                : villager.layer === 1 || villager.shelteredInCave
+                  ? 'hh-tag hh-tag--mint'
+                  : 'hh-tag hh-tag--gold'
+            }
+          >
+            {villager.carryingWaterBucket ? (
+              <Droplets size={12} />
+            ) : villager.layer === 1 || villager.shelteredInCave ? (
               <CavernArchIcon size={12} />
             ) : (
               <Shield size={12} />
@@ -273,6 +320,7 @@ function VillagerRosterRow({
               </>
             )}
           </div>
+          <div class="hh-muted-note">{formatVillagerActivityCopy(v)}</div>
         </div>
 
         <div class="hh-roster-quick">
@@ -294,7 +342,7 @@ function VillagerRosterRow({
           Assign job for {v.name}
         </label>
         <div class="hh-job-select-wrap">
-          {v.jobId ? <JobIcon jobId={v.jobId} size={15} /> : <Users size={15} color="#b9adc9" />}
+          {v.jobId ? <JobIcon jobId={v.jobId} size={15} /> : <Users size={15} color="#d6cce8" />}
           <select
             id={`job-select-${v.id}`}
             data-testid={`job-select-${v.id}`}
@@ -326,7 +374,7 @@ function VillagerRosterRow({
           class="hh-btn hh-btn--secondary hh-btn--xs"
           onClick={() => onInspect(v.id)}
         >
-          Card
+          Mind
         </button>
       </div>
     </div>
@@ -363,6 +411,14 @@ export function TownPanel(): JSX.Element {
     store.setFollowingEntity({ entityId: v.id, kind: 'villager' });
     callbacks.onFollowEntity(v.id, 'villager');
     callbacks.onFocusWorld(v.x, v.y, false);
+  };
+
+  const handleFocusLocation = (tx: number, ty: number, layer: 0 | 1): void => {
+    callbacks.onUiClick();
+    if (layer !== store.activeLayerSignal.peek()) {
+      callbacks.onToggleLayer?.(layer);
+    }
+    callbacks.onFocusWorld(tx + 0.5, ty + 0.5, false);
   };
 
   return (
@@ -416,7 +472,7 @@ export function TownPanel(): JSX.Element {
       })}
 
       {/* Job Balance Strip */}
-      <div class="hh-job-strip" aria-label="Active Jobs">
+      <div class="hh-job-strip" role="group" aria-label="Active Jobs">
         {content.jobs.all().map((jDef) => {
           const count = jobCounts[jDef.id] ?? 0;
           return (
@@ -433,11 +489,11 @@ export function TownPanel(): JSX.Element {
       </div>
 
       {/* 3 Clean Sub-Tabs */}
-      <div class="hh-subtabs" role="tablist">
+      <div class="hh-subtabs" role="tablist" aria-label="Township Views">
         {(
           [
             { id: 'roster', label: 'Roster & Jobs' },
-            { id: 'card', label: 'Character Card' },
+            { id: 'card', label: 'Mind & Wishes' },
             { id: 'constellation', label: 'Bonds Web' },
           ] as const
         ).map((t) => (
@@ -445,6 +501,7 @@ export function TownPanel(): JSX.Element {
             key={t.id}
             type="button"
             role="tab"
+            data-town-subtab={t.id}
             aria-selected={subTab === t.id}
             class={subTab === t.id ? 'hh-subtab-btn is-active' : 'hh-subtab-btn'}
             onClick={() => {
@@ -493,9 +550,33 @@ export function TownPanel(): JSX.Element {
             .filter((r) => r.giftBasePoints > 0 && Math.floor(wallet[r.id] ?? 0) > 0);
           const mood = moodMeta(v.mood);
 
+          const needs = v.needs ?? {
+            warmth: v.warmth,
+            nourishment: 75,
+            rest: v.rest,
+            belonging: v.social,
+            craft: 70,
+            wonder: 65,
+          };
+
+          const needBars = [
+            { id: 'warmth', label: 'Warmth', val: needs.warmth, cls: 'is-warmth' },
+            { id: 'nourishment', label: 'Nourishment', val: needs.nourishment, cls: 'is-nourish' },
+            { id: 'rest', label: 'Rest', val: needs.rest, cls: 'is-rest' },
+            { id: 'belonging', label: 'Belonging', val: needs.belonging, cls: 'is-social' },
+            { id: 'craft', label: 'Craft', val: needs.craft, cls: 'is-craft' },
+            { id: 'wonder', label: 'Wonder', val: needs.wonder, cls: 'is-wonder' },
+          ] as const;
+
+          const moodlets = v.moodlets ?? [];
+          const memories = v.memories ?? [];
+          const rumors = v.rumors ?? [];
+          const unsharedRumors = rumors.filter((r) => !r.sharedWithPlayer);
+          const wish = v.activeWish;
+          const fallbackFavor = !wish && v.activeFavor ? describeFallbackFavor(v.activeFavor, content) : null;
+
           return (
-            <div class="hh-char-card">
-              {/* Selector Pills when multiple villagers exist */}
+            <div class="hh-char-card" data-testid="villager-mind-card">
               {villagers.length > 1 && (
                 <div class="hh-pill-scroll">
                   {villagers.map((other) => (
@@ -542,17 +623,13 @@ export function TownPanel(): JSX.Element {
                 </div>
               </div>
 
-              {/* Elevated 24h SVG Circadian Wheel */}
+              {/* Circadian Rhythm + Live Utility AI Thought Label */}
               <CircadianWheel villager={v} clockHour={time.clockHour} />
 
-              {/* Warmth / Rest / Social Bars */}
-              <div class="hh-needs-grid">
-                {[
-                  { label: 'Warmth', val: v.warmth, cls: 'is-warmth' },
-                  { label: 'Rest', val: v.rest, cls: 'is-rest' },
-                  { label: 'Social', val: v.social, cls: 'is-social' },
-                ].map((need) => (
-                  <div key={need.label} class="hh-need-row">
+              {/* All 6 Continuous IAUS Need Meters */}
+              <div class="hh-needs-grid hh-needs-grid--six" data-testid="villager-six-needs">
+                {needBars.map((need) => (
+                  <div key={need.id} class="hh-need-row" data-need-id={need.id}>
                     <div class="hh-need-head">
                       <span>{need.label}</span>
                       <span class="hh-num">{Math.round(need.val)}%</span>
@@ -567,7 +644,113 @@ export function TownPanel(): JSX.Element {
                 ))}
               </div>
 
-              {/* Friendship & Favorite Gift Quick-Give */}
+              {/* Glowing Storybook Moodlets Tray */}
+              <div class="hh-mind-section" data-testid="villager-moodlets">
+                <div class="hh-section-label">Active Moodlets</div>
+                {moodlets.length > 0 ? (
+                  <div class="hh-moodlet-tray">
+                    {moodlets.map((m) => {
+                      const def = content.moodlets.tryGet(m.id);
+                      const isPos = m.delta >= 0;
+                      return (
+                        <span
+                          key={m.id}
+                          class={isPos ? 'hh-moodlet-chip is-positive' : 'hh-moodlet-chip is-negative'}
+                          title={def?.description ?? m.label}
+                        >
+                          <span>{m.label}</span>
+                          <strong class="hh-num">{isPos ? `+${m.delta}` : m.delta}</strong>
+                        </span>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div class="hh-muted-note">Feeling calm and steady in the autumn breeze.</div>
+                )}
+              </div>
+
+              {/* Explicit World-Aware Villager Wish (Fixes BUG-2 Permanently!) */}
+              {wish ? (
+                <div class="hh-favor-box hh-wish-box" data-testid="villager-wish-box">
+                  <div class="hh-favor-head">
+                    <strong class="hh-wish-title">
+                      <Sparkles size={14} color="#ffd166" /> {wish.title}
+                    </strong>
+                    <span class="hh-tag hh-tag--gold hh-num">
+                      {wish.progress}/{wish.requiredCount}
+                    </span>
+                  </div>
+                  <p class="hh-wish-objective" data-testid="villager-wish-objective">
+                    {wish.objectiveText}
+                  </p>
+                  <div class="hh-need-track">
+                    <div
+                      class="hh-need-fill is-warmth"
+                      style={{
+                        width: `${Math.min(100, Math.round((wish.progress / Math.max(1, wish.requiredCount)) * 100))}%`,
+                      }}
+                    />
+                  </div>
+                  <div class="hh-muted-note">
+                    Reward: +{wish.rewardEmbers} Embers &amp; +{wish.rewardFriendship} Bond
+                  </div>
+                  <div class="hh-btn-row">
+                    {wish.targetTx !== undefined && wish.targetTy !== undefined && (
+                      <button
+                        type="button"
+                        class="hh-btn hh-btn--secondary hh-btn--xs"
+                        onClick={() => handleFocusLocation(wish.targetTx!, wish.targetTy!, 0)}
+                      >
+                        <MapPin size={13} />
+                        Show Spot
+                      </button>
+                    )}
+                    {wish.progress >= wish.requiredCount && (
+                      <button
+                        type="button"
+                        class="hh-btn hh-btn--primary hh-btn--sm"
+                        onClick={() => {
+                          callbacks.onUiClick();
+                          callbacks.onDispatch({ type: 'COMPLETE_FAVOR', villagerId: v.id });
+                        }}
+                      >
+                        <Check size={15} />
+                        Claim Wish
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : v.activeFavor && fallbackFavor ? (
+                <div class="hh-favor-box hh-wish-box" data-testid="villager-wish-box">
+                  <div class="hh-favor-head">
+                    <strong class="hh-wish-title">{fallbackFavor.title}</strong>
+                    <span class="hh-tag hh-tag--gold hh-num">
+                      {v.activeFavor.progress}/{v.activeFavor.requiredCount}
+                    </span>
+                  </div>
+                  <p class="hh-wish-objective" data-testid="villager-wish-objective">
+                    {fallbackFavor.objectiveText}
+                  </p>
+                  <div class="hh-muted-note">
+                    Reward: +{v.activeFavor.rewardEmbers} Embers &amp; +{v.activeFavor.rewardFriendship} Bond
+                  </div>
+                  {v.activeFavor.progress >= v.activeFavor.requiredCount && (
+                    <button
+                      type="button"
+                      class="hh-btn hh-btn--primary hh-btn--sm"
+                      onClick={() => {
+                        callbacks.onUiClick();
+                        callbacks.onDispatch({ type: 'COMPLETE_FAVOR', villagerId: v.id });
+                      }}
+                    >
+                      <Check size={15} />
+                      Claim Favor
+                    </button>
+                  )}
+                </div>
+              ) : null}
+
+              {/* Friendship, Chat, Favorite Gift & Learn Rumor CTA */}
               <div class="hh-bond-box">
                 <div class="hh-bond-head">
                   <HeartPips count={hearts} size={15} />
@@ -579,7 +762,11 @@ export function TownPanel(): JSX.Element {
                 </div>
                 {template && (
                   <div class={v.perkUnlocked ? 'hh-perk-line is-unlocked' : 'hh-perk-line'}>
-                    {v.perkUnlocked ? <Check size={14} color="#6be7d5" /> : <Sparkles size={14} color="#f6b756" />}
+                    {v.perkUnlocked ? (
+                      <Check size={14} color="#6be7d5" />
+                    ) : (
+                      <Sparkles size={14} color="#f6b756" />
+                    )}
                     <span>{template.perkSummary}</span>
                   </div>
                 )}
@@ -631,6 +818,28 @@ export function TownPanel(): JSX.Element {
 
                   <button
                     type="button"
+                    class={
+                      unsharedRumors.length > 0
+                        ? 'hh-btn hh-btn--mint hh-btn--sm'
+                        : 'hh-btn hh-btn--secondary hh-btn--sm'
+                    }
+                    data-testid="learn-rumor-btn"
+                    disabled={rumors.length === 0}
+                    onClick={() => {
+                      callbacks.onUiClick();
+                      callbacks.onDispatch({
+                        type: 'LEARN_RUMOR',
+                        villagerId: v.id,
+                        rumorId: unsharedRumors[0]?.id ?? rumors[0]?.id,
+                      });
+                    }}
+                  >
+                    <ScrollText size={14} />
+                    {unsharedRumors.length > 0 ? `Learn Rumor (${unsharedRumors.length})` : 'Learn Rumor'}
+                  </button>
+
+                  <button
+                    type="button"
                     class="hh-btn hh-btn--secondary hh-btn--sm"
                     onClick={() => handleFollowVillager(v)}
                   >
@@ -664,33 +873,47 @@ export function TownPanel(): JSX.Element {
                 )}
               </div>
 
-              {/* Active Cozy Favor */}
-              {v.activeFavor && (
-                <div class="hh-favor-box">
-                  <div class="hh-favor-head">
-                    <strong>Cozy Favor</strong>
-                    <span class="hh-num">
-                      {v.activeFavor.progress}/{v.activeFavor.requiredCount}
-                    </span>
+              {/* Rumors Heard by this Villager */}
+              {rumors.length > 0 && (
+                <div class="hh-mind-section" data-testid="villager-rumors">
+                  <div class="hh-section-label">Island Whispers &amp; Rumors</div>
+                  <div class="hh-memory-list">
+                    {rumors.slice(0, 4).map((rm) => (
+                      <div key={rm.id} class="hh-memory-item">
+                        <span class="hh-memory-text">{rm.text}</span>
+                        <button
+                          type="button"
+                          class="hh-btn hh-btn--secondary hh-btn--xs"
+                          onClick={() => handleFocusLocation(rm.tx, rm.ty, rm.layer)}
+                        >
+                          <MapPin size={12} />
+                          Pin
+                        </button>
+                      </div>
+                    ))}
                   </div>
-                  <div class="hh-muted-note">
-                    Reward: +{v.activeFavor.rewardEmbers} Embers &amp; +{v.activeFavor.rewardFriendship} Bond
-                  </div>
-                  {v.activeFavor.progress >= v.activeFavor.requiredCount && (
-                    <button
-                      type="button"
-                      class="hh-btn hh-btn--primary hh-btn--sm"
-                      onClick={() => {
-                        callbacks.onUiClick();
-                        callbacks.onDispatch({ type: 'COMPLETE_FAVOR', villagerId: v.id });
-                      }}
-                    >
-                      <Check size={15} />
-                      Claim Favor
-                    </button>
-                  )}
                 </div>
               )}
+
+              {/* Episodic Memories Ring */}
+              <div class="hh-mind-section" data-testid="villager-memories">
+                <div class="hh-section-label">Episodic Memories</div>
+                {memories.length > 0 ? (
+                  <div class="hh-memory-list">
+                    {memories.slice(-5).reverse().map((mem, idx) => (
+                      <div key={`${mem.kind}-${mem.day}-${idx}`} class="hh-memory-item">
+                        <span class="hh-memory-text">{mem.summary}</span>
+                        <span class="hh-tag hh-tag--muted hh-num">Day {mem.day}</span>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div class="hh-muted-note">
+                    Memories form as {v.name.split(' ')[0]} fights brushfires, shelters from storms,
+                    and shares bonfires with neighbors.
+                  </div>
+                )}
+              </div>
             </div>
           );
         })()
@@ -699,7 +922,10 @@ export function TownPanel(): JSX.Element {
         <div class="hh-bonds-panel">
           {villagers.length < 2 ? (
             <div class="hh-empty-card">
-              <p>Welcome at least 2 villagers to watch autumn friendships bloom during Midday Breaks and Lantern Nights.</p>
+              <p>
+                Welcome at least 2 villagers to watch autumn friendships bloom during Midday Breaks
+                and Bonfire Nights.
+              </p>
             </div>
           ) : (
             (() => {

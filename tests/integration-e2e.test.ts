@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createRev4Engine, createRev4EngineFromState } from '../src/app/bootstrap.ts';
+import { createRev5Engine, createRev5EngineFromState } from '../src/app/bootstrap.ts';
 import { DEFAULT_CONTENT } from '../src/content/index.ts';
 import type { MapSizePreset, ShrineId } from '../src/core/types.ts';
 import { exportSaveCodeAsync, importSaveCodeAsync } from '../src/persistence/codec.ts';
@@ -51,7 +51,7 @@ function createMemoryStorage(): IStorageAdapter & {
 }
 
 function findBuildableTileNearCabin(
-  engine: ReturnType<typeof createRev4Engine>,
+  engine: ReturnType<typeof createRev5Engine>,
   w: number,
   h: number,
   maxRadius = 11,
@@ -84,7 +84,8 @@ function findBuildableTileNearCabin(
               grid.buildingAt[idx] !== 0 ||
               grid.obstacleAt[idx] !== 0 ||
               grid.shrineAt[idx] !== 0 ||
-              grid.cropAt[idx] !== 0
+              grid.cropAt[idx] !== 0 ||
+              grid.cavePortalAt[idx] !== 0
             ) {
               ok = false;
               break;
@@ -102,7 +103,7 @@ function findBuildableTileNearCabin(
   return null;
 }
 
-function runNightUntilDawn(engine: ReturnType<typeof createRev4Engine>, maxTicks = 7200): void {
+function runNightUntilDawn(engine: ReturnType<typeof createRev5Engine>, maxTicks = 7200): void {
   const st = engine.getState();
   for (let t = 0; t < maxTicks && st.phase !== 'dawn_summary'; t++) {
     if (st.phase === 'night' && st.enemies.size > 0 && st.sparkCooldown <= 0) {
@@ -115,8 +116,8 @@ function runNightUntilDawn(engine: ReturnType<typeof createRev4Engine>, maxTicks
   }
 }
 
-describe('Rev 4.0 Full-Stack E2E Integration (Living World + Sim + Caverns + Persistence + UI Contracts)', () => {
-  it('boots procedural Rev 4.0 islands across 64/80/96/128 + quick_hamlet with wildlife, caverns & unified getPetStars', () => {
+describe('Rev 5.0 Full-Stack E2E Integration (Systemic Sandbox + Chemistry + Utility AI + Caverns + HH5 Persistence)', () => {
+  it('boots procedural Rev 5.0 islands across 64/80/96/128 + quick_hamlet with ChemistryGrid, wild_fox, caverns & unified getPetStars', () => {
     for (const [affection, expected] of [
       [0, 1],
       [99, 1],
@@ -133,20 +134,24 @@ describe('Rev 4.0 Full-Stack E2E Integration (Living World + Sim + Caverns + Per
 
     const sizes: readonly MapSizePreset[] = [64, 80, 96, 128];
     for (const mapSize of sizes) {
-      const engine = createRev4Engine({
-        seed: `E2E-V4-${mapSize}`,
+      const engine = createRev5Engine({
+        seed: `E2E-V5-${mapSize}`,
         mapSize,
         difficulty: 'standard_hearth',
         peacefulMode: false,
         startPreset: 'lone_cabin',
       });
       const st = engine.getState();
-      expect(st.saveVersion).toBe(4);
+      expect(st.saveVersion).toBe(5);
       expect(st.world.grid.width).toBe(mapSize);
       expect(st.world.grid.height).toBe(mapSize);
+      expect(st.chemistry.width).toBe(mapSize);
+      expect(st.chemistry.height).toBe(mapSize);
+      expect(st.sandboxRules.cozyFireSafeHomes).toBe(true);
       expect(st.shrines.size).toBe(9); // 8 surface + subterranean deepheart_sanctum
       expect(st.world.portals.length).toBeGreaterThanOrEqual(3);
       expect(st.wildlife.size).toBeGreaterThan(20);
+      expect(Array.from(st.wildlife.values()).some((w) => w.kind === 'wild_fox')).toBe(true);
       expect(st.weather.current).toBe('golden_autumn'); // Day 1 clear guarantee
       expect(st.pets.get('bramble_cat')?.adopted).toBe(true);
       expect(st.pets.get('bramble_cat')?.affection).toBe(100);
@@ -167,9 +172,9 @@ describe('Rev 4.0 Full-Stack E2E Integration (Living World + Sim + Caverns + Per
       );
     }
 
-    // Quick Start Hamlet preset boots with starter cottage, lumber mill, beacon, and 2 villagers
-    const hamlet = createRev4Engine({
-      seed: 'QUICK-HAMLET-V4',
+    // Quick Start Hamlet preset boots with starter cottage, lumber mill, beacon, and 2 villagers w/ Utility AI + Wishes
+    const hamlet = createRev5Engine({
+      seed: 'QUICK-HAMLET-V5',
       mapSize: 80,
       difficulty: 'cozy_breeze',
       peacefulMode: false,
@@ -180,11 +185,18 @@ describe('Rev 4.0 Full-Stack E2E Integration (Living World + Sim + Caverns + Per
     expect(hs.buildings.size).toBeGreaterThanOrEqual(4);
     hamlet.stepFixed(180);
     expect(hs.reclaimedPct).toBeGreaterThan(8);
+    for (const v of hs.villagers.values()) {
+      expect(v.needs.warmth).toBeGreaterThanOrEqual(0);
+      expect(v.needs.warmth).toBeLessThanOrEqual(100);
+      if (v.activeWish) {
+        expect(v.activeWish.objectiveText.trim().length).toBeGreaterThan(8);
+      }
+    }
   });
 
-  it('plays Day 1 -> Cave Portal Discovery & Layer Dive -> Dusk -> Night 1 -> Dawn Summary -> Day 2', () => {
-    const engine = createRev4Engine({
-      seed: 'DAY1-DELIGHT-V4',
+  it('plays Day 1 -> Sculpt/Bonfire/Chime Sandbox -> Cave Portal Dive -> Dusk -> Night 1 -> Dawn Summary -> Day 2', () => {
+    const engine = createRev5Engine({
+      seed: 'DAY1-DELIGHT-V5',
       mapSize: 80,
       difficulty: 'cozy_breeze',
       peacefulMode: false,
@@ -213,12 +225,48 @@ describe('Rev 4.0 Full-Stack E2E Integration (Living World + Sim + Caverns + Per
     );
     expect(st.activeLayer).toBe(0);
 
-    // 3. Place Candle Turret & Hearth Beacon inside Safe Haven
-    const turretPos = findBuildableTileNearCabin(engine, 1, 1, 9, true);
+    // 3. Place Rev 5.0 Hearth Bonfire, Wind Chime Post, Candle Turret & Hearth Beacon + Terraform Raise Knoll
+    st.wallet.timber += 60;
+    st.wallet.stone += 40;
+    st.wallet.embers += 80;
+
+    const bonfirePos = findBuildableTileNearCabin(engine, 2, 2, 10, true);
+    expect(bonfirePos).not.toBeNull();
+    expect(
+      engine.dispatch({
+        type: 'PLACE_BUILDING',
+        defId: 'hearth_bonfire',
+        tx: bonfirePos!.tx,
+        ty: bonfirePos!.ty,
+      }).ok,
+    ).toBe(true);
+
+    const chimePos = findBuildableTileNearCabin(engine, 1, 1, 10, true);
+    expect(chimePos).not.toBeNull();
+    expect(
+      engine.dispatch({
+        type: 'PLACE_BUILDING',
+        defId: 'wind_chime_post',
+        tx: chimePos!.tx,
+        ty: chimePos!.ty,
+      }).ok,
+    ).toBe(true);
+
+    const sculptPos = findBuildableTileNearCabin(engine, 1, 1, 12, true);
+    expect(sculptPos).not.toBeNull();
+    const terrainVerBefore = st.world.grid.terrainVersion;
+    expect(
+      engine.dispatch({
+        type: 'TERRAFORM_TILE',
+        tool: 'raise_hill',
+        tx: sculptPos!.tx,
+        ty: sculptPos!.ty,
+      }).ok,
+    ).toBe(true);
+    expect(st.world.grid.terrainVersion).toBeGreaterThan(terrainVerBefore);
+
+    const turretPos = findBuildableTileNearCabin(engine, 1, 1, 11, true);
     expect(turretPos).not.toBeNull();
-    st.wallet.timber += 30;
-    st.wallet.stone += 20;
-    st.wallet.embers += 40;
     expect(
       engine.dispatch({
         type: 'PLACE_BUILDING',
@@ -228,7 +276,7 @@ describe('Rev 4.0 Full-Stack E2E Integration (Living World + Sim + Caverns + Per
       }).ok,
     ).toBe(true);
 
-    const beaconPos = findBuildableTileNearCabin(engine, 1, 1, 10, true);
+    const beaconPos = findBuildableTileNearCabin(engine, 1, 1, 11, true);
     expect(beaconPos).not.toBeNull();
     expect(
       engine.dispatch({
@@ -260,7 +308,7 @@ describe('Rev 4.0 Full-Stack E2E Integration (Living World + Sim + Caverns + Per
     expect(st.waveForecast?.nightNumber).toBe(2);
   });
 
-  it('supports lossless v1/v2 -> v4 auto-migration + HH4. round-trip bitwise deterministic replay parity', async () => {
+  it('supports lossless v1/v2 -> v5 auto-migration + HH5. round-trip bitwise deterministic replay parity', async () => {
     const storage = createMemoryStorage();
     const saveManager = new SaveManager(
       storage,
@@ -381,26 +429,27 @@ describe('Rev 4.0 Full-Stack E2E Integration (Living World + Sim + Caverns + Per
     const migrated = await saveManager.loadActive();
     expect(migrated).not.toBeNull();
     expect(migrated!.migratedFrom).toBe(2);
-    expect(migrated!.state.saveVersion).toBe(4);
+    expect(migrated!.state.saveVersion).toBe(5);
     expect(migrated!.state.day).toBe(7);
     expect(migrated!.state.wallet.timber).toBeGreaterThanOrEqual(45);
     expect(migrated!.state.pets.get('bramble_cat')?.affection).toBe(250);
 
-    const engineA = createRev4EngineFromState(migrated!.state, DEFAULT_CONTENT);
+    const engineA = createRev5EngineFromState(migrated!.state, DEFAULT_CONTENT);
     engineA.stepFixed(120);
 
-    const hh4Code = await exportSaveCodeAsync(engineA.getState());
-    expect(hh4Code.startsWith('HH4.')).toBe(true);
+    const hh5Code = await exportSaveCodeAsync(engineA.getState());
+    expect(hh5Code.startsWith('HH5.')).toBe(true);
 
     const restored = await importSaveCodeAsync(
-      hh4Code,
+      hh5Code,
       DEFAULT_CONTENT,
       generateIslandV4,
       createWorldState,
     );
     expect(restored).not.toBeNull();
+    expect(restored!.state.saveVersion).toBe(5);
 
-    const engineB = createRev4EngineFromState(restored!.state, DEFAULT_CONTENT);
+    const engineB = createRev5EngineFromState(restored!.state, DEFAULT_CONTENT);
     expect(engineB.getChecksum()).toBe(engineA.getChecksum());
 
     engineA.stepFixed(300);
@@ -413,8 +462,8 @@ describe('Rev 4.0 Full-Stack E2E Integration (Living World + Sim + Caverns + Per
   });
 
   it('completes Shrine cleansing + Deepheart Sanctum -> Grand Harbor Lighthouse victory -> Peaceful Voluntary Coastal Raid', () => {
-    const engine = createRev4Engine({
-      seed: 'LIGHTHOUSE-VICTORY-V4',
+    const engine = createRev5Engine({
+      seed: 'LIGHTHOUSE-VICTORY-V5',
       mapSize: 80,
       difficulty: 'standard_hearth',
       peacefulMode: true,

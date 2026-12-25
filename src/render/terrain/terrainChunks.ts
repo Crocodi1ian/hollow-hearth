@@ -40,6 +40,7 @@ export class TerrainChunkManager {
   private worldHeight = 0;
   private chunksX = 0;
   private chunksY = 0;
+  private cachedTerrainVersion = -1;
   private lastFrameRebuilt = 0;
   private tileDataDirty = true;
   private vramBytes = 0;
@@ -111,6 +112,7 @@ export class TerrainChunkManager {
 
   public invalidateAll(): void {
     this.tileDataDirty = true;
+    this.cachedTerrainVersion = -1;
     for (let i = 0; i < this.chunks.length; i++) {
       this.chunks[i].dirty = true;
     }
@@ -119,10 +121,34 @@ export class TerrainChunkManager {
   public markTileDirty(tx: number, ty: number): void {
     this.tileDataDirty = true;
     if (this.chunksX <= 0 || this.chunksY <= 0) return;
-    const cx = clamp((tx / CHUNK_SIZE) | 0, 0, this.chunksX - 1);
-    const cz = clamp((ty / CHUNK_SIZE) | 0, 0, this.chunksY - 1);
-    const entry = this.chunks[cz * this.chunksX + cx];
-    if (entry) entry.dirty = true;
+    // Mark neighbor chunks too when tile lies on a 16-tile chunk border so seams never crack
+    const minCx = clamp(Math.floor((tx - 1) / CHUNK_SIZE), 0, this.chunksX - 1);
+    const maxCx = clamp(Math.floor((tx + 1) / CHUNK_SIZE), 0, this.chunksX - 1);
+    const minCz = clamp(Math.floor((ty - 1) / CHUNK_SIZE), 0, this.chunksY - 1);
+    const maxCz = clamp(Math.floor((ty + 1) / CHUNK_SIZE), 0, this.chunksY - 1);
+    for (let cz = minCz; cz <= maxCz; cz++) {
+      const rowOff = cz * this.chunksX;
+      for (let cx = minCx; cx <= maxCx; cx++) {
+        const entry = this.chunks[rowOff + cx];
+        if (entry) entry.dirty = true;
+      }
+    }
+  }
+
+  public markRegionDirty(minTx: number, maxTx: number, minTy: number, maxTy: number): void {
+    this.tileDataDirty = true;
+    if (this.chunksX <= 0 || this.chunksY <= 0) return;
+    const minCx = clamp(Math.floor(minTx / CHUNK_SIZE), 0, this.chunksX - 1);
+    const maxCx = clamp(Math.floor(maxTx / CHUNK_SIZE), 0, this.chunksX - 1);
+    const minCz = clamp(Math.floor(minTy / CHUNK_SIZE), 0, this.chunksY - 1);
+    const maxCz = clamp(Math.floor(maxTy / CHUNK_SIZE), 0, this.chunksY - 1);
+    for (let cz = minCz; cz <= maxCz; cz++) {
+      const rowOff = cz * this.chunksX;
+      for (let cx = minCx; cx <= maxCx; cx++) {
+        const entry = this.chunks[rowOff + cx];
+        if (entry) entry.dirty = true;
+      }
+    }
   }
 
   public sync(grid: WorldGrid): void {
@@ -133,8 +159,11 @@ export class TerrainChunkManager {
       return;
     }
 
-    // Detect DIRTY_TERRAIN flags set by headless simulation (tilling, paths, terracing, bridges)
-    let anyTileDirty = this.tileDataDirty;
+    const versionChanged = grid.terrainVersion !== this.cachedTerrainVersion;
+
+    // Detect DIRTY_TERRAIN flags set by headless simulation (tilling, paths, live terraforming, bridges)
+    // Incrementally rebuild ONLY dirty 16x16 chunks (zero full-island stall!)
+    let anyTileDirty = this.tileDataDirty || versionChanged;
     for (let i = 0; i < grid.chunkDirty.length; i++) {
       if ((grid.chunkDirty[i] & DIRTY_TERRAIN) !== 0) {
         anyTileDirty = true;
@@ -149,6 +178,7 @@ export class TerrainChunkManager {
       this.uploadTileData(grid);
       this.uploadElevTex(grid);
       this.tileDataDirty = false;
+      this.cachedTerrainVersion = grid.terrainVersion;
     }
 
     // Incrementally rebuild dirty chunk geometries (bounded per frame)
@@ -212,6 +242,7 @@ export class TerrainChunkManager {
       grid.chunkDirty[i] &= ~DIRTY_TERRAIN;
     }
 
+    this.cachedTerrainVersion = grid.terrainVersion;
     this.lastFrameRebuilt = this.chunks.length;
     this.vramBytes =
       totalGeomBytes +

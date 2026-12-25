@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import type { ObstacleKind, RenderQualityPreset, WorldLayer } from '../../core/types.ts';
-import type { QualityTier } from '../../platform/types.ts';
+import type { QualityBudget, QualityTier } from '../../platform/types.ts';
 import type { WorldSnapshot } from '../../sim/types.ts';
 import {
   BIOME_INDEX_TO_ID,
@@ -273,15 +273,28 @@ function buildGrassTuftGeometry(): THREE.BufferGeometry {
 interface ObstacleInstanceRef {
   readonly mesh: THREE.InstancedMesh;
   readonly index: number;
+  readonly layer: WorldLayer;
   readonly basePos: [number, number, number];
-  readonly baseScale: number;
+  readonly yOffset: number;
+  readonly baseScaleX: number;
+  readonly baseScaleY: number;
+  readonly baseScaleZ: number;
   readonly rotY: number;
   hitPulse: number;
+  sproutProgress: number; // 1.0 = fully grown, < 1.0 = cozy 0.4s planted grove spring-sprout!
 }
 
 interface AmbientInstanceRef {
   readonly mesh: THREE.InstancedMesh;
   readonly index: number;
+  readonly wx: number;
+  readonly wz: number;
+  readonly yOffset: number;
+  readonly rotY: number;
+  readonly sx: number;
+  readonly sy: number;
+  readonly sz: number;
+  hidden: boolean;
 }
 
 const DUMMY_OBJ = new THREE.Object3D();
@@ -296,7 +309,8 @@ function getGrassBudget(qualityTier: QualityTier, preset: RenderQualityPreset): 
 
 /**
  * Dense multi-stratum GPU-instanced forests, understory, cavern geology, post-rain blooms,
- * and 9,000 / 4,000 / 1,800 wind-rippling ground cover grass & autumn leaf tufts!
+ * live-terraforming re-grounding, planted grove spring-sprouts, and O(1) governor-scaled
+ * wind-rippling ground cover grass & autumn leaf tufts!
  *
  * Surface draw calls: <= 12 (all InstancedMesh, zero per-tree draw calls!)
  * Cavern draw calls: <= 4 (only visible when cavernGroup is active!)
@@ -339,8 +353,14 @@ export class FloraLayer {
   private gridWidth = 80;
   private lastObstacleCount = -1;
   private lastBloomCount = -1;
+  private lastTerrainVersion = -1;
+  private lastWaterVersion = -1;
   private baseWildflowerCount = 0;
   private baseCavernGlowcapCount = 0;
+  private maxGrassCount = 0;
+  private maxFernCount = 0;
+  private foliageDensityScale = 1.0;
+  private governorActive = false;
 
   private qualityTier: QualityTier = 'desktop-rich';
   private renderQuality: RenderQualityPreset = 'high';
@@ -393,8 +413,41 @@ export class FloraLayer {
     if (this.pineCrookedMesh) this.pineCrookedMesh.castShadow = allowMinorShadows;
     if (this.yewMesh) this.yewMesh.castShadow = allowMinorShadows;
     if (this.appleTreeMesh) this.appleTreeMesh.castShadow = allowMinorShadows;
-    if (prevBudget !== nextBudget && this.lastSnapshot) {
+    if (!this.governorActive && prevBudget !== nextBudget && this.lastSnapshot) {
       this.syncWorldStatic(this.lastSnapshot);
+    }
+  }
+
+  /**
+   * O(1) AdaptivePerfGovernor foliage budget scaling: updates `InstancedMesh.count` directly
+   * with ZERO GPU buffer reallocation or geometry rebuilds!
+   */
+  applyQualityBudget(budget: QualityBudget): void {
+    this.governorActive = true;
+    this.foliageDensityScale = Math.max(0.1, Math.min(1.0, budget.foliageDensity));
+    this.applyFoliageDensityO1();
+
+    const allowTreeShadows = budget.rung >= 2;
+    const allowMinorShadows = budget.rung >= 5;
+    if (this.pineTallMesh) this.pineTallMesh.castShadow = allowTreeShadows;
+    if (this.mapleMesh) this.mapleMesh.castShadow = allowTreeShadows;
+    if (this.pineCrookedMesh) this.pineCrookedMesh.castShadow = allowMinorShadows;
+    if (this.yewMesh) this.yewMesh.castShadow = allowMinorShadows;
+    if (this.appleTreeMesh) this.appleTreeMesh.castShadow = allowMinorShadows;
+  }
+
+  private applyFoliageDensityO1(): void {
+    if (this.grassMesh) {
+      this.grassMesh.count = Math.min(
+        this.maxGrassCount,
+        Math.max(0, Math.floor(this.maxGrassCount * this.foliageDensityScale)),
+      );
+    }
+    if (this.fernMesh) {
+      this.fernMesh.count = Math.min(
+        this.maxFernCount,
+        Math.max(0, Math.floor(this.maxFernCount * Math.min(1.0, this.foliageDensityScale * 1.12))),
+      );
     }
   }
 
@@ -427,6 +480,8 @@ export class FloraLayer {
         if (!refs) continue;
         for (let i = 0; i < refs.length; i++) {
           const ref = refs[i];
+          if (ref.hidden) continue;
+          ref.hidden = true;
           DUMMY_OBJ.position.set(0, -100, 0);
           DUMMY_OBJ.scale.set(0, 0, 0);
           DUMMY_OBJ.updateMatrix();
@@ -498,12 +553,14 @@ export class FloraLayer {
       x: number;
       y: number;
       z: number;
+      yOffset?: number;
       rotY: number;
       sx: number;
       sy: number;
       sz: number;
       tint: number;
       obsId?: number;
+      layer?: WorldLayer;
       ambientTileIdx?: number;
     }
 
@@ -539,13 +596,13 @@ export class FloraLayer {
 
       if (obs.layer === 1) {
         if (obs.kind === 'stalagmite') {
-          stalagmites.push({ x: wx, y: h - 0.08, z: wz, rotY, sx: scale, sy: scale * (0.9 + r1 * 0.4), sz: scale, tint: 0xffffff, obsId: obs.id });
+          stalagmites.push({ x: wx, y: h - 0.08, z: wz, yOffset: -0.08, rotY, sx: scale, sy: scale * (0.9 + r1 * 0.4), sz: scale, tint: 0xffffff, obsId: obs.id, layer: 1 });
         } else if (obs.kind === 'glowcap_cluster') {
-          glowcapsCav.push({ x: wx, y: h - 0.04, z: wz, rotY, sx: scale, sy: scale, sz: scale, tint: 0xffffff, obsId: obs.id });
+          glowcapsCav.push({ x: wx, y: h - 0.04, z: wz, yOffset: -0.04, rotY, sx: scale, sy: scale, sz: scale, tint: 0xffffff, obsId: obs.id, layer: 1 });
         } else if (obs.kind === 'witchstone_vein') {
-          witchCav.push({ x: wx, y: h - 0.05, z: wz, rotY, sx: scale, sy: scale, sz: scale, tint: 0xffffff, obsId: obs.id });
+          witchCav.push({ x: wx, y: h - 0.05, z: wz, yOffset: -0.05, rotY, sx: scale, sy: scale, sz: scale, tint: 0xffffff, obsId: obs.id, layer: 1 });
         } else {
-          bouldersCav.push({ x: wx, y: h - 0.06, z: wz, rotY, sx: scale, sy: scale * 0.85, sz: scale, tint: 0xb8b2d4, obsId: obs.id });
+          bouldersCav.push({ x: wx, y: h - 0.06, z: wz, yOffset: -0.06, rotY, sx: scale, sy: scale * 0.85, sz: scale, tint: 0xb8b2d4, obsId: obs.id, layer: 1 });
         }
         continue;
       }
@@ -804,8 +861,18 @@ export class FloraLayer {
       }
     }
 
+    // Deterministically permute ferns so O(1) governor `fernMesh.count` thins evenly across the island!
+    for (let i = ferns.length - 1; i > 0; i--) {
+      const j = Math.floor(tileHash(i, ferns.length, 613) * (i + 1));
+      const tmp = ferns[i];
+      ferns[i] = ferns[j];
+      ferns[j] = tmp;
+    }
+
     this.baseWildflowerCount = wildflowers.length;
     this.baseCavernGlowcapCount = glowcapsCav.length;
+    this.maxGrassCount = grassList.length;
+    this.maxFernCount = ferns.length;
 
     const buildInstMesh = (
       geo: THREE.BufferGeometry,
@@ -835,13 +902,20 @@ export class FloraLayer {
         mesh.setColorAt(i, SCRATCH_TINT);
 
         if (it.obsId !== undefined) {
+          const layer: WorldLayer = it.layer ?? 0;
+          const groundY = sampler.sampleHeight(it.x, it.z, layer);
           this.obstacleRefs.set(it.obsId, {
             mesh,
             index: i,
+            layer,
             basePos: [it.x, it.y, it.z],
-            baseScale: it.sx,
+            yOffset: it.yOffset ?? it.y - groundY,
+            baseScaleX: it.sx,
+            baseScaleY: it.sy,
+            baseScaleZ: it.sz,
             rotY: it.rotY,
             hitPulse: 0,
+            sproutProgress: 1.0,
           });
         } else if (it.ambientTileIdx !== undefined) {
           let arr = this.tileAmbientRefs.get(it.ambientTileIdx);
@@ -849,7 +923,19 @@ export class FloraLayer {
             arr = [];
             this.tileAmbientRefs.set(it.ambientTileIdx, arr);
           }
-          arr.push({ mesh, index: i });
+          const groundY = sampler.sampleSurfaceHeight(it.x, it.z);
+          arr.push({
+            mesh,
+            index: i,
+            wx: it.x,
+            wz: it.z,
+            yOffset: it.y - groundY,
+            rotY: it.rotY,
+            sx: it.sx,
+            sy: it.sy,
+            sz: it.sz,
+            hidden: false,
+          });
         }
       }
       mesh.instanceMatrix.needsUpdate = true;
@@ -864,13 +950,14 @@ export class FloraLayer {
     const allowMinorShadows =
       allowTreeShadows && (this.renderQuality === 'ultra' || this.renderQuality === 'high');
 
+    // Allocate generous +64 headroom on tree InstancedMeshes so `plant_grove` sprouts in O(1) without GPU buffer rebuilds!
     this.pineTallMesh = buildInstMesh(
       this.assetKit.getObstacleGeometry('pine_tree', 0),
       this.surfaceFoliageMat,
       pineTall,
       surfaceGroup,
       allowTreeShadows,
-      0,
+      64,
       'Flora_PineTall',
     );
     this.pineCrookedMesh = buildInstMesh(
@@ -879,7 +966,7 @@ export class FloraLayer {
       pineCrooked,
       surfaceGroup,
       allowMinorShadows,
-      0,
+      32,
       'Flora_PineCrooked',
     );
     this.yewMesh = buildInstMesh(
@@ -888,7 +975,7 @@ export class FloraLayer {
       yews,
       surfaceGroup,
       allowMinorShadows,
-      0,
+      16,
       'Flora_GraveyardYew',
     );
     this.mapleMesh = buildInstMesh(
@@ -897,7 +984,7 @@ export class FloraLayer {
       maples,
       surfaceGroup,
       allowTreeShadows,
-      0,
+      64,
       'Flora_AutumnMaples',
     );
     this.appleTreeMesh = buildInstMesh(
@@ -906,7 +993,7 @@ export class FloraLayer {
       appleTrees,
       surfaceGroup,
       allowMinorShadows,
-      0,
+      32,
       'Flora_CinderApples',
     );
     this.boulderMesh = buildInstMesh(
@@ -960,7 +1047,7 @@ export class FloraLayer {
       wildflowers,
       surfaceGroup,
       false,
-      96,
+      128,
       'Flora_WildflowersAndBlooms',
     );
     this.grassMesh = buildInstMesh(
@@ -1013,7 +1100,152 @@ export class FloraLayer {
 
     this.lastObstacleCount = obstacles.size;
     this.lastBloomCount = -1;
+    this.lastTerrainVersion = grid.terrainVersion;
+    this.lastWaterVersion = grid.waterVersion;
+    this.applyFoliageDensityO1();
     this.syncDynamicBlooms(snapshot);
+  }
+
+  /**
+   * Re-grounds all surface trees, rocks, ferns, grass tufts, and dynamic blooms whenever
+   * live terraforming (`raise_hill`, `lower_basin`, `soften_terrace`, `sculpt_water`) bumps
+   * `grid.terrainVersion` or `grid.waterVersion` — zero GPU buffer reallocation!
+   */
+  private regroundSurfaceFloraForTerraform(snapshot: WorldSnapshot): void {
+    if (!this.ctx) return;
+    const sampler = this.ctx.heightSampler;
+    const { grid } = snapshot;
+    const dirtyMeshes = new Set<THREE.InstancedMesh>();
+
+    // 1. Re-ground all surface simulation obstacles
+    for (const ref of this.obstacleRefs.values()) {
+      if (ref.layer !== 0) continue;
+      const newY = sampler.sampleSurfaceHeight(ref.basePos[0], ref.basePos[2]) + ref.yOffset;
+      if (Math.abs(newY - ref.basePos[1]) > 0.002) {
+        ref.basePos[1] = newY;
+        const sprout = ref.sproutProgress < 1 ? Math.max(0.05, ref.sproutProgress) : 1;
+        DUMMY_OBJ.position.set(ref.basePos[0], ref.basePos[1], ref.basePos[2]);
+        DUMMY_OBJ.rotation.set(0, ref.rotY, 0);
+        DUMMY_OBJ.scale.set(ref.baseScaleX * sprout, ref.baseScaleY * sprout, ref.baseScaleZ * sprout);
+        DUMMY_OBJ.updateMatrix();
+        ref.mesh.setMatrixAt(ref.index, DUMMY_OBJ.matrix);
+        dirtyMeshes.add(ref.mesh);
+      }
+    }
+
+    // 2. Re-ground all surface ambient trees, ferns, wildflowers & grass tufts (and hide flooded tiles!)
+    for (const [tileIdx, refs] of this.tileAmbientRefs.entries()) {
+      const terrain = grid.terrainId[tileIdx];
+      const floodedOrBlocked =
+        terrain === TerrainId.DEEP_OCEAN ||
+        terrain === TerrainId.SHALLOW_WATER ||
+        terrain === TerrainId.FRESHWATER_STREAM ||
+        terrain === TerrainId.FRESHWATER_POND ||
+        grid.waterDepth[tileIdx] > 0.05 ||
+        grid.buildingAt[tileIdx] !== 0 ||
+        grid.obstacleAt[tileIdx] !== 0 ||
+        grid.cropAt[tileIdx] !== 0;
+
+      for (let i = 0; i < refs.length; i++) {
+        const ref = refs[i];
+        if (ref.hidden) continue;
+        if (floodedOrBlocked) {
+          ref.hidden = true;
+          DUMMY_OBJ.position.set(0, -100, 0);
+          DUMMY_OBJ.scale.set(0, 0, 0);
+          DUMMY_OBJ.updateMatrix();
+          ref.mesh.setMatrixAt(ref.index, DUMMY_OBJ.matrix);
+          dirtyMeshes.add(ref.mesh);
+          continue;
+        }
+        const newY = sampler.sampleSurfaceHeight(ref.wx, ref.wz) + ref.yOffset;
+        DUMMY_OBJ.position.set(ref.wx, newY, ref.wz);
+        DUMMY_OBJ.rotation.set(0, ref.rotY, 0);
+        DUMMY_OBJ.scale.set(ref.sx, ref.sy, ref.sz);
+        DUMMY_OBJ.updateMatrix();
+        ref.mesh.setMatrixAt(ref.index, DUMMY_OBJ.matrix);
+        dirtyMeshes.add(ref.mesh);
+      }
+    }
+
+    for (const m of dirtyMeshes) {
+      m.instanceMatrix.needsUpdate = true;
+    }
+
+    // Re-ground dynamic wildflowers cleanly on next syncDynamicBlooms pass
+    this.lastBloomCount = -1;
+    this.syncDynamicBlooms(snapshot);
+  }
+
+  /**
+   * Attempts O(1) insertion of a newly planted grove tree (`plant_grove`) into pre-allocated
+   * InstancedMesh headroom with a cozy 0.4s spring-sprout animation! Returns false if full.
+   */
+  private tryAppendPlantedObstacle(
+    snapshot: WorldSnapshot,
+    obsId: number,
+  ): boolean {
+    if (!this.ctx) return false;
+    const obs = snapshot.obstacles.get(obsId);
+    if (!obs || obs.layer !== 0) return false;
+
+    const sampler = this.ctx.heightSampler;
+    const wx = obs.tx + 0.5;
+    const wz = obs.ty + 0.5;
+    const h = sampler.sampleSurfaceHeight(wx, wz);
+    const r1 = tileHash(obs.tx, obs.ty, 11);
+    const r2 = tileHash(obs.tx, obs.ty, 29);
+    const rotY = r1 * Math.PI * 2;
+    const scale = 0.9 + r2 * 0.3;
+
+    let targetMesh: THREE.InstancedMesh | null = null;
+    let tint = 0xffffff;
+    if (obs.kind === 'pine_tree') {
+      targetMesh = this.pineTallMesh;
+      tint = r1 > 0.5 ? 0xffffff : 0xd2e8d4;
+    } else if (obs.kind === 'autumn_maple') {
+      targetMesh = this.mapleMesh;
+      const tints = [0xffffff, 0xffd2a0, 0xffe68c, 0xf29c8a];
+      tint = tints[Math.floor(r1 * tints.length) % tints.length];
+    } else {
+      return false;
+    }
+
+    if (!targetMesh || targetMesh.count >= targetMesh.instanceMatrix.count) {
+      return false;
+    }
+
+    const slot = targetMesh.count;
+    targetMesh.count = slot + 1;
+    const yOffset = -0.08;
+    const sy = scale * (0.94 + r2 * 0.28);
+
+    DUMMY_OBJ.position.set(wx, h + yOffset, wz);
+    DUMMY_OBJ.rotation.set(0, rotY, 0);
+    DUMMY_OBJ.scale.set(0.05, 0.05, 0.05);
+    DUMMY_OBJ.updateMatrix();
+    targetMesh.setMatrixAt(slot, DUMMY_OBJ.matrix);
+    SCRATCH_TINT.setHex(tint);
+    targetMesh.setColorAt(slot, SCRATCH_TINT);
+    targetMesh.instanceMatrix.needsUpdate = true;
+    if (targetMesh.instanceColor) targetMesh.instanceColor.needsUpdate = true;
+
+    this.obstacleRefs.set(obsId, {
+      mesh: targetMesh,
+      index: slot,
+      layer: 0,
+      basePos: [wx, h + yOffset, wz],
+      yOffset,
+      baseScaleX: scale,
+      baseScaleY: sy,
+      baseScaleZ: scale,
+      rotY,
+      hitPulse: 0,
+      sproutProgress: 0.01,
+    });
+    this.animatedObstacles.add(obsId);
+    this.clearAmbientFootprint(obs.tx, obs.ty, 1, 1);
+    return true;
   }
 
   private syncDynamicBlooms(snapshot: WorldSnapshot): void {
@@ -1068,12 +1300,24 @@ export class FloraLayer {
   update(snapshot: WorldSnapshot, dtSeconds: number): void {
     this.lastSnapshot = snapshot;
 
+    // 1. Watch live terraforming (`grid.terrainVersion` & `grid.waterVersion`) to re-ground flora cleanly!
+    const terrainChanged = snapshot.grid.terrainVersion !== this.lastTerrainVersion;
+    const waterChanged = snapshot.grid.waterVersion !== this.lastWaterVersion;
+    if (terrainChanged || waterChanged) {
+      this.regroundSurfaceFloraForTerraform(snapshot);
+      this.lastTerrainVersion = snapshot.grid.terrainVersion;
+      this.lastWaterVersion = snapshot.grid.waterVersion;
+    }
+
+    // 2. Sync added (`plant_grove`) or removed (chopped/mined) simulation obstacles
     if (snapshot.obstacles.size !== this.lastObstacleCount) {
       let needsFullRebuild = false;
       for (const obsId of snapshot.obstacles.keys()) {
         if (!this.obstacleRefs.has(obsId)) {
-          needsFullRebuild = true;
-          break;
+          if (!this.tryAppendPlantedObstacle(snapshot, obsId)) {
+            needsFullRebuild = true;
+            break;
+          }
         }
       }
       if (needsFullRebuild) {
@@ -1094,6 +1338,7 @@ export class FloraLayer {
       }
     }
 
+    // 3. Step chop-wobble & 0.4s planted grove spring-scale sprout animations
     if (this.animatedObstacles.size > 0) {
       for (const obsId of this.animatedObstacles) {
         const ref = this.obstacleRefs.get(obsId);
@@ -1101,16 +1346,43 @@ export class FloraLayer {
           this.animatedObstacles.delete(obsId);
           continue;
         }
-        ref.hitPulse = Math.max(0, ref.hitPulse - dtSeconds * 4.5);
+        let stillActive = false;
+
+        if (ref.sproutProgress < 1.0) {
+          ref.sproutProgress = Math.min(1.0, ref.sproutProgress + dtSeconds / 0.4);
+          if (ref.sproutProgress < 1.0) stillActive = true;
+        }
+
+        if (ref.hitPulse > 0.001) {
+          ref.hitPulse = Math.max(0, ref.hitPulse - dtSeconds * 4.5);
+          if (ref.hitPulse > 0.001) stillActive = true;
+        }
+
+        // Elastic cozy spring overshoot for freshly planted groves (`0.4s`)
+        const sp = ref.sproutProgress;
+        const sproutScale =
+          sp >= 1.0
+            ? 1.0
+            : sp < 0.72
+              ? (sp / 0.72) * 1.12
+              : 1.12 - ((sp - 0.72) / 0.28) * 0.12;
+
         const wobble = Math.sin(ref.hitPulse * Math.PI * 5) * ref.hitPulse * 0.16;
+        const pulseScale = 1 + ref.hitPulse * 0.08;
+        const totalScale = sproutScale * pulseScale;
+
         DUMMY_OBJ.position.set(ref.basePos[0], ref.basePos[1], ref.basePos[2]);
         DUMMY_OBJ.rotation.set(wobble, ref.rotY, wobble * 0.8);
-        const s = ref.baseScale * (1 + ref.hitPulse * 0.08);
-        DUMMY_OBJ.scale.set(s, s, s);
+        DUMMY_OBJ.scale.set(
+          ref.baseScaleX * totalScale,
+          ref.baseScaleY * totalScale,
+          ref.baseScaleZ * totalScale,
+        );
         DUMMY_OBJ.updateMatrix();
         ref.mesh.setMatrixAt(ref.index, DUMMY_OBJ.matrix);
         ref.mesh.instanceMatrix.needsUpdate = true;
-        if (ref.hitPulse <= 0.001) {
+
+        if (!stillActive) {
           this.animatedObstacles.delete(obsId);
         }
       }

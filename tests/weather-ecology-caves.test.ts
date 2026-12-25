@@ -23,7 +23,29 @@ import {
   setActiveLayer,
   stepCavern1Hz,
 } from '../src/sim/systems/cavernSystem.ts';
+import {
+  douseFire,
+  igniteBrushfire,
+  stepChemistry1Hz,
+  stepChemistry2Hz,
+} from '../src/sim/systems/chemistrySystem.ts';
+import {
+  acceptPeddlerOffer,
+  setActiveEventDebug,
+  stepEmergentEvents1Hz,
+} from '../src/sim/systems/emergentEventSystem.ts';
 import { collectWardEmitters, stepFog } from '../src/sim/systems/fogSystem.ts';
+import {
+  leaveWildlifeOffering,
+  setSandboxRules,
+  terraformTile,
+} from '../src/sim/systems/sandboxSystem.ts';
+import {
+  checkVillagerWishes,
+  grantMoodlet,
+  learnRumorFromVillager,
+  stepSocialMemory1Hz,
+} from '../src/sim/systems/socialMemorySystem.ts';
 import {
   computeMoonModifierForDay,
   dismissDawnSummary,
@@ -32,6 +54,7 @@ import {
   ringDuskBell,
   stepTime,
 } from '../src/sim/systems/timeSystem.ts';
+import { stepUtilityAi } from '../src/sim/systems/utilityAiSystem.ts';
 import {
   isThunderstormAllowed,
   setWeatherOverride,
@@ -41,6 +64,7 @@ import {
 import { spookWildlifeNear, stepWildlife10Hz } from '../src/sim/systems/wildlifeSystem.ts';
 import {
   allocateCavernGrid,
+  allocateChemistryGrid,
   allocateWorldGrid,
   CHUNK_SIZE,
   DIRTY_CAVERN,
@@ -71,6 +95,7 @@ import { createProceduralWorld } from '../src/world/worldState.ts';
 function createRev4LivingTestWorld(width = 64, height = 64, seed = 'LIVING-TEST'): IWorldState {
   const grid = allocateWorldGrid(width, height);
   const cavern = allocateCavernGrid(width, height);
+  const chemistry = allocateChemistryGrid(width, height);
   const cx = Math.floor(width / 2);
   const cy = Math.floor(height / 2);
   const cabinAnchor: TileCoord = { tx: cx - 1, ty: cy - 1 };
@@ -281,6 +306,7 @@ function createRev4LivingTestWorld(width = 64, height = 64, seed = 'LIVING-TEST'
     config: { seed, width, height, generatorVersion: 4 },
     grid,
     cavern,
+    chemistry,
     portals,
     waterfalls: [{ tx: cx + 6, ty: cy - 2, topY: 3.5, bottomY: 1.8, dirX: 0, dirY: 1 }],
     cabinAnchor,
@@ -540,6 +566,13 @@ function createLivingEngineBundle(overrides?: Partial<SimSystemBundle>): SimSyst
     dismissDawnSummary,
     stepWeather2Hz,
     setWeatherOverride,
+    stepChemistry2Hz,
+    stepChemistry1Hz,
+    igniteBrushfire,
+    douseFire,
+    terraformTile,
+    setSandboxRules,
+    leaveWildlifeOffering,
     stepWildlife10Hz,
     stepFlora1Hz,
     spookWildlifeNear,
@@ -567,6 +600,14 @@ function createLivingEngineBundle(overrides?: Partial<SimSystemBundle>): SimSyst
     craftRecipe: () => ok(),
     useCraftedItem: () => ok(),
     stepVillagers: () => {},
+    stepUtilityAi,
+    stepSocialMemory1Hz,
+    grantMoodlet,
+    learnRumorFromVillager,
+    checkVillagerWishes,
+    stepEmergentEvents1Hz,
+    acceptPeddlerOffer,
+    setActiveEventDebug,
     welcomeVisitor: () => ok(),
     assignVillagerJob: () => ok(),
     assignVillagerHome: () => ok(),
@@ -626,10 +667,10 @@ function makeTestEngine(
 }
 
 describe('Rev 4.0 Living World: Weather, Autonomous Ecology, Caverns & Engine Fixes', () => {
-  it('initializes SimState v4 with both surface and subterranean obstacles/shrines and all 6 wildlife guilds at Tick 0', () => {
+  it('initializes SimState v5 with both surface and subterranean obstacles/shrines and all 7 wildlife guilds at Tick 0', () => {
     const { state } = makeTestEngine('INIT-V4');
 
-    expect(state.saveVersion).toBe(4);
+    expect(state.saveVersion).toBe(5);
     expect(state.activeLayer).toBe(0);
     expect(state.weather.current).toBe('golden_autumn');
     expect(state.weather.pressureHpa).toBe(1022);
@@ -652,7 +693,7 @@ describe('Rev 4.0 Living World: Weather, Autonomous Ecology, Caverns & Engine Fi
     expect(layer1Obs.some((o) => o.kind === 'glowcap_cluster')).toBe(true);
     expect(layer1Obs.some((o) => o.kind === 'stalagmite')).toBe(true);
 
-    // All 6 autonomous wildlife guilds populated at Tick 0
+    // All 7 autonomous wildlife guilds populated at Tick 0 (including Rev 5.0 wild_fox!)
     const countsByKind = new Map<string, number>();
     for (const w of state.wildlife.values()) {
       countsByKind.set(w.kind, (countsByKind.get(w.kind) ?? 0) + 1);
@@ -663,6 +704,7 @@ describe('Rev 4.0 Living World: Weather, Autonomous Ecology, Caverns & Engine Fi
     expect(countsByKind.get('shore_crab') ?? 0).toBeGreaterThanOrEqual(6);
     expect(countsByKind.get('stream_fish') ?? 0).toBeGreaterThanOrEqual(6);
     expect(countsByKind.get('cavern_bat') ?? 0).toBeGreaterThanOrEqual(16);
+    expect(countsByKind.get('wild_fox') ?? 0).toBeGreaterThanOrEqual(4);
 
     // Verify standard 80x80 island scales into the 80-120 autonomous ambient wildlife target
     const world80 = createRev4LivingTestWorld(80, 80, 'BUDGET-80');
@@ -1116,6 +1158,22 @@ describe('Rev 4.0 Living World: Weather, Autonomous Ecology, Caverns & Engine Fi
       social: 60,
       mood: 'content',
       spookedTimer: 0,
+      needs: {
+        warmth: 50,
+        nourishment: 80,
+        rest: 50,
+        belonging: 60,
+        craft: 70,
+        wonder: 70,
+      },
+      currentAction: 'warm_by_hearth',
+      actionLabel: 'Warming at Thermal Spring',
+      actionCommitUntilTick: 0,
+      carryingWaterBucket: false,
+      moodlets: [],
+      memories: [],
+      rumors: [],
+      activeWish: null,
       playerFriendship: 100,
       chattedToday: false,
       giftedToday: false,

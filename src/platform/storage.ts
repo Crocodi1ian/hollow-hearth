@@ -1,12 +1,21 @@
-import type { RenderQualityPreset } from '../core/types.ts';
 import type {
-  AudioPrefs,
-  HudOpacityMode,
-  IStorageAdapter,
-  QualityTier,
-  TrackpadMode,
-  UiScalePref,
-  UserPrefs,
+  ColorVisionMode,
+  DockAlignment,
+  FontMode,
+  PerformanceMode,
+  RenderQualityPreset,
+  SoundCaptionLevel,
+} from '../core/types.ts';
+import {
+  DEFAULT_ACCESSIBILITY_PREFS,
+  type AccessibilityPrefs,
+  type AudioPrefs,
+  type HudOpacityMode,
+  type IStorageAdapter,
+  type QualityTier,
+  type TrackpadMode,
+  type UiScalePref,
+  type UserPrefs,
 } from './types.ts';
 import { legacyTierToRenderQuality, renderQualityToLegacyTier } from './viewport.ts';
 
@@ -14,6 +23,7 @@ export const IDB_NAME = 'hollow-hearth-db';
 export const IDB_VERSION = 1;
 export const IDB_STORE = 'saves';
 
+export const PREFS_KEY_V5 = 'hollow_hearth_prefs_v5';
 export const PREFS_KEY_V4 = 'hollow_hearth_prefs_v4';
 export const PREFS_KEY_V3 = 'hollow_hearth_prefs_v3';
 export const LEGACY_AUDIO_PREFS_KEY_V2 = 'hollow_hearth_audio_v2';
@@ -21,6 +31,9 @@ export const LEGACY_AUDIO_PREFS_KEY_V1 = 'hollow_hearth_audio_v1';
 export const LEGACY_QUALITY_PREF_KEY_V2 = 'hollow_hearth_quality_v2';
 export const LEGACY_UI_SCALE_PREF_KEY_V2 = 'hollow_hearth_uiscale_v2';
 export const LEGACY_TRACKPAD_PREF_KEY_V2 = 'hollow_hearth_trackpad_v2';
+
+export const MIN_UI_SCALE_PCT = 85;
+export const MAX_UI_SCALE_PCT = 160;
 
 export const DEFAULT_AUDIO_PREFS: Readonly<AudioPrefs> = Object.freeze({
   musicMuted: false,
@@ -37,10 +50,24 @@ export interface SyncKeyValueStore {
   removeItem(key: string): void;
 }
 
+/**
+ * Persisted Rev 5.0 preferences envelope extending frozen `UserPrefs` with
+ * non-destructive `userMinimapPref` (preserving player minimap toggle across
+ * Desktop <-> Mobile form-factor morphs, solving MORPH-5).
+ */
+export interface StoredUserPrefsV5 extends UserPrefs {
+  userMinimapPref: boolean;
+}
+
 function clampUnit(val: unknown, fallback: number): number {
   return typeof val === 'number' && Number.isFinite(val)
     ? Math.max(0, Math.min(1, val))
     : fallback;
+}
+
+export function clampUiScalePct(val: unknown, fallback = DEFAULT_ACCESSIBILITY_PREFS.uiScalePct): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return Math.max(MIN_UI_SCALE_PCT, Math.min(MAX_UI_SCALE_PCT, Math.round(val)));
 }
 
 export function isValidQuality(v: unknown): v is QualityTier {
@@ -49,6 +76,32 @@ export function isValidQuality(v: unknown): v is QualityTier {
 
 export function isValidRenderQuality(v: unknown): v is RenderQualityPreset {
   return v === 'ultra' || v === 'high' || v === 'balanced' || v === 'battery';
+}
+
+export function isValidPerformanceMode(v: unknown): v is PerformanceMode {
+  return v === 'auto' || v === 'performance' || v === 'quality';
+}
+
+export function isValidFontMode(v: unknown): v is FontMode {
+  return v === 'storybook' || v === 'hyperlegible';
+}
+
+export function isValidColorVisionMode(v: unknown): v is ColorVisionMode {
+  return (
+    v === 'standard' ||
+    v === 'okabe-ito' ||
+    v === 'deuteranopia' ||
+    v === 'protanopia' ||
+    v === 'tritanopia'
+  );
+}
+
+export function isValidSoundCaptionLevel(v: unknown): v is SoundCaptionLevel {
+  return v === 'off' || v === 'essential' || v === 'all';
+}
+
+export function isValidDockAlignment(v: unknown): v is DockAlignment {
+  return v === 'center' || v === 'left' || v === 'right';
 }
 
 export function isValidUiScale(v: unknown): v is UiScalePref {
@@ -63,6 +116,33 @@ export function isValidHudOpacity(v: unknown): v is HudOpacityMode {
   return v === 'full' || v === 'minimal' || v === 'photo';
 }
 
+export function renderQualityToPerformanceMode(preset: RenderQualityPreset): PerformanceMode {
+  if (preset === 'ultra' || preset === 'high') return 'quality';
+  if (preset === 'battery') return 'performance';
+  return 'auto';
+}
+
+export function performanceModeToRenderQuality(mode: PerformanceMode): RenderQualityPreset {
+  if (mode === 'quality') return 'high';
+  if (mode === 'performance') return 'battery';
+  return 'balanced';
+}
+
+export function uiScalePrefToPct(pref: UiScalePref): number {
+  if (pref === '115') return 115;
+  if (pref === '130') return 130;
+  if (pref === '160') return 160;
+  return 100;
+}
+
+export function uiScalePctToPref(pct: number): UiScalePref {
+  const clamped = clampUiScalePct(pct);
+  if (clamped >= 145) return '160';
+  if (clamped >= 123) return '130';
+  if (clamped >= 108) return '115';
+  return '100';
+}
+
 export function getBrowserLocalStorage(): SyncKeyValueStore | null {
   try {
     if (typeof localStorage !== 'undefined' && localStorage) {
@@ -74,75 +154,190 @@ export function getBrowserLocalStorage(): SyncKeyValueStore | null {
   return null;
 }
 
+function buildDefaultAccessibilityPrefs(
+  defaultReducedMotion: boolean,
+  defaultHighContrast: boolean,
+): AccessibilityPrefs {
+  return {
+    ...DEFAULT_ACCESSIBILITY_PREFS,
+    highContrast: defaultHighContrast,
+    reducedMotion: defaultReducedMotion,
+    screenShake: !defaultReducedMotion,
+  };
+}
+
+function parseAudioPrefs(raw: unknown): AudioPrefs {
+  const audioRaw: Partial<AudioPrefs> =
+    raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Partial<AudioPrefs>) : {};
+  return {
+    musicMuted:
+      typeof audioRaw.musicMuted === 'boolean'
+        ? audioRaw.musicMuted
+        : DEFAULT_AUDIO_PREFS.musicMuted,
+    sfxMuted:
+      typeof audioRaw.sfxMuted === 'boolean' ? audioRaw.sfxMuted : DEFAULT_AUDIO_PREFS.sfxMuted,
+    ambienceMuted:
+      typeof audioRaw.ambienceMuted === 'boolean'
+        ? audioRaw.ambienceMuted
+        : DEFAULT_AUDIO_PREFS.ambienceMuted,
+    musicVolume: clampUnit(audioRaw.musicVolume, DEFAULT_AUDIO_PREFS.musicVolume),
+    sfxVolume: clampUnit(audioRaw.sfxVolume, DEFAULT_AUDIO_PREFS.sfxVolume),
+    ambienceVolume: clampUnit(audioRaw.ambienceVolume, DEFAULT_AUDIO_PREFS.ambienceVolume),
+  };
+}
+
+function parseAccessibilityPrefs(
+  raw: unknown,
+  fallbackA11y: AccessibilityPrefs,
+  legacyReducedMotion?: unknown,
+  legacyUiScalePref?: UiScalePref,
+): AccessibilityPrefs {
+  const a11yRaw: Partial<AccessibilityPrefs> =
+    raw && typeof raw === 'object' && !Array.isArray(raw)
+      ? (raw as Partial<AccessibilityPrefs>)
+      : {};
+
+  const reducedMotion =
+    typeof a11yRaw.reducedMotion === 'boolean'
+      ? a11yRaw.reducedMotion
+      : typeof legacyReducedMotion === 'boolean'
+        ? legacyReducedMotion
+        : fallbackA11y.reducedMotion;
+
+  const fallbackScalePct =
+    legacyUiScalePref && legacyUiScalePref !== 'auto'
+      ? uiScalePrefToPct(legacyUiScalePref)
+      : fallbackA11y.uiScalePct;
+
+  const screenShake =
+    typeof a11yRaw.screenShake === 'boolean'
+      ? a11yRaw.screenShake
+      : typeof a11yRaw.reducedMotion === 'boolean' || typeof legacyReducedMotion === 'boolean'
+        ? !reducedMotion
+        : fallbackA11y.screenShake;
+
+  return {
+    fontMode: isValidFontMode(a11yRaw.fontMode) ? a11yRaw.fontMode : fallbackA11y.fontMode,
+    uiScalePct: clampUiScalePct(a11yRaw.uiScalePct, fallbackScalePct),
+    colorVisionMode: isValidColorVisionMode(a11yRaw.colorVisionMode)
+      ? a11yRaw.colorVisionMode
+      : fallbackA11y.colorVisionMode,
+    highContrast:
+      typeof a11yRaw.highContrast === 'boolean' ? a11yRaw.highContrast : fallbackA11y.highContrast,
+    reducedMotion,
+    screenShake,
+    reduceFlashes:
+      typeof a11yRaw.reduceFlashes === 'boolean'
+        ? a11yRaw.reduceFlashes
+        : fallbackA11y.reduceFlashes,
+    soundCaptions: isValidSoundCaptionLevel(a11yRaw.soundCaptions)
+      ? a11yRaw.soundCaptions
+      : fallbackA11y.soundCaptions,
+    spatialSoundRadar:
+      typeof a11yRaw.spatialSoundRadar === 'boolean'
+        ? a11yRaw.spatialSoundRadar
+        : fallbackA11y.spatialSoundRadar,
+    dockAlignment: isValidDockAlignment(a11yRaw.dockAlignment)
+      ? a11yRaw.dockAlignment
+      : fallbackA11y.dockAlignment,
+    pauseOnDrawer:
+      typeof a11yRaw.pauseOnDrawer === 'boolean'
+        ? a11yRaw.pauseOnDrawer
+        : fallbackA11y.pauseOnDrawer,
+  };
+}
+
 function parseUnifiedPrefsBlob(
   raw: string,
-  defaults: UserPrefs,
-  fallbackRenderQualityFromQualityTier: boolean,
-): UserPrefs | null {
-  const parsed = JSON.parse(raw) as Partial<UserPrefs> & {
+  defaults: StoredUserPrefsV5,
+  sourceVersion: 3 | 4 | 5,
+): StoredUserPrefsV5 | null {
+  const parsed = JSON.parse(raw) as Partial<StoredUserPrefsV5> & {
     audio?: Partial<AudioPrefs>;
+    a11y?: Partial<AccessibilityPrefs>;
   };
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     return null;
   }
 
-  const audioRaw: Partial<AudioPrefs> =
-    parsed.audio && typeof parsed.audio === 'object' ? parsed.audio : {};
-
   let renderQuality: RenderQualityPreset;
   let qualityTier: QualityTier;
+  let performanceMode: PerformanceMode;
 
-  if (isValidRenderQuality(parsed.renderQuality)) {
+  if (sourceVersion === 5 && isValidPerformanceMode(parsed.performanceMode)) {
+    performanceMode = parsed.performanceMode;
+    renderQuality = isValidRenderQuality(parsed.renderQuality)
+      ? parsed.renderQuality
+      : performanceModeToRenderQuality(performanceMode);
+    qualityTier = isValidQuality(parsed.qualityTier)
+      ? parsed.qualityTier
+      : renderQualityToLegacyTier(renderQuality);
+  } else if (isValidRenderQuality(parsed.renderQuality)) {
     renderQuality = parsed.renderQuality;
     qualityTier = isValidQuality(parsed.qualityTier)
       ? parsed.qualityTier
       : renderQualityToLegacyTier(renderQuality);
+    performanceMode = isValidPerformanceMode(parsed.performanceMode)
+      ? parsed.performanceMode
+      : renderQualityToPerformanceMode(renderQuality);
   } else if (isValidQuality(parsed.qualityTier)) {
     qualityTier = parsed.qualityTier;
-    renderQuality = fallbackRenderQualityFromQualityTier
-      ? legacyTierToRenderQuality(qualityTier)
-      : defaults.renderQuality;
+    renderQuality =
+      sourceVersion === 3 ? legacyTierToRenderQuality(qualityTier) : defaults.renderQuality;
+    performanceMode = isValidPerformanceMode(parsed.performanceMode)
+      ? parsed.performanceMode
+      : renderQualityToPerformanceMode(renderQuality);
   } else {
     qualityTier = defaults.qualityTier;
     renderQuality = defaults.renderQuality;
+    performanceMode = defaults.performanceMode;
   }
 
+  const parsedUiScalePref = isValidUiScale(parsed.uiScalePref) ? parsed.uiScalePref : undefined;
+  const a11y = parseAccessibilityPrefs(
+    parsed.a11y,
+    defaults.a11y,
+    parsed.reducedMotion,
+    parsedUiScalePref,
+  );
+  const uiScalePref: UiScalePref =
+    parsedUiScalePref ??
+    (parsed.a11y && typeof parsed.a11y.uiScalePct === 'number'
+      ? uiScalePctToPref(a11y.uiScalePct)
+      : defaults.uiScalePref);
+
+  const userMinimapPref =
+    typeof parsed.userMinimapPref === 'boolean'
+      ? parsed.userMinimapPref
+      : defaults.userMinimapPref;
+
   return {
+    performanceMode,
+    a11y,
     qualityTier,
     renderQuality,
-    uiScalePref: isValidUiScale(parsed.uiScalePref) ? parsed.uiScalePref : defaults.uiScalePref,
+    uiScalePref,
     trackpadMode: isValidTrackpadMode(parsed.trackpadMode)
       ? parsed.trackpadMode
       : defaults.trackpadMode,
-    reducedMotion:
-      typeof parsed.reducedMotion === 'boolean' ? parsed.reducedMotion : defaults.reducedMotion,
+    reducedMotion: a11y.reducedMotion,
     hudOpacity: isValidHudOpacity(parsed.hudOpacity) ? parsed.hudOpacity : defaults.hudOpacity,
-    audio: {
-      musicMuted:
-        typeof audioRaw.musicMuted === 'boolean'
-          ? audioRaw.musicMuted
-          : DEFAULT_AUDIO_PREFS.musicMuted,
-      sfxMuted:
-        typeof audioRaw.sfxMuted === 'boolean' ? audioRaw.sfxMuted : DEFAULT_AUDIO_PREFS.sfxMuted,
-      ambienceMuted:
-        typeof audioRaw.ambienceMuted === 'boolean'
-          ? audioRaw.ambienceMuted
-          : DEFAULT_AUDIO_PREFS.ambienceMuted,
-      musicVolume: clampUnit(audioRaw.musicVolume, DEFAULT_AUDIO_PREFS.musicVolume),
-      sfxVolume: clampUnit(audioRaw.sfxVolume, DEFAULT_AUDIO_PREFS.sfxVolume),
-      ambienceVolume: clampUnit(audioRaw.ambienceVolume, DEFAULT_AUDIO_PREFS.ambienceVolume),
-    },
+    audio: parseAudioPrefs(parsed.audio),
+    userMinimapPref,
   };
 }
 
-// ─── Preference Loading & Legacy v3/v2/v1 Migration ──────────────────────────
+// ─── Preference Loading & Lossless v5 / v4 / v3 / v2 / v1 Migration ──────────
 export function loadUserPrefsFromSyncStore(
   syncStore: SyncKeyValueStore | null,
   defaultQuality: QualityTier = 'desktop-rich',
   defaultReducedMotion = false,
   defaultRenderQuality: RenderQualityPreset = legacyTierToRenderQuality(defaultQuality),
-): UserPrefs {
-  const defaults: UserPrefs = {
+  defaultHighContrast = false,
+): StoredUserPrefsV5 {
+  const defaults: StoredUserPrefsV5 = {
+    performanceMode: 'auto',
+    a11y: buildDefaultAccessibilityPrefs(defaultReducedMotion, defaultHighContrast),
     qualityTier: defaultQuality,
     renderQuality: defaultRenderQuality,
     uiScalePref: 'auto',
@@ -150,35 +345,48 @@ export function loadUserPrefsFromSyncStore(
     reducedMotion: defaultReducedMotion,
     hudOpacity: 'full',
     audio: { ...DEFAULT_AUDIO_PREFS },
+    userMinimapPref: true,
   };
 
   if (!syncStore) return defaults;
 
-  // 1. Primary Rev 4.0 unified preferences blob
+  // 1. Primary Rev 5.0 unified preferences blob
+  try {
+    const rawV5 = syncStore.getItem(PREFS_KEY_V5);
+    if (rawV5) {
+      const parsed = parseUnifiedPrefsBlob(rawV5, defaults, 5);
+      if (parsed) return parsed;
+    }
+  } catch {
+    // Fall through to Rev 4.0 prefs
+  }
+
+  // 2. Lossless migration from Rev 4.0 preferences blob
   try {
     const rawV4 = syncStore.getItem(PREFS_KEY_V4);
     if (rawV4) {
-      const parsed = parseUnifiedPrefsBlob(rawV4, defaults, false);
+      const parsed = parseUnifiedPrefsBlob(rawV4, defaults, 4);
       if (parsed) return parsed;
     }
   } catch {
     // Fall through to Rev 3.0 prefs
   }
 
-  // 2. Fallback & upgrade from Rev 3.0 preferences blob (mapping qualityTier -> renderQuality)
+  // 3. Lossless migration from Rev 3.0 preferences blob
   try {
     const rawV3 = syncStore.getItem(PREFS_KEY_V3);
     if (rawV3) {
-      const parsed = parseUnifiedPrefsBlob(rawV3, defaults, true);
+      const parsed = parseUnifiedPrefsBlob(rawV3, defaults, 3);
       if (parsed) return parsed;
     }
   } catch {
     // Fall through to legacy v2/v1 pref keys
   }
 
-  // 3. Migrate legacy Rev 2.0 / Rev 1.0 pref keys cleanly
-  const migrated: UserPrefs = {
+  // 4. Migrate legacy Rev 2.0 / Rev 1.0 pref keys cleanly
+  const migrated: StoredUserPrefsV5 = {
     ...defaults,
+    a11y: { ...defaults.a11y },
     audio: { ...DEFAULT_AUDIO_PREFS },
   };
 
@@ -187,6 +395,7 @@ export function loadUserPrefsFromSyncStore(
     if (isValidQuality(rawQuality)) {
       migrated.qualityTier = rawQuality;
       migrated.renderQuality = legacyTierToRenderQuality(rawQuality);
+      migrated.performanceMode = renderQualityToPerformanceMode(migrated.renderQuality);
     }
   } catch {
     // Ignore
@@ -194,7 +403,12 @@ export function loadUserPrefsFromSyncStore(
 
   try {
     const rawScale = syncStore.getItem(LEGACY_UI_SCALE_PREF_KEY_V2);
-    if (isValidUiScale(rawScale)) migrated.uiScalePref = rawScale;
+    if (isValidUiScale(rawScale)) {
+      migrated.uiScalePref = rawScale;
+      if (rawScale !== 'auto') {
+        migrated.a11y.uiScalePct = uiScalePrefToPct(rawScale);
+      }
+    }
   } catch {
     // Ignore
   }
@@ -238,13 +452,106 @@ export function loadUserPrefsFromSyncStore(
   return migrated;
 }
 
+export function normalizePrefsForSave(
+  prefs: UserPrefs & { userMinimapPref?: boolean },
+  existingMinimapPref = true,
+): StoredUserPrefsV5 {
+  const performanceMode: PerformanceMode = isValidPerformanceMode(prefs.performanceMode)
+    ? prefs.performanceMode
+    : isValidRenderQuality(prefs.renderQuality)
+      ? renderQualityToPerformanceMode(prefs.renderQuality)
+      : 'auto';
+
+  const renderQuality: RenderQualityPreset = isValidRenderQuality(prefs.renderQuality)
+    ? prefs.renderQuality
+    : performanceModeToRenderQuality(performanceMode);
+
+  const qualityTier: QualityTier = isValidQuality(prefs.qualityTier)
+    ? prefs.qualityTier
+    : renderQualityToLegacyTier(renderQuality);
+
+  const rawA11y = prefs.a11y ?? DEFAULT_ACCESSIBILITY_PREFS;
+  const reducedMotion =
+    typeof rawA11y.reducedMotion === 'boolean'
+      ? rawA11y.reducedMotion
+      : Boolean(prefs.reducedMotion);
+  const uiScalePct = clampUiScalePct(rawA11y.uiScalePct, DEFAULT_ACCESSIBILITY_PREFS.uiScalePct);
+
+  const a11y: AccessibilityPrefs = {
+    fontMode: isValidFontMode(rawA11y.fontMode)
+      ? rawA11y.fontMode
+      : DEFAULT_ACCESSIBILITY_PREFS.fontMode,
+    uiScalePct,
+    colorVisionMode: isValidColorVisionMode(rawA11y.colorVisionMode)
+      ? rawA11y.colorVisionMode
+      : DEFAULT_ACCESSIBILITY_PREFS.colorVisionMode,
+    highContrast: Boolean(rawA11y.highContrast),
+    reducedMotion,
+    screenShake:
+      typeof rawA11y.screenShake === 'boolean' ? rawA11y.screenShake : !reducedMotion,
+    reduceFlashes: Boolean(rawA11y.reduceFlashes),
+    soundCaptions: isValidSoundCaptionLevel(rawA11y.soundCaptions)
+      ? rawA11y.soundCaptions
+      : DEFAULT_ACCESSIBILITY_PREFS.soundCaptions,
+    spatialSoundRadar: Boolean(rawA11y.spatialSoundRadar),
+    dockAlignment: isValidDockAlignment(rawA11y.dockAlignment)
+      ? rawA11y.dockAlignment
+      : DEFAULT_ACCESSIBILITY_PREFS.dockAlignment,
+    pauseOnDrawer: Boolean(rawA11y.pauseOnDrawer),
+  };
+
+  return {
+    performanceMode,
+    a11y,
+    qualityTier,
+    renderQuality,
+    uiScalePref: isValidUiScale(prefs.uiScalePref) ? prefs.uiScalePref : uiScalePctToPref(uiScalePct),
+    trackpadMode: isValidTrackpadMode(prefs.trackpadMode) ? prefs.trackpadMode : 'auto',
+    reducedMotion: a11y.reducedMotion,
+    hudOpacity: isValidHudOpacity(prefs.hudOpacity) ? prefs.hudOpacity : 'full',
+    audio: parseAudioPrefs(prefs.audio),
+    userMinimapPref:
+      typeof prefs.userMinimapPref === 'boolean' ? prefs.userMinimapPref : existingMinimapPref,
+  };
+}
+
+export function loadUserMinimapPref(
+  syncStore: SyncKeyValueStore | null,
+  fallback = true,
+): boolean {
+  if (!syncStore) return fallback;
+  try {
+    const rawV5 = syncStore.getItem(PREFS_KEY_V5);
+    if (!rawV5) return fallback;
+    const parsed = JSON.parse(rawV5) as { userMinimapPref?: unknown };
+    if (parsed && typeof parsed === 'object' && typeof parsed.userMinimapPref === 'boolean') {
+      return parsed.userMinimapPref;
+    }
+  } catch {
+    // Ignore parse failure
+  }
+  return fallback;
+}
+
+export function saveUserMinimapPref(
+  syncStore: SyncKeyValueStore | null,
+  open: boolean,
+): void {
+  if (!syncStore) return;
+  const current = loadUserPrefsFromSyncStore(syncStore);
+  current.userMinimapPref = Boolean(open);
+  saveUserPrefsToSyncStore(syncStore, current);
+}
+
 export function saveUserPrefsToSyncStore(
   syncStore: SyncKeyValueStore | null,
-  prefs: UserPrefs,
+  prefs: UserPrefs & { userMinimapPref?: boolean },
 ): void {
   if (!syncStore) return;
   try {
-    syncStore.setItem(PREFS_KEY_V4, JSON.stringify(prefs));
+    const existingMinimapPref = loadUserMinimapPref(syncStore, true);
+    const normalized = normalizePrefsForSave(prefs, existingMinimapPref);
+    syncStore.setItem(PREFS_KEY_V5, JSON.stringify(normalized));
   } catch {
     // Ignore storage quota or security errors
   }

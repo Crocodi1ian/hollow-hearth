@@ -8,6 +8,16 @@ import {
   AGENT_FLAG_VILLAGER,
   AGENT_FLAG_WILDLIFE,
   SpatialHashGrid,
+  TRAIT_AROMA_SOURCE,
+  TRAIT_BIRD_HABITAT,
+  TRAIT_FLAMMABLE,
+  TRAIT_FOOD_OFFERING,
+  TRAIT_LIGHT_SOURCE,
+  TRAIT_SCENIC,
+  TRAIT_SHELTER,
+  TRAIT_WARMTH,
+  TRAIT_WATER_SOURCE,
+  TRAIT_WIND_CHIME,
 } from '../src/core/spatialHash.ts';
 import type { WorldLayer } from '../src/core/types.ts';
 
@@ -182,5 +192,72 @@ describe('SpatialHashGrid (Rev 4.0 P0 Collision Dedup & Multi-Layer Isolation)',
     hash.insert(999, 10, 10, AGENT_FLAG_BUILDING, 1);
     const afterClear = hash.queryRadius(10, 10, 2, AGENT_FLAG_BUILDING, out, 1);
     expect(Array.from(out.subarray(0, afterClear))).toEqual([999]);
+  });
+
+  it('indexes Rev 5.0 TraitMask bitflags with zero-alloc queryByTrait, collision dedup, layer isolation, and growth preservation', () => {
+    const hash = new SpatialHashGrid(1024, 256, 4);
+
+    // Insert mixed trait entities on Surface (0) and Cavern (1)
+    hash.insert(
+      10,
+      20.5,
+      20.5,
+      AGENT_FLAG_BUILDING,
+      0,
+      TRAIT_WARMTH | TRAIT_LIGHT_SOURCE | TRAIT_AROMA_SOURCE | TRAIT_SCENIC,
+    );
+    hash.insert(11, 21.0, 20.5, AGENT_FLAG_BUILDING, 0, TRAIT_WIND_CHIME | TRAIT_SCENIC);
+    hash.insert(12, 21.5, 20.5, AGENT_FLAG_OBSTACLE, 0, TRAIT_FLAMMABLE | TRAIT_BIRD_HABITAT);
+    hash.insert(13, 22.0, 20.5, AGENT_FLAG_BUILDING, 0, TRAIT_SHELTER | TRAIT_WATER_SOURCE);
+    hash.insert(14, 20.5, 21.0, AGENT_FLAG_OBSTACLE, 0, TRAIT_FOOD_OFFERING | TRAIT_AROMA_SOURCE);
+    // Identical coordinates on Layer 1 must stay isolated from Layer 0
+    hash.insert(15, 20.5, 20.5, AGENT_FLAG_BUILDING, 1, TRAIT_WARMTH | TRAIT_LIGHT_SOURCE);
+    // Legacy insert without trailing traitMask defaults to 0
+    hash.insert(16, 20.5, 20.5, AGENT_FLAG_VILLAGER, 0);
+
+    const out = new Int32Array(32);
+
+    // Multi-bit AND match (warmth + aroma -> bonfire/bakery 10 only)
+    const warmAroma = hash.queryByTrait(20.5, 20.5, 4, TRAIT_WARMTH | TRAIT_AROMA_SOURCE, out, 0);
+    expect(Array.from(out.subarray(0, warmAroma))).toEqual([10]);
+
+    // Single-bit match across distinct agent flags (aroma -> 10 & 14)
+    const allAroma = hash.queryByTrait(20.5, 20.5, 4, TRAIT_AROMA_SOURCE, out, 0);
+    expect(Array.from(out.subarray(0, allAroma)).sort((a, b) => a - b)).toEqual([10, 14]);
+
+    // Combined trait + optional agent flag filter (aroma + obstacle -> 14 only)
+    const offeringOnly = hash.queryByTrait(
+      20.5,
+      20.5,
+      4,
+      TRAIT_AROMA_SOURCE,
+      out,
+      0,
+      AGENT_FLAG_OBSTACLE,
+    );
+    expect(Array.from(out.subarray(0, offeringOnly))).toEqual([14]);
+
+    // Layer 1 isolation (warmth on layer 1 -> 15 only)
+    const cavernWarm = hash.queryByTrait(20.5, 20.5, 4, TRAIT_WARMTH, out, 1);
+    expect(Array.from(out.subarray(0, cavernWarm))).toEqual([15]);
+
+    // Grow past initial 1024 capacity and verify early + late traits survive reallocation intact
+    for (let i = 100; i < 1250; i++) {
+      const trait = i % 10 === 0 ? TRAIT_FLAMMABLE : TRAIT_SCENIC;
+      hash.insert(i, (i % 50) * 1.5, Math.floor(i / 50) * 1.5, AGENT_FLAG_OBSTACLE, 0, trait);
+    }
+    expect(hash.maxAgents).toBeGreaterThanOrEqual(2048);
+
+    const postGrowWarm = hash.queryByTrait(20.5, 20.5, 4, TRAIT_WARMTH | TRAIT_LIGHT_SOURCE, out, 0);
+    expect(Array.from(out.subarray(0, postGrowWarm))).toEqual([10]);
+
+    const largeOut = new Int32Array(256);
+    const flammableSweep = hash.queryByTrait(25, 15, 22, TRAIT_FLAMMABLE, largeOut, 0);
+    const ids = Array.from(largeOut.subarray(0, flammableSweep));
+    expect(ids.length).toBeGreaterThan(5);
+    expect(new Set(ids).size).toBe(ids.length); // Zero duplicates under heavy bucket collision
+    for (const id of ids) {
+      expect(id === 12 || id % 10 === 0).toBe(true);
+    }
   });
 });

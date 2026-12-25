@@ -13,6 +13,7 @@ import {
   MOVE_COST_SHALLOW_FORD,
   MOVE_COST_WALL_BREACH,
   TerrainId,
+  TILE_FLAG_FROZEN_ICE,
   TILE_FLAG_PATH,
   TILE_FLAG_RECLAIMED_EVER,
   type FlowSample,
@@ -422,5 +423,147 @@ describe('Rev 4.0 Zero-Alloc FlowField, Portal-Aware Layered A*, Reservations & 
         expect(grid.seaFogCurr[i]).toBe(0);
       }
     }
+  });
+
+  it('enables Frozen Ice Bridge A* pathing across a deep stream & restores exact moveCost on thaw (respecting bridges & fords)', () => {
+    const world = createProceduralWorld(
+      { seed: 'FROZEN-ICE-BRIDGE-80', width: 80, height: 80, generatorVersion: 4 },
+      DEFAULT_CONTENT,
+    );
+    const { grid, chemistry, cabinAnchor } = world;
+    const cx = cabinAnchor.tx + 1;
+    const cy = cabinAnchor.ty + 1;
+
+    // Clear miasma around a clean test arena
+    world.stampWardField([{ x: cx + 0.5, y: cy + 0.5, radius: 24, power: 1.8 }]);
+    for (let i = 0; i < 10; i++) world.erodeIslandMiasma(0.25);
+
+    // Construct an enclosed 5x5 dry island pocket separated from an adjacent goal by a solid ring of deep FRESHWATER_STREAM
+    const bx = cx + 8;
+    const by = cy;
+    for (let dy = -3; dy <= 3; dy++) {
+      for (let dx = -3; dx <= 3; dx++) {
+        const tx = bx + dx;
+        const ty = by + dy;
+        const idx = world.tileIndex(tx, ty);
+        grid.obstacleAt[idx] = 0;
+        grid.buildingAt[idx] = 0;
+        grid.tileFlags[idx] &= ~TILE_FLAG_PATH;
+        grid.terrainId[idx] = TerrainId.PINE_MOSS;
+        grid.waterDepth[idx] = 0;
+        grid.slope[idx] = 0.05;
+        world.updateMoveCostAt(tx, ty, MOVE_COST_NORMAL);
+      }
+    }
+
+    // Ring (bx, by) completely with deep impassable stream tiles at Chebyshev distance 1
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        if (dx === 0 && dy === 0) continue;
+        const tx = bx + dx;
+        const ty = by + dy;
+        const idx = world.tileIndex(tx, ty);
+        grid.terrainId[idx] = TerrainId.FRESHWATER_STREAM;
+        grid.waterDepth[idx] = 0.65;
+        world.updateMoveCostAt(tx, ty, MOVE_COST_IMPASSABLE);
+      }
+    }
+
+    const startTx = bx - 2;
+    const startTy = by;
+    const bridgeTx = bx - 1;
+    const bridgeTy = by;
+    const bridgeIdx = world.tileIndex(bridgeTx, bridgeTy);
+
+    // 1. Before freeze: deep stream is impassable -> cannot enter pocket (bx, by)
+    expect(world.isWalkableOnLayer(bridgeTx, bridgeTy, 0)).toBe(false);
+    const blockedPath = world.requestPath(startTx, startTy, bx, by, 0, 0);
+    for (let s = 0; s < 10 && blockedPath.status === 'pending'; s++) {
+      world.stepPathfindingBudget(250);
+    }
+    expect(blockedPath.status).toBe('failed');
+
+    // 2. Freeze bridge tile via O(1) updateIceWalkability -> smoothly walkable (moveCost = 2), flowDirty = true!
+    world.flowDirty = false;
+    const navBeforeFreeze = grid.navVersion;
+    const chemBeforeFreeze = chemistry.chemistryVersion;
+    expect(world.updateIceWalkability(bridgeTx, bridgeTy, true)).toBe(true);
+    expect((chemistry.iceMask[bridgeIdx] & TILE_FLAG_FROZEN_ICE) !== 0).toBe(true);
+    expect(chemistry.frozenTileCount).toBe(1);
+    expect(grid.moveCost[bridgeIdx]).toBe(MOVE_COST_NORMAL);
+    expect(world.isWalkableOnLayer(bridgeTx, bridgeTy, 0)).toBe(true);
+    expect(world.flowDirty).toBe(true);
+    expect(grid.navVersion).toBeGreaterThan(navBeforeFreeze);
+    expect(chemistry.chemistryVersion).toBeGreaterThan(chemBeforeFreeze);
+
+    // A* routes straight across the frozen ice bridge into the pocket!
+    const icePath = world.requestPath(startTx, startTy, bx, by, 0, 0);
+    for (let s = 0; s < 10 && icePath.status === 'pending'; s++) {
+      world.stepPathfindingBudget(250);
+    }
+    expect(icePath.status).toBe('ready');
+    expect(icePath.waypoints.some((w) => w.tx === bridgeTx && w.ty === bridgeTy)).toBe(true);
+    expect(icePath.waypoints[icePath.waypoints.length - 1]).toEqual({ tx: bx, ty: by, layer: 0 });
+
+    // Rebuilding FlowField clears flowDirty and routes across the frozen stream cleanly
+    world.rebuildFlowField([{ idx: world.tileIndex(bx, by), seedCost: 0 }]);
+    expect(world.flowDirty).toBe(false);
+    expect(world.flowField.integration[world.tileIndex(startTx, startTy)]).toBeLessThan(FLOW_INF);
+
+    // 3. Thaw bridge tile -> clears flag, restores exact MOVE_COST_IMPASSABLE, A* blocked again!
+    const navBeforeThaw = grid.navVersion;
+    expect(world.updateIceWalkability(bridgeTx, bridgeTy, false)).toBe(true);
+    expect((chemistry.iceMask[bridgeIdx] & TILE_FLAG_FROZEN_ICE) !== 0).toBe(false);
+    expect(chemistry.frozenTileCount).toBe(0);
+    expect(grid.moveCost[bridgeIdx]).toBe(MOVE_COST_IMPASSABLE);
+    expect(world.isWalkableOnLayer(bridgeTx, bridgeTy, 0)).toBe(false);
+    expect(world.flowDirty).toBe(true);
+    expect(grid.navVersion).toBeGreaterThan(navBeforeThaw);
+
+    const thawedPath = world.requestPath(startTx, startTy, bx, by, 0, 0);
+    for (let s = 0; s < 10 && thawedPath.status === 'pending'; s++) {
+      world.stepPathfindingBudget(250);
+    }
+    expect(thawedPath.status).toBe('failed');
+
+    // 4. Shallow ford restores exact MOVE_COST_SHALLOW_FORD (5) on thaw
+    const fordTx = bx + 1;
+    const fordTy = by;
+    const fordIdx = world.tileIndex(fordTx, fordTy);
+    grid.terrainId[fordIdx] = TerrainId.FRESHWATER_STREAM;
+    grid.waterDepth[fordIdx] = 0.18;
+    grid.moveCost[fordIdx] = MOVE_COST_SHALLOW_FORD;
+    expect(world.updateIceWalkability(fordTx, fordTy, true)).toBe(true);
+    expect(grid.moveCost[fordIdx]).toBe(MOVE_COST_NORMAL);
+    expect(world.updateIceWalkability(fordTx, fordTy, false)).toBe(true);
+    expect(grid.moveCost[fordIdx]).toBe(MOVE_COST_SHALLOW_FORD);
+
+    // 5. Pond tile freezes via direct iceMask + refreshTileNavForChemistry & restores MOVE_COST_IMPASSABLE on thaw
+    const pondTx = bx;
+    const pondTy = by - 1;
+    const pondIdx = world.tileIndex(pondTx, pondTy);
+    grid.terrainId[pondIdx] = TerrainId.FRESHWATER_POND;
+    grid.waterDepth[pondIdx] = 0.65;
+    grid.moveCost[pondIdx] = MOVE_COST_IMPASSABLE;
+    chemistry.iceMask[pondIdx] |= TILE_FLAG_FROZEN_ICE;
+    expect(world.refreshTileNavForChemistry(pondIdx)).toBe(true);
+    expect(grid.moveCost[pondIdx]).toBe(MOVE_COST_NORMAL);
+    expect(world.isWalkableTerrain(pondTx, pondTy)).toBe(true);
+    chemistry.iceMask[pondIdx] &= ~TILE_FLAG_FROZEN_ICE;
+    expect(world.refreshTileNavForChemistry(pondIdx)).toBe(true);
+    expect(grid.moveCost[pondIdx]).toBe(MOVE_COST_IMPASSABLE);
+    expect(world.isWalkableTerrain(pondTx, pondTy)).toBe(false);
+
+    // 6. Bridged stream (timber_bridge / stone_stepping_ford) retains MOVE_COST_PATH (1) through freeze & thaw!
+    grid.buildingAt[bridgeIdx] = 888;
+    world.updateMoveCostAt(bridgeTx, bridgeTy, MOVE_COST_PATH);
+    world.updateIceWalkability(bridgeTx, bridgeTy, true);
+    expect(grid.moveCost[bridgeIdx]).toBe(MOVE_COST_PATH);
+    expect(world.isWalkableOnLayer(bridgeTx, bridgeTy, 0)).toBe(true);
+    // Simulate bridge placed while already frozen then thawing at dawn
+    chemistry.iceMask[bridgeIdx] |= TILE_FLAG_FROZEN_ICE;
+    world.updateIceWalkability(bridgeTx, bridgeTy, false);
+    expect(grid.moveCost[bridgeIdx]).toBe(MOVE_COST_PATH);
+    expect(world.isWalkableOnLayer(bridgeTx, bridgeTy, 0)).toBe(true);
   });
 });

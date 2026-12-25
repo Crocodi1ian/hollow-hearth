@@ -14,11 +14,14 @@ import {
 } from '../src/world/biomes.ts';
 import { generateIslandV4 } from '../src/world/islandGen.ts';
 import {
+  DIRTY_TERRAIN,
   MOVE_COST_IMPASSABLE,
   MOVE_COST_SHALLOW_FORD,
   TerrainId,
+  TILE_FLAG_FERTILE_LOAM,
   type GeneratedWorldData,
 } from '../src/world/types.ts';
+import { createProceduralWorld } from '../src/world/worldState.ts';
 
 function computeFullV4Checksum(world: GeneratedWorldData): number {
   const { grid, cavern, portals, waterfalls } = world;
@@ -422,4 +425,284 @@ describe('Rev 4.0 Living-Island Worldgen (Topography, Erosion, Hydrology, Cavern
     );
     expect(avg80).toBeLessThanOrEqual(isCi ? 110 : 55);
   }, 45_000);
+});
+
+describe('Rev 5.0 WorldState ChemistryGrid & Real-Time Incremental Terraforming', () => {
+  it('initializes deterministic ChemistryGrid baseline fertility, cabin heat/light, waterfall sound, and terrain/water versions', () => {
+    const worldA = createProceduralWorld(
+      { seed: 'REV5-CHEM-INIT-80', width: 80, height: 80, generatorVersion: 4 },
+      DEFAULT_CONTENT,
+    );
+    const worldB = createProceduralWorld(
+      { seed: 'REV5-CHEM-INIT-80', width: 80, height: 80, generatorVersion: 4 },
+      DEFAULT_CONTENT,
+    );
+
+    const { grid, chemistry, cabinAnchor, waterfalls } = worldA;
+    expect(grid.terrainVersion).toBe(1);
+    expect(grid.waterVersion).toBe(1);
+    expect(chemistry.width).toBe(80);
+    expect(chemistry.height).toBe(80);
+    expect(chemistry.activeFireCount).toBe(0);
+    expect(chemistry.frozenTileCount).toBe(0);
+    expect(chemistry.chemistryVersion).toBe(1);
+
+    // Deterministic parity across identical seeds
+    expect(chemistry.fertility).toEqual(worldB.chemistry.fertility);
+    expect(chemistry.heat).toEqual(worldB.chemistry.heat);
+    expect(chemistry.light).toEqual(worldB.chemistry.light);
+    expect(chemistry.sound).toEqual(worldB.chemistry.sound);
+
+    // Baseline fertility: ocean=0, fertile loam >= 0.90, loam richer than crag/beach
+    let loamSum = 0;
+    let loamCount = 0;
+    let rockSum = 0;
+    let rockCount = 0;
+    for (let i = 0; i < grid.elevation.length; i++) {
+      const f = chemistry.fertility[i];
+      expect(f).toBeGreaterThanOrEqual(0);
+      expect(f).toBeLessThanOrEqual(1.5);
+      const t = grid.terrainId[i];
+      if (t <= TerrainId.SHALLOW_WATER) {
+        expect(f).toBe(0);
+      } else if ((grid.tileFlags[i] & TILE_FLAG_FERTILE_LOAM) !== 0) {
+        expect(f).toBeGreaterThanOrEqual(Math.fround(0.9));
+        loamSum += f;
+        loamCount++;
+      } else if (t === TerrainId.BASALT_CRAG || t === TerrainId.SHOALS_BEACH) {
+        rockSum += f;
+        rockCount++;
+      }
+    }
+    expect(loamCount).toBeGreaterThan(20);
+    expect(rockCount).toBeGreaterThan(20);
+    expect(loamSum / loamCount).toBeGreaterThan(rockSum / rockCount + 0.25);
+
+    // Baseline Cabin Hearth heat & light halo
+    const cabinIdx = worldA.tileIndex(cabinAnchor.tx + 1, cabinAnchor.ty + 1);
+    expect(chemistry.heat[cabinIdx]).toBeGreaterThan(0.75);
+    expect(chemistry.light[cabinIdx]).toBeGreaterThan(0.75);
+    expect(chemistry.heat[0]).toBe(0);
+    expect(chemistry.light[0]).toBe(0);
+
+    // Baseline Waterfall sound halo
+    expect(waterfalls.length).toBeGreaterThanOrEqual(1);
+    const wfIdx = worldA.tileIndex(waterfalls[0].tx, waterfalls[0].ty);
+    expect(chemistry.sound[wfIdx]).toBeGreaterThan(0.5);
+  });
+
+  it('supports all 5 real-time terraforming brushes in < 0.5ms with strict landmark, building & moat guardrails', () => {
+    const world = createProceduralWorld(
+      { seed: 'REV5-TERRAFORM-80', width: 80, height: 80, generatorVersion: 4 },
+      DEFAULT_CONTENT,
+    );
+    const { grid, chemistry, cabinAnchor, porchCoord, portals, initialShrines } = world;
+    const { width, height } = grid;
+
+    // Helper: find an open, safe dry inland tile far from landmarks/portals/shrines/buildings
+    const findSafeDryTile = (): { tx: number; ty: number } => {
+      for (let y = 12; y < height - 12; y++) {
+        for (let x = 12; x < width - 12; x++) {
+          const idx = world.tileIndex(x, y);
+          if (grid.terrainId[idx] !== TerrainId.PINE_MOSS && grid.terrainId[idx] !== TerrainId.PUMPKIN_LOAM) {
+            continue;
+          }
+          if (grid.coastalDist[idx] < 5 || grid.slope[idx] > 0.25) continue;
+          if (Math.hypot(x - cabinAnchor.tx, y - cabinAnchor.ty) < 9) continue;
+          if (
+            grid.buildingAt[idx] !== 0 ||
+            grid.obstacleAt[idx] !== 0 ||
+            grid.cropAt[idx] !== 0 ||
+            grid.shrineAt[idx] !== 0 ||
+            grid.cavePortalAt[idx] !== 0
+          ) {
+            continue;
+          }
+          let nearLandmark = false;
+          for (const sh of initialShrines) {
+            if ((sh.layer ?? 0) === 0 && Math.hypot(x - sh.tx, y - sh.ty) < 4) nearLandmark = true;
+          }
+          for (const p of portals) {
+            if (Math.hypot(x - p.surfaceTx, y - p.surfaceTy) < 4 || Math.hypot(x - p.surfaceExitTx, y - p.surfaceExitTy) < 4) {
+              nearLandmark = true;
+            }
+          }
+          if (!nearLandmark) return { tx: x, ty: y };
+        }
+      }
+      throw new Error('Expected at least one safe dry inland tile');
+    };
+
+    // 1. Hard Safety Guardrails: moat, cabin/porch, shrine, cave portal exit, existing building
+    expect(world.applyTerraformBrush('raise_hill', 2, 2)).toMatchObject({
+      ok: false,
+      reason: 'invalid_terrain',
+      changedTiles: 0,
+      waterChanged: false,
+    });
+    expect(world.applyTerraformBrush('raise_hill', -1, 10)).toMatchObject({
+      ok: false,
+      reason: 'out_of_bounds',
+    });
+    expect(world.applyTerraformBrush('lower_basin', cabinAnchor.tx + 1, cabinAnchor.ty + 1)).toMatchObject({
+      ok: false,
+      reason: 'protected_landmark',
+    });
+    expect(world.applyTerraformBrush('sculpt_water', porchCoord.tx, porchCoord.ty)).toMatchObject({
+      ok: false,
+      reason: 'protected_landmark',
+    });
+
+    const surfaceShrine = initialShrines.find((s) => (s.layer ?? 0) === 0)!;
+    expect(world.applyTerraformBrush('lower_basin', surfaceShrine.tx, surfaceShrine.ty)).toMatchObject({
+      ok: false,
+      reason: 'protected_landmark',
+    });
+    expect(world.applyTerraformBrush('sculpt_water', surfaceShrine.tx + 1, surfaceShrine.ty)).toMatchObject({
+      ok: false,
+      reason: 'protected_landmark',
+    });
+
+    const portal = portals[0];
+    expect(world.applyTerraformBrush('raise_hill', portal.surfaceTx, portal.surfaceTy)).toMatchObject({
+      ok: false,
+      reason: 'protected_landmark',
+    });
+    expect(world.applyTerraformBrush('sculpt_water', portal.surfaceExitTx, portal.surfaceExitTy)).toMatchObject({
+      ok: false,
+      reason: 'protected_landmark',
+    });
+
+    const safeA = findSafeDryTile();
+    const safeIdx = world.tileIndex(safeA.tx, safeA.ty);
+    const elevBeforeBlocked = grid.elevation[safeIdx];
+    grid.buildingAt[safeIdx] = 505;
+    expect(world.applyTerraformBrush('raise_hill', safeA.tx, safeA.ty)).toMatchObject({
+      ok: false,
+      reason: 'occupied',
+      changedTiles: 0,
+    });
+    expect(grid.elevation[safeIdx]).toBe(elevBeforeBlocked);
+    grid.buildingAt[safeIdx] = 0;
+
+    // 2. raise_hill: smooth Gaussian lift, bumps terrainVersion (not waterVersion), marks chunk & flowDirty
+    grid.chunkDirty.fill(0);
+    world.flowDirty = false;
+    const tv0 = grid.terrainVersion;
+    const wv0 = grid.waterVersion;
+    const elev0 = grid.elevation[safeIdx];
+    const raiseRes = world.applyTerraformBrush('raise_hill', safeA.tx, safeA.ty);
+    expect(raiseRes.ok).toBe(true);
+    expect(raiseRes.waterChanged).toBe(false);
+    expect(raiseRes.changedTiles).toBeGreaterThanOrEqual(5);
+    expect(grid.elevation[safeIdx]).toBeCloseTo(elev0 + 0.4, 2);
+    expect(grid.terrainVersion).toBe(tv0 + 1);
+    expect(grid.waterVersion).toBe(wv0);
+    expect(world.flowDirty).toBe(true);
+    const chIdx =
+      Math.floor(safeA.ty / grid.chunkSize) * grid.chunksX + Math.floor(safeA.tx / grid.chunkSize);
+    expect((grid.chunkDirty[chIdx] & DIRTY_TERRAIN) !== 0).toBe(true);
+
+    // 3. lower_basin: lowers smoothly and clamps >= 0.25m inland (never breaches sea level!)
+    const tv1 = grid.terrainVersion;
+    const lowerRes = world.applyTerraformBrush('lower_basin', safeA.tx, safeA.ty);
+    expect(lowerRes.ok).toBe(true);
+    expect(lowerRes.waterChanged).toBe(false);
+    expect(grid.elevation[safeIdx]).toBeLessThan(elev0 + 0.35);
+    expect(grid.terrainVersion).toBe(tv1 + 1);
+    expect(grid.waterVersion).toBe(wv0);
+
+    // Repeated lowering never punches below 0.25m inland floor
+    for (let k = 0; k < 20; k++) {
+      world.applyTerraformBrush('lower_basin', safeA.tx, safeA.ty);
+    }
+    expect(grid.elevation[safeIdx]).toBeGreaterThanOrEqual(0.25);
+    expect(grid.terrainId[safeIdx]).toBeGreaterThan(TerrainId.SHALLOW_WATER);
+
+    // 4. soften_terrace: smooths a synthetic steep cliff back into walkable buildable terrace
+    grid.elevation[safeIdx] = 4.0;
+    grid.elevation[safeIdx - 1] = 2.6;
+    grid.elevation[safeIdx + 1] = 5.4;
+    grid.elevation[safeIdx - width] = 4.0;
+    grid.elevation[safeIdx + width] = 4.0;
+    grid.slope[safeIdx] = 1.4;
+    grid.terrainId[safeIdx] = TerrainId.CLIFF_ROCK;
+    grid.moveCost[safeIdx] = MOVE_COST_IMPASSABLE;
+    expect(world.isWalkableTerrain(safeA.tx, safeA.ty)).toBe(false);
+
+    const terraceRes1 = world.applyTerraformBrush('soften_terrace', safeA.tx, safeA.ty);
+    const terraceRes2 = world.applyTerraformBrush('soften_terrace', safeA.tx, safeA.ty);
+    expect(terraceRes1.ok).toBe(true);
+    expect(terraceRes2.ok).toBe(true);
+    expect(grid.slope[safeIdx]).toBeLessThanOrEqual(CLIFF_SLOPE_THRESHOLD);
+    expect(grid.terrainId[safeIdx]).not.toBe(TerrainId.CLIFF_ROCK);
+    expect(world.isWalkableTerrain(safeA.tx, safeA.ty)).toBe(true);
+
+    // 5. plant_grove: boosts canopyDensity & fertility without changing waterVersion
+    const tvBeforeGrove = grid.terrainVersion;
+    const wvBeforeGrove = grid.waterVersion;
+    grid.canopyDensity[safeIdx] = 20;
+    const fertBeforeGrove = chemistry.fertility[safeIdx];
+    const groveRes = world.applyTerraformBrush('plant_grove', safeA.tx, safeA.ty, 'autumn_maple');
+    expect(groveRes.ok).toBe(true);
+    expect(groveRes.waterChanged).toBe(false);
+    expect(grid.canopyDensity[safeIdx]).toBeGreaterThan(140);
+    expect(chemistry.fertility[safeIdx]).toBeGreaterThan(fertBeforeGrove);
+    expect(grid.terrainVersion).toBe(tvBeforeGrove + 1);
+    expect(grid.waterVersion).toBe(wvBeforeGrove);
+
+    const flowerRes = world.applyTerraformBrush('plant_grove', safeA.tx, safeA.ty, 'wildflower');
+    expect(flowerRes.ok).toBe(true);
+    expect(chemistry.fertility[safeIdx]).toBeGreaterThan(fertBeforeGrove + 0.15);
+
+    // 6. sculpt_water: carves cozy pond (bumps BOTH terrainVersion & waterVersion!) and connects to streams!
+    const tvBeforeWater = grid.terrainVersion;
+    const wvBeforeWater = grid.waterVersion;
+    const waterRes = world.applyTerraformBrush('sculpt_water', safeA.tx, safeA.ty);
+    expect(waterRes.ok).toBe(true);
+    expect(waterRes.waterChanged).toBe(true);
+    expect(isFreshwaterTerrainId(grid.terrainId[safeIdx])).toBe(true);
+    expect(grid.waterDepth[safeIdx]).toBeGreaterThanOrEqual(0.4);
+    expect(grid.terrainVersion).toBe(tvBeforeWater + 1);
+    expect(grid.waterVersion).toBe(wvBeforeWater + 1);
+
+    // Sculpting adjacent to a FRESHWATER_STREAM extends it naturally as FRESHWATER_STREAM
+    const streamNeighborX = safeA.tx + 2;
+    const streamNeighborY = safeA.ty;
+    const streamNeighborIdx = world.tileIndex(streamNeighborX, streamNeighborY);
+    grid.terrainId[safeIdx] = TerrainId.FRESHWATER_STREAM;
+    grid.terrainId[streamNeighborIdx] = TerrainId.PINE_MOSS;
+    grid.waterDepth[streamNeighborIdx] = 0;
+    grid.slope[streamNeighborIdx] = 0.1;
+    grid.obstacleAt[streamNeighborIdx] = 0;
+    grid.cropAt[streamNeighborIdx] = 0;
+    grid.buildingAt[streamNeighborIdx] = 0;
+    const connectRes = world.applyTerraformBrush('sculpt_water', streamNeighborX, streamNeighborY);
+    expect(connectRes.ok).toBe(true);
+    expect(connectRes.waterChanged).toBe(true);
+    expect(grid.terrainId[streamNeighborIdx]).toBe(TerrainId.FRESHWATER_STREAM);
+
+    // 7. Outer 5-tile abyssal moat remains 100% untouched
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        if (x < 5 || x >= width - 5 || y < 5 || y >= height - 5) {
+          expect(grid.terrainId[y * width + x]).toBe(TerrainId.DEEP_OCEAN);
+        }
+      }
+    }
+
+    // 8. Performance budget: < 0.5ms average per real-time brush stroke
+    const benchTile = findSafeDryTile();
+    for (let i = 0; i < 5; i++) world.applyTerraformBrush('raise_hill', benchTile.tx, benchTile.ty);
+    const runs = 40;
+    const t0 = performance.now();
+    for (let i = 0; i < runs; i++) {
+      world.applyTerraformBrush(i % 2 === 0 ? 'raise_hill' : 'lower_basin', benchTile.tx, benchTile.ty);
+    }
+    const avgMs = (performance.now() - t0) / runs;
+    const isCi = Boolean(
+      (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.CI,
+    );
+    expect(avgMs).toBeLessThanOrEqual(isCi ? 2.0 : 0.5);
+  });
 });

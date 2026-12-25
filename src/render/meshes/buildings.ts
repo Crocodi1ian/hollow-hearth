@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import type { ContentRegistries } from '../../content/registry.ts';
 import type { BuildingId, CropId, RenderQualityPreset, WorldLayer } from '../../core/types.ts';
-import type { QualityTier, RenderOverlayState } from '../../platform/types.ts';
+import type { QualityBudget, QualityTier, RenderOverlayState } from '../../platform/types.ts';
 import type { BuildingEntity, WorldSnapshot } from '../../sim/types.ts';
 import { TILE_FLAG_PATH } from '../../world/types.ts';
 import type { AssetRegistry3D } from '../assetRegistry.ts';
@@ -16,6 +16,7 @@ import {
   buildShrinePillarGeometry,
   buildSwingingBellGeometry,
   buildWallConnectorGeometry,
+  buildWindChimeClusterGeometry,
   buildWindmillBladesGeometry,
 } from './buildingKits.ts';
 import {
@@ -44,6 +45,15 @@ interface SaltBellAnchor {
   readonly y: number;
   readonly z: number;
   ringEnergy: number;
+}
+
+interface WindChimeAnchor {
+  readonly buildingId: number;
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly phase: number;
+  chimeEnergy: number;
 }
 
 interface ShrinePillarAnchor {
@@ -79,11 +89,11 @@ function buildOverlayRingGeometry(innerR: number, outerR: number, segs = 48): TH
 }
 
 /**
- * Manages ALL 28 3D buildings, 9 shrines, sculpted Cave Mouth archways, 8 crops (3 stages),
- * animated mechanical props (saw-wheels, windmills, salt-bells, lighthouse beam, shrine pillars),
- * and translucent 3D Build-Ghost + selection/range overlays!
+ * Manages ALL 33 3D buildings, 9 shrines, active WildlifeOfferings, sculpted Cave Mouth archways,
+ * 8 crops (3 stages), animated mechanical props (saw-wheels, windmills, wind chimes, salt-bells,
+ * lighthouse beam, shrine pillars), and translucent 3D Build-Ghost + selection/range overlays!
  *
- * Surface active draw calls: 5–8 total (1 merged arch + 1 merged crops + up to 4 animated props + up to 2 overlay)!
+ * Surface active draw calls: 5–9 total (1 merged arch + 1 merged crops + up to 5 animated props + up to 2 overlay)!
  * Cavern active draw calls: 2–3 total!
  */
 export class BuildingsAndShrinesLayer {
@@ -121,6 +131,8 @@ export class BuildingsAndShrinesLayer {
   private windmillMesh: THREE.InstancedMesh | null = null;
   private bellGeo: THREE.BufferGeometry | null = null;
   private bellMesh: THREE.InstancedMesh | null = null;
+  private chimeGeo: THREE.BufferGeometry | null = null;
+  private chimeMesh: THREE.InstancedMesh | null = null;
   private pillarGeo: THREE.BufferGeometry | null = null;
   private surfacePillarMesh: THREE.InstancedMesh | null = null;
   private cavernPillarMesh: THREE.InstancedMesh | null = null;
@@ -137,6 +149,7 @@ export class BuildingsAndShrinesLayer {
   private sawAnchors: SawWheelAnchor[] = [];
   private windmillAnchors: WindmillAnchor[] = [];
   private bellAnchors: SaltBellAnchor[] = [];
+  private chimeAnchors: WindChimeAnchor[] = [];
   private shrinePillars: ShrinePillarAnchor[] = [];
   private lighthousePos: [number, number, number] | null = null;
 
@@ -185,7 +198,7 @@ export class BuildingsAndShrinesLayer {
     const castShadows = ctx.renderQuality !== 'battery';
 
     // Pre-allocated zero-GC dynamic architecture & crop batches
-    this.surfaceArchBatch = new DynamicGeometryBatch(68000, 120000, this.surfaceArchMat, {
+    this.surfaceArchBatch = new DynamicGeometryBatch(78000, 140000, this.surfaceArchMat, {
       castShadow: castShadows,
       receiveShadow: true,
       dynamicUsage: false,
@@ -245,6 +258,13 @@ export class BuildingsAndShrinesLayer {
     this.bellMesh.count = 0;
     this.bellMesh.visible = false;
     ctx.surfaceGroup.add(this.bellMesh);
+
+    this.chimeGeo = buildWindChimeClusterGeometry();
+    this.chimeMesh = new THREE.InstancedMesh(this.chimeGeo, this.surfaceArchMat, 32);
+    this.chimeMesh.name = 'AnimatedWindChimes';
+    this.chimeMesh.count = 0;
+    this.chimeMesh.visible = false;
+    ctx.surfaceGroup.add(this.chimeMesh);
 
     this.pillarGeo = buildShrinePillarGeometry();
     this.pillarMat = new THREE.ShaderMaterial({
@@ -381,11 +401,28 @@ export class BuildingsAndShrinesLayer {
     if (this.windmillMesh) this.windmillMesh.castShadow = castDetailShadows;
   }
 
+  applyQualityBudget(budget: QualityBudget): void {
+    const castShadows = budget.rung >= 1;
+    const castDetailShadows = budget.rung >= 3;
+    if (this.surfaceArchBatch) this.surfaceArchBatch.mesh.castShadow = castShadows;
+    if (this.sawWheelMesh) this.sawWheelMesh.castShadow = castDetailShadows;
+    if (this.windmillMesh) this.windmillMesh.castShadow = castDetailShadows;
+  }
+
   triggerSaltBellPulse(wx: number, wy: number): void {
     for (let i = 0; i < this.bellAnchors.length; i++) {
       const a = this.bellAnchors[i];
       if (Math.hypot(a.x - wx, a.z - wy) < 2.2) {
         a.ringEnergy = 1.0;
+      }
+    }
+  }
+
+  triggerWindChimePulse(wx: number, wy: number): void {
+    for (let i = 0; i < this.chimeAnchors.length; i++) {
+      const a = this.chimeAnchors[i];
+      if (Math.hypot(a.x - wx, a.z - wy) < 2.4) {
+        a.chimeEnergy = 1.0;
       }
     }
   }
@@ -416,8 +453,19 @@ export class BuildingsAndShrinesLayer {
   }
 
   private computeArchSignature(snapshot: WorldSnapshot): string {
-    let hash = snapshot.buildings.size * 31 + snapshot.shrines.size * 131 + snapshot.portals.length * 17;
-    hash = (hash + snapshot.grid.navVersion * 7 + snapshot.cavern.cavernVersion * 13 + this.assetKit.version * 97) | 0;
+    let hash =
+      snapshot.buildings.size * 31 +
+      snapshot.shrines.size * 131 +
+      snapshot.portals.length * 17 +
+      snapshot.wildlifeOfferings.length * 47;
+    hash =
+      (hash +
+        snapshot.grid.navVersion * 7 +
+        snapshot.grid.terrainVersion * 19 +
+        snapshot.grid.waterVersion * 23 +
+        snapshot.cavern.cavernVersion * 13 +
+        this.assetKit.version * 97) |
+      0;
     for (const b of snapshot.buildings.values()) {
       hash =
         (hash * 33 +
@@ -435,11 +483,19 @@ export class BuildingsAndShrinesLayer {
     for (let i = 0; i < snapshot.portals.length; i++) {
       hash = (hash * 33 + snapshot.portals[i].id * 7 + (snapshot.portals[i].discovered ? 1 : 0) * 23) | 0;
     }
-    return `${hash}:${snapshot.buildings.size}:${snapshot.lighthouseLit ? 1 : 0}`;
+    for (let i = 0; i < snapshot.wildlifeOfferings.length; i++) {
+      const off = snapshot.wildlifeOfferings[i];
+      hash =
+        (hash * 33 + off.id * 11 + off.tx * 7 + off.ty * 13 + off.remainingCharges * 29) | 0;
+    }
+    return `${hash}:${snapshot.buildings.size}:${snapshot.wildlifeOfferings.length}:${snapshot.lighthouseLit ? 1 : 0}`;
   }
 
   private computeCropSignature(snapshot: WorldSnapshot): string {
-    let hash = snapshot.crops.size * 53 + this.assetKit.version * 71;
+    let hash =
+      snapshot.crops.size * 53 +
+      snapshot.grid.terrainVersion * 17 +
+      this.assetKit.version * 71;
     for (const c of snapshot.crops.values()) {
       const def = this.content.crops.tryGet(c.cropId);
       const days = def ? def.growthDays : 2;
@@ -457,13 +513,14 @@ export class BuildingsAndShrinesLayer {
     this.sawAnchors = [];
     this.windmillAnchors = [];
     this.bellAnchors = [];
+    this.chimeAnchors = [];
     this.shrinePillars = [];
     this.lighthousePos = null;
 
     const sampler = this.ctx.heightSampler;
     const { grid, cavern } = snapshot;
 
-    // 1. All 28 Placed Buildings (Surface + Cavern)
+    // 1. All 33 Placed Buildings (Surface + Cavern)
     let hasBuiltLighthouse = false;
     for (const bld of snapshot.buildings.values()) {
       const cx = bld.tx + bld.width * 0.5;
@@ -487,8 +544,9 @@ export class BuildingsAndShrinesLayer {
       }
 
       let rotY = 0;
-      if (bld.defId === 'timber_bridge') {
-        // Align bridge deck cleanly perpendicular to stream channel
+      const isWaterCrossing = bld.defId === 'timber_bridge' || bld.defId === 'stone_stepping_ford';
+      if (isWaterCrossing) {
+        // Align bridge / stone ford cleanly perpendicular to stream channel
         const wN = bld.ty > 0 ? grid.waterDepth[(bld.ty - 1) * grid.width + bld.tx] : 0;
         const wS = bld.ty < grid.height - 1 ? grid.waterDepth[(bld.ty + 1) * grid.width + bld.tx] : 0;
         const wE = bld.tx < grid.width - 1 ? grid.waterDepth[bld.ty * grid.width + (bld.tx + 1)] : 0;
@@ -501,7 +559,13 @@ export class BuildingsAndShrinesLayer {
 
       const geo = this.assetKit.getBuildingGeometry(bld.defId, bld.level);
       const emissiveAdd = bld.overbright ? 0.55 : 0;
-      const baseY = bld.defId === 'timber_bridge' ? Math.max(y, y + sampler.sampleWaterDepth(cx, cz) * 0.72) : y - 0.03;
+      const waterLift = sampler.sampleWaterDepth(cx, cz);
+      const baseY =
+        bld.defId === 'timber_bridge'
+          ? Math.max(y, y + waterLift * 0.72)
+          : bld.defId === 'stone_stepping_ford'
+            ? Math.max(y - 0.02, y + waterLift * 0.52)
+            : y - 0.03;
       batch.append(geo, cx, baseY, cz, rotY, 1, 1, 1, 1, 1, 1, emissiveAdd);
 
       // Crystal Lens visual halo upgrade on Hearth Beacon / Lantern Spire!
@@ -528,6 +592,15 @@ export class BuildingsAndShrinesLayer {
           this.windmillAnchors.push({ x: cx, y: y + 2.02, z: cz + 0.72, phase: bld.id * 1.1 });
         } else if (bld.defId === 'salt_bell_ward') {
           this.bellAnchors.push({ buildingId: bld.id, x: cx, y: y + 1.46, z: cz, ringEnergy: 0 });
+        } else if (bld.defId === 'wind_chime_post') {
+          this.chimeAnchors.push({
+            buildingId: bld.id,
+            x: cx + 0.24,
+            y: y + 1.54,
+            z: cz,
+            phase: bld.id * 1.73,
+            chimeEnergy: 0,
+          });
         }
       }
     }
@@ -603,6 +676,19 @@ export class BuildingsAndShrinesLayer {
         layer: shrine.layer,
         phase: shrine.id * 1.37,
       });
+    }
+
+    // 5. Active WildlifeOffering Ground Items (mini glowing pumpkin, berry basket, or cinder apple!)
+    for (let i = 0; i < snapshot.wildlifeOfferings.length; i++) {
+      const off = snapshot.wildlifeOfferings[i];
+      if (off.remainingCharges <= 0) continue;
+      const ox = off.tx + 0.5;
+      const oz = off.ty + 0.5;
+      const oy = sampler.sampleSurfaceHeight(ox, oz);
+      const offGeo = this.assetKit.getOfferingGeometry(off.resourceId);
+      const chargeScale = 0.78 + Math.min(3, off.remainingCharges) * 0.08;
+      const rotY = ((off.id * 13 + off.tx * 7) % 12) * (Math.PI / 6);
+      this.surfaceArchBatch.append(offGeo, ox, oy - 0.01, oz, rotY, chargeScale, chargeScale, chargeScale);
     }
 
     this.surfaceArchBatch.commit();
@@ -699,6 +785,44 @@ export class BuildingsAndShrinesLayer {
           this.bellMesh.setMatrixAt(i, DUMMY.matrix);
         }
         this.bellMesh.instanceMatrix.needsUpdate = true;
+      }
+    }
+
+    // 3b. Physically Swaying Autumn Wind Chimes (sway driven proportionally by live uWindSpeed + uWindDir!)
+    if (this.chimeMesh && this.ctx) {
+      const count = Math.min(this.chimeAnchors.length, 32);
+      this.chimeMesh.count = count;
+      this.chimeMesh.visible = count > 0;
+      if (count > 0) {
+        const uWindSpeed = Math.max(0, this.ctx.uniforms.uWindSpeed.value);
+        const uWindDir = this.ctx.uniforms.uWindDir.value;
+        const motionScale = this.ctx.uniforms.uReducedMotion.value > 0.5 ? 0.3 : 1.0;
+        const dirLen = Math.hypot(uWindDir.x, uWindDir.y) || 1;
+        const wdx = uWindDir.x / dirLen;
+        const wdz = uWindDir.y / dirLen;
+        for (let i = 0; i < count; i++) {
+          const a = this.chimeAnchors[i];
+          a.chimeEnergy = Math.max(0, a.chimeEnergy - dtSeconds * 1.4);
+          // Mean downwind lean + lively pentatonic flutter scaling with uWindSpeed
+          const lean = (0.06 + uWindSpeed * 0.42) * motionScale;
+          const flutter =
+            Math.sin(time * (3.2 + uWindSpeed * 5.8) + a.phase) *
+            (0.05 + uWindSpeed * 0.28 + a.chimeEnergy * 0.34) *
+            motionScale;
+          const crossFlutter =
+            Math.cos(time * (2.6 + uWindSpeed * 4.2) + a.phase * 1.3) *
+            (0.03 + uWindSpeed * 0.16 + a.chimeEnergy * 0.22) *
+            motionScale;
+          // Downward-hanging (-Y) tube tips tilt +X on +rotZ and +Z on -rotX
+          const rotZ = (wdx * (lean + flutter) - wdz * crossFlutter);
+          const rotX = -(wdz * (lean + flutter) + wdx * crossFlutter);
+          DUMMY.position.set(a.x, a.y, a.z);
+          DUMMY.rotation.set(rotX, 0, rotZ);
+          DUMMY.scale.setScalar(1);
+          DUMMY.updateMatrix();
+          this.chimeMesh.setMatrixAt(i, DUMMY.matrix);
+        }
+        this.chimeMesh.instanceMatrix.needsUpdate = true;
       }
     }
 
@@ -803,15 +927,20 @@ export class BuildingsAndShrinesLayer {
 
         this.ghostMesh.visible = true;
         this.ghostMesh.position.set(cx, y + 0.04 + Math.sin(time * 4.0) * 0.03, cz);
-        this.ghostMat.color.setHex(evalRes.valid ? 0x76f7df : 0xff6b6b);
-        this.ghostMat.emissive.setHex(evalRes.valid ? 0x3ad1b8 : 0xc93b3b);
+        const okabe = overlay.colorVisionMode === 'okabe-ito';
+        const validHex = okabe ? 0x56b4e9 : 0x76f7df;
+        const validEm = okabe ? 0x2a88c8 : 0x3ad1b8;
+        const invalidHex = okabe ? 0xd55e00 : 0xff6b6b;
+        const invalidEm = okabe ? 0xa84300 : 0xc93b3b;
+        this.ghostMat.color.setHex(evalRes.valid ? validHex : invalidHex);
+        this.ghostMat.emissive.setHex(evalRes.valid ? validEm : invalidEm);
 
         // Soft glowing base pedestal ring framing the 3D ghost cleanly (terrain-conforming wide range rings handled by WorldOverlaySystem!)
         const padR = Math.max(evalRes.width, evalRes.height) * 0.68;
         this.ringMesh.visible = true;
         this.ringMesh.position.set(cx, y + 0.14, cz);
         this.ringMesh.scale.set(padR, 1, padR);
-        this.ringMat.color.setHex(evalRes.valid ? 0x76f7df : 0xff6b6b);
+        this.ringMat.color.setHex(evalRes.valid ? validHex : invalidHex);
         this.ringMat.opacity = 0.55 + Math.sin(time * 3.8) * 0.14;
         return;
       }
@@ -889,6 +1018,7 @@ export class BuildingsAndShrinesLayer {
     removeObj(this.sawWheelMesh);
     removeObj(this.windmillMesh);
     removeObj(this.bellMesh);
+    removeObj(this.chimeMesh);
     removeObj(this.surfacePillarMesh);
     removeObj(this.cavernPillarMesh);
     removeObj(this.lighthouseBeamMesh);
@@ -903,6 +1033,7 @@ export class BuildingsAndShrinesLayer {
     this.sawWheelMesh?.dispose();
     this.windmillMesh?.dispose();
     this.bellMesh?.dispose();
+    this.chimeMesh?.dispose();
     this.surfacePillarMesh?.dispose();
     this.cavernPillarMesh?.dispose();
 
@@ -914,6 +1045,7 @@ export class BuildingsAndShrinesLayer {
     this.sawWheelGeo?.dispose();
     this.windmillGeo?.dispose();
     this.bellGeo?.dispose();
+    this.chimeGeo?.dispose();
     this.pillarGeo?.dispose();
     this.lighthouseBeamGeo?.dispose();
     this.ringGeo?.dispose();

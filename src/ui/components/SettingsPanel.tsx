@@ -1,34 +1,61 @@
 import type { JSX } from 'preact';
 import { useState } from 'preact/hooks';
-import type { RenderQualityPreset } from '../../core/types.ts';
-import type { HudOpacityMode, TrackpadMode, UiScalePref } from '../../platform/types.ts';
+import type {
+  ColorVisionMode,
+  DockAlignment,
+  FontMode,
+  PerformanceMode,
+  SoundCaptionLevel,
+} from '../../core/types.ts';
+import type { AccessibilityPrefs, HudOpacityMode, TrackpadMode } from '../../platform/types.ts';
+import {
+  performanceModeToRenderQuality,
+  uiScalePctToPref,
+} from '../../platform/storage.ts';
 import { renderQualityToLegacyTier } from '../../platform/viewport.ts';
 import { useHud } from '../context.ts';
 import {
+  Accessibility,
   Download,
+  Gauge,
+  Palette,
+  Subtitles,
   Trash2,
+  Type,
   Upload,
   Volume2,
   VolumeX,
+  ZapOff,
 } from '../icons/GameIcons.tsx';
 
-const QUALITY_PRESETS: readonly {
-  readonly id: RenderQualityPreset;
+const PERFORMANCE_MODES: readonly {
+  readonly id: PerformanceMode;
   readonly label: string;
   readonly sub: string;
 }[] = [
-  { id: 'ultra', label: 'Ultra', sub: 'Full shadows, lush grass & bloom' },
-  { id: 'high', label: 'High', sub: 'Crisp shadows & storybook bloom' },
-  { id: 'balanced', label: 'Balanced', sub: 'Smooth 60 FPS on laptops & tablets' },
-  { id: 'battery', label: 'Battery Saver', sub: 'Lightweight low-power mobile mode' },
+  { id: 'auto', label: 'Auto (Governor)', sub: 'Closed-loop 60–120Hz dynamic tuning' },
+  { id: 'performance', label: 'Performance', sub: 'Cooler battery & higher frame rate' },
+  { id: 'quality', label: 'Quality', sub: 'Full bloom, crisp shadows & max detail' },
 ];
 
-const SCALE_OPTIONS: readonly { id: UiScalePref; label: string }[] = [
-  { id: 'auto', label: 'Auto' },
-  { id: '100', label: '100%' },
-  { id: '115', label: '115%' },
-  { id: '130', label: '130%' },
-  { id: '160', label: '160% TV' },
+const CVD_MODES: readonly { readonly id: ColorVisionMode; readonly label: string }[] = [
+  { id: 'standard', label: 'Standard' },
+  { id: 'okabe-ito', label: 'Okabe-Ito' },
+  { id: 'deuteranopia', label: 'Deuteranopia' },
+  { id: 'protanopia', label: 'Protanopia' },
+  { id: 'tritanopia', label: 'Tritanopia' },
+];
+
+const CAPTION_LEVELS: readonly { readonly id: SoundCaptionLevel; readonly label: string }[] = [
+  { id: 'off', label: 'Off' },
+  { id: 'essential', label: 'Essential' },
+  { id: 'all', label: 'All Cues' },
+];
+
+const DOCK_ALIGNS: readonly { readonly id: DockAlignment; readonly label: string }[] = [
+  { id: 'left', label: 'Left' },
+  { id: 'center', label: 'Center' },
+  { id: 'right', label: 'Right' },
 ];
 
 const OPACITY_OPTIONS: readonly { id: HudOpacityMode; label: string }[] = [
@@ -38,22 +65,29 @@ const OPACITY_OPTIONS: readonly { id: HudOpacityMode; label: string }[] = [
 ];
 
 /**
- * Settings & Portable HH4 Save Drawer.
- *
- * Rev 4.0 fixes:
- * - Player-friendly Quality Selector (`Ultra / High / Balanced / Battery Saver` — ZERO `1024²/768²` jargon!).
- * - Reactive Preact sliders (Master / Music / SFX / Ambience & Weather) that never lose drag focus.
- * - Portable `HH4.` Save Export & `HH1/2/3/4` Import.
+ * Rev 5.0 Settings, WCAG 2.2 AA / XAG Accessibility Suite, Closed-Loop Governor Telemetry,
+ * and Portable HH5 Save Export / HH1–HH5 Import Drawer.
  */
 export function SettingsPanel(): JSX.Element {
   const { content, store, callbacks } = useHud();
   const prefs = store.prefsSignal.value;
+  const a11y = prefs.a11y;
   const time = store.timeSignal.value;
   const worldMeta = store.worldMetaSignal.value;
+  const governor = store.governorTelemetrySignal.value;
 
   const [saveCode, setSaveCode] = useState('');
   const [saveStatus, setSaveStatus] = useState('');
   const [resetArmed, setResetArmed] = useState(false);
+
+  const patchA11y = (patch: Partial<AccessibilityPrefs>): void => {
+    const nextA11y: AccessibilityPrefs = { ...a11y, ...patch };
+    callbacks.onUpdatePrefs({
+      a11y: nextA11y,
+      reducedMotion: nextA11y.reducedMotion,
+      uiScalePref: uiScalePctToPref(nextA11y.uiScalePct),
+    });
+  };
 
   const masterVol = Math.round(
     Math.max(prefs.audio.musicVolume, prefs.audio.sfxVolume, prefs.audio.ambienceVolume) * 100,
@@ -93,6 +127,9 @@ export function SettingsPanel(): JSX.Element {
     callbacks.onUpdatePrefs({ audio: nextAudio });
   };
 
+  const liveFps =
+    governor && governor.p75WallMs > 0.5 ? Math.round(1000 / governor.p75WallMs) : null;
+
   return (
     <div class="hh-panel-stack" data-testid="settings-panel">
       {/* Island Info */}
@@ -103,29 +140,286 @@ export function SettingsPanel(): JSX.Element {
         </span>
       </div>
 
-      {/* Graphics Quality (Player-Friendly Presets — Zero Texel Jargon!) */}
-      <div class="hh-setting-group">
-        <div class="hh-section-label">3D Visual Quality</div>
-        <div class="hh-quality-grid">
-          {QUALITY_PRESETS.map((q) => (
+      {/* Simplified 3-Mode Adaptive Performance Governor */}
+      <div class="hh-setting-group" data-testid="performance-mode-group">
+        <div class="hh-card-head">
+          <div class="hh-inline-icon">
+            <Gauge size={15} color="#6be7d5" />
+            <span class="hh-section-label">Performance Mode</span>
+          </div>
+          {governor && (
+            <span class="hh-tag hh-tag--mint hh-num" data-testid="governor-telemetry-pill">
+              {liveFps ? `${liveFps} FPS` : `${governor.detectedRefreshHz} Hz`} · Rung {governor.rung}/7
+            </span>
+          )}
+        </div>
+
+        <div class="hh-perf-grid">
+          {PERFORMANCE_MODES.map((m) => (
             <button
-              key={q.id}
+              key={m.id}
               type="button"
-              data-quality={q.id}
-              class={prefs.renderQuality === q.id ? 'hh-quality-btn is-active' : 'hh-quality-btn'}
+              data-perf-mode={m.id}
+              class={prefs.performanceMode === m.id ? 'hh-quality-btn is-active' : 'hh-quality-btn'}
               onClick={() => {
                 callbacks.onUiClick();
+                const legacyRender = performanceModeToRenderQuality(m.id);
                 callbacks.onUpdatePrefs({
-                  renderQuality: q.id,
-                  qualityTier: renderQualityToLegacyTier(q.id),
+                  performanceMode: m.id,
+                  renderQuality: legacyRender,
+                  qualityTier: renderQualityToLegacyTier(legacyRender),
                 });
               }}
             >
-              <strong>{q.label}</strong>
-              <span>{q.sub}</span>
+              <strong>{m.label}</strong>
+              <span>{m.sub}</span>
             </button>
           ))}
         </div>
+
+        {governor && (
+          <div class="hh-muted-note hh-num">
+            Display: {governor.detectedRefreshHz} Hz · Target {governor.targetFrameMs.toFixed(1)} ms
+            · DPR {governor.effectiveDpr.toFixed(2)}×
+          </div>
+        )}
+      </div>
+
+      {/* WCAG 2.2 AA + GAG + XAG Accessibility Suite */}
+      <div class="hh-setting-group" data-testid="accessibility-settings">
+        <div class="hh-inline-icon">
+          <Accessibility size={15} color="#ffd166" />
+          <span class="hh-section-label">Accessibility &amp; Comfort</span>
+        </div>
+
+        {/* Typography: Storybook vs Atkinson Hyperlegible Next */}
+        <div class="hh-sub-label">
+          <Type size={13} /> Font Style
+        </div>
+        <div class="hh-segmented" role="group" aria-label="Font Style">
+          {(
+            [
+              { id: 'storybook', label: 'Storybook' },
+              { id: 'hyperlegible', label: 'Atkinson Hyperlegible' },
+            ] as readonly { id: FontMode; label: string }[]
+          ).map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              data-font-mode={opt.id}
+              class={a11y.fontMode === opt.id ? 'hh-seg-btn is-active' : 'hh-seg-btn'}
+              onClick={() => {
+                callbacks.onUiClick();
+                patchA11y({ fontMode: opt.id });
+              }}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+
+        {/* Continuous 85%–160% UI Scale Slider (Works on EVERY display!) */}
+        <div class="hh-slider-row">
+          <div class="hh-slider-head">
+            <label for="slider-ui-scale">UI Scale (All Screens)</label>
+            <span class="hh-num" data-testid="ui-scale-value">
+              {a11y.uiScalePct}%
+            </span>
+            {a11y.uiScalePct !== 100 && (
+              <button
+                type="button"
+                class="hh-btn hh-btn--secondary hh-btn--xs"
+                onClick={() => {
+                  callbacks.onUiClick();
+                  patchA11y({ uiScalePct: 100 });
+                }}
+              >
+                Reset
+              </button>
+            )}
+          </div>
+          <input
+            id="slider-ui-scale"
+            data-testid="ui-scale-slider"
+            type="range"
+            min={85}
+            max={160}
+            step={5}
+            value={a11y.uiScalePct}
+            class="hh-range"
+            onInput={(ev) =>
+              patchA11y({ uiScalePct: Number((ev.currentTarget as HTMLInputElement).value) })
+            }
+          />
+        </div>
+
+        {/* Color Vision Mode (Okabe-Ito & Daltonization) */}
+        <div class="hh-sub-label">
+          <Palette size={13} /> Color Vision Palette
+        </div>
+        <div class="hh-cvd-grid" role="group" aria-label="Color Vision Mode">
+          {CVD_MODES.map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              data-cvd-mode={opt.id}
+              class={a11y.colorVisionMode === opt.id ? 'hh-seg-btn is-active' : 'hh-seg-btn'}
+              onClick={() => {
+                callbacks.onUiClick();
+                patchA11y({ colorVisionMode: opt.id });
+              }}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+
+        <label class="hh-toggle-row">
+          <div>
+            <strong>High-Contrast Mode</strong>
+            <div class="hh-muted-note">
+              Solid deep ink backing, crisp 2px golden outlines &amp; AAA text contrast.
+            </div>
+          </div>
+          <input
+            type="checkbox"
+            data-a11y-toggle="highContrast"
+            checked={a11y.highContrast}
+            onChange={(ev) => {
+              callbacks.onUiClick();
+              patchA11y({ highContrast: (ev.currentTarget as HTMLInputElement).checked });
+            }}
+          />
+        </label>
+
+        {/* Visual Sound Captions & Spatial Sound Radar */}
+        <div class="hh-sub-label">
+          <Subtitles size={13} /> Visual Sound Captions (Works Muted)
+        </div>
+        <div class="hh-segmented" role="group" aria-label="Sound Captions">
+          {CAPTION_LEVELS.map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              data-caption-level={opt.id}
+              class={a11y.soundCaptions === opt.id ? 'hh-seg-btn is-active' : 'hh-seg-btn'}
+              onClick={() => {
+                callbacks.onUiClick();
+                patchA11y({ soundCaptions: opt.id });
+              }}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+
+        <label class="hh-toggle-row">
+          <div>
+            <strong>Spatial Sound Radar</strong>
+            <div class="hh-muted-note">
+              Shows directional compass badges for thunder, brushfires, chimes &amp; wildlife cues.
+            </div>
+          </div>
+          <input
+            type="checkbox"
+            data-a11y-toggle="spatialSoundRadar"
+            checked={a11y.spatialSoundRadar}
+            onChange={(ev) => {
+              callbacks.onUiClick();
+              patchA11y({ spatialSoundRadar: (ev.currentTarget as HTMLInputElement).checked });
+            }}
+          />
+        </label>
+
+        {/* Motion, Shake & Flash Comfort */}
+        <label class="hh-toggle-row">
+          <div>
+            <strong>Reduced Motion</strong>
+            <div class="hh-muted-note">
+              Instant transitions and calmer wind/camera sway (synced with OS setting).
+            </div>
+          </div>
+          <input
+            type="checkbox"
+            data-a11y-toggle="reducedMotion"
+            checked={a11y.reducedMotion}
+            onChange={(ev) => {
+              callbacks.onUiClick();
+              patchA11y({ reducedMotion: (ev.currentTarget as HTMLInputElement).checked });
+            }}
+          />
+        </label>
+
+        <label class="hh-toggle-row">
+          <div>
+            <strong>Screen Shake</strong>
+            <div class="hh-muted-note">Subtle camera impulse during thunderbolts and raids.</div>
+          </div>
+          <input
+            type="checkbox"
+            data-a11y-toggle="screenShake"
+            checked={a11y.screenShake}
+            onChange={(ev) => {
+              callbacks.onUiClick();
+              patchA11y({ screenShake: (ev.currentTarget as HTMLInputElement).checked });
+            }}
+          />
+        </label>
+
+        <label class="hh-toggle-row">
+          <div>
+            <strong>
+              <ZapOff size={13} /> Reduce Lightning Flashes
+            </strong>
+            <div class="hh-muted-note">Suppresses bright sky strobes during thunderstorms.</div>
+          </div>
+          <input
+            type="checkbox"
+            data-a11y-toggle="reduceFlashes"
+            checked={a11y.reduceFlashes}
+            onChange={(ev) => {
+              callbacks.onUiClick();
+              patchA11y({ reduceFlashes: (ev.currentTarget as HTMLInputElement).checked });
+            }}
+          />
+        </label>
+
+        {/* One-Handed Ergonomics & Pause on Drawer */}
+        <div class="hh-sub-label">Dock Alignment (One-Handed Comfort)</div>
+        <div class="hh-segmented" role="group" aria-label="Dock Alignment">
+          {DOCK_ALIGNS.map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              data-dock-align-btn={opt.id}
+              class={a11y.dockAlignment === opt.id ? 'hh-seg-btn is-active' : 'hh-seg-btn'}
+              onClick={() => {
+                callbacks.onUiClick();
+                patchA11y({ dockAlignment: opt.id });
+              }}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+
+        <label class="hh-toggle-row">
+          <div>
+            <strong>Pause on Drawer</strong>
+            <div class="hh-muted-note">
+              Automatically pauses simulation while browsing Town, Pets, Cabin, or Sandbox drawers.
+            </div>
+          </div>
+          <input
+            type="checkbox"
+            data-a11y-toggle="pauseOnDrawer"
+            checked={a11y.pauseOnDrawer}
+            onChange={(ev) => {
+              callbacks.onUiClick();
+              patchA11y({ pauseOnDrawer: (ev.currentTarget as HTMLInputElement).checked });
+            }}
+          />
+        </label>
       </div>
 
       {/* Audio Sliders: Master / Music / SFX / Ambience & Weather */}
@@ -138,7 +432,7 @@ export function SettingsPanel(): JSX.Element {
             <span class="hh-num">{allMuted ? 'Muted' : `${masterVol}%`}</span>
             <button
               type="button"
-              class="hh-icon-btn hh-icon-btn--xs"
+              class="hh-icon-btn hh-icon-btn--sm"
               aria-label={allMuted ? 'Unmute all audio' : 'Mute all audio'}
               onClick={() => {
                 callbacks.onUpdatePrefs({
@@ -169,7 +463,7 @@ export function SettingsPanel(): JSX.Element {
           [
             {
               id: 'music',
-              label: 'Music (Kalimba & Waltz)',
+              label: 'Music (Kalimba & Bonfire Stems)',
               vol: prefs.audio.musicVolume,
               muted: prefs.audio.musicMuted,
               onVol: (v: number) =>
@@ -197,7 +491,7 @@ export function SettingsPanel(): JSX.Element {
             },
             {
               id: 'ambience',
-              label: 'Weather, Surf & Caverns',
+              label: 'Weather, Wind Chimes & Caverns',
               vol: prefs.audio.ambienceVolume,
               muted: prefs.audio.ambienceMuted,
               onVol: (v: number) =>
@@ -217,7 +511,7 @@ export function SettingsPanel(): JSX.Element {
               <span class="hh-num">{s.muted ? 'Muted' : `${Math.round(s.vol * 100)}%`}</span>
               <button
                 type="button"
-                class="hh-icon-btn hh-icon-btn--xs"
+                class="hh-icon-btn hh-icon-btn--sm"
                 aria-label={`${s.muted ? 'Unmute' : 'Mute'} ${s.label}`}
                 onClick={s.onMute}
               >
@@ -237,9 +531,9 @@ export function SettingsPanel(): JSX.Element {
         ))}
       </div>
 
-      {/* Difficulty, Speed & Cozy Mode */}
+      {/* Difficulty, Speed, HUD Visibility & Trackpad */}
       <div class="hh-setting-group">
-        <div class="hh-section-label">Difficulty &amp; Cozy Mode</div>
+        <div class="hh-section-label">Gameplay &amp; Display</div>
         <div class="hh-sub-label">Simulation Speed</div>
         <div class="hh-segmented">
           {([1, 2, 3] as const).map((spd) => (
@@ -271,46 +565,6 @@ export function SettingsPanel(): JSX.Element {
               }}
             >
               {d.label}
-            </button>
-          ))}
-        </div>
-
-        <label class="hh-toggle-row">
-          <div>
-            <strong>Peaceful Eternal Autumn</strong>
-            <div class="hh-muted-note">Keep Sea-Fog offshore for pure cozy town life &amp; exploration.</div>
-          </div>
-          <input
-            type="checkbox"
-            checked={time.peacefulMode}
-            onChange={(ev) => {
-              callbacks.onUiClick();
-              callbacks.onDispatch({
-                type: 'SET_PEACEFUL_MODE',
-                enabled: (ev.currentTarget as HTMLInputElement).checked,
-              });
-            }}
-          />
-        </label>
-      </div>
-
-      {/* Multi-OLED Display, Trackpad & Accessibility */}
-      <div class="hh-setting-group">
-        <div class="hh-section-label">Multi-OLED Display &amp; Input</div>
-
-        <div class="hh-sub-label">UI Scale (Auto scales to 160% on 4K TV)</div>
-        <div class="hh-segmented">
-          {SCALE_OPTIONS.map((opt) => (
-            <button
-              key={opt.id}
-              type="button"
-              class={prefs.uiScalePref === opt.id ? 'hh-seg-btn is-active' : 'hh-seg-btn'}
-              onClick={() => {
-                callbacks.onUiClick();
-                callbacks.onUpdatePrefs({ uiScalePref: opt.id });
-              }}
-            >
-              {opt.label}
             </button>
           ))}
         </div>
@@ -355,32 +609,19 @@ export function SettingsPanel(): JSX.Element {
             </button>
           ))}
         </div>
-
-        <label class="hh-toggle-row">
-          <div>
-            <strong>Reduced Motion</strong>
-            <div class="hh-muted-note">Uses instant cavern crossfades and gentler camera motion.</div>
-          </div>
-          <input
-            type="checkbox"
-            checked={prefs.reducedMotion}
-            onChange={(ev) => {
-              callbacks.onUiClick();
-              callbacks.onUpdatePrefs({
-                reducedMotion: (ev.currentTarget as HTMLInputElement).checked,
-              });
-            }}
-          />
-        </label>
       </div>
 
-      {/* Portable HH4 Save Export & HH1/2/3/4 Import */}
+      {/* Portable HH5 Save Export & HH1–HH5 Import (Explicit <label> fixes A11Y-7/8!) */}
       <div class="hh-setting-group">
-        <div class="hh-section-label">Portable Island Save Code (HH4 / HH3 / HH2 / HH1)</div>
+        <label class="hh-section-label" for="hh-savecode-input">
+          Portable Island Save Code (HH5 / HH4 / HH3 / HH2 / HH1)
+        </label>
         <textarea
+          id="hh-savecode-input"
           class="hh-savecode-input"
+          aria-label="Portable island save code"
           rows={3}
-          placeholder="HH4.<crc>.<compressed-island> or paste HH1/HH2/HH3/HH4 save code…"
+          placeholder="HH5.<crc>.<compressed-island> or paste HH1–HH5 save code…"
           value={saveCode}
           onInput={(ev) => setSaveCode((ev.currentTarget as HTMLTextAreaElement).value)}
         />
@@ -392,12 +633,12 @@ export function SettingsPanel(): JSX.Element {
               callbacks.onUiClick();
               void callbacks.onExportSaveCode().then((code) => {
                 setSaveCode(code);
-                setSaveStatus('Exported HH4 save code and copied to clipboard.');
+                setSaveStatus('Exported HH5 save code and copied to clipboard.');
               });
             }}
           >
             <Download size={14} />
-            Export HH4
+            Export HH5
           </button>
 
           <button
@@ -410,7 +651,7 @@ export function SettingsPanel(): JSX.Element {
                 setSaveStatus(
                   ok
                     ? 'Island restored successfully!'
-                    : 'Could not parse save code — check that the full HH1/HH2/HH3/HH4 string was copied.',
+                    : 'Could not parse save code — check that the full HH1–HH5 string was copied.',
                 );
               });
             }}

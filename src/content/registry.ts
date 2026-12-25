@@ -10,14 +10,17 @@ import type {
   CavernBiomeId,
   CropId,
   DifficultyPreset,
+  EmergentEventId,
   EnemyId,
   JobId,
+  MoodletId,
   MoonModifier,
   ObstacleKind,
   PetId,
   RecipeId,
   ResourceId,
   ShrineId,
+  TerraformToolId,
   TraitId,
   VillagerArchetypeId,
   WeatherId,
@@ -27,8 +30,10 @@ import type { BiomeDef } from './biomes.ts';
 import type { BuildingDef, CabinTierDef } from './buildings.ts';
 import type { CavernBiomeDef } from './caverns.ts';
 import type { CropDef } from './crops.ts';
+import type { EmergentEventDef } from './emergentEvents.ts';
 import type { EnemyDef } from './enemies.ts';
 import type { JobDef } from './jobs.ts';
+import type { MoodletDef } from './moodlets.ts';
 import type { PetDef } from './pets.ts';
 import type {
   DifficultyDef,
@@ -40,6 +45,7 @@ import type {
 import type { RecipeDef } from './recipes.ts';
 import type { ResourceDef } from './resources.ts';
 import type { ShrineDef } from './shrines.ts';
+import type { TerraformToolDef } from './terraformTools.ts';
 import type { TraitDef, VillagerTemplateDef } from './villagers.ts';
 import type { WeatherDef } from './weathers.ts';
 import type { WildlifeDef } from './wildlife.ts';
@@ -62,7 +68,10 @@ export type ContentTableName =
   | 'shrines'
   | 'weathers'
   | 'cavernBiomes'
-  | 'wildlife';
+  | 'wildlife'
+  | 'moodlets'
+  | 'emergentEvents'
+  | 'terraformTools';
 
 export interface ContentPatch {
   readonly table: ContentTableName;
@@ -169,6 +178,9 @@ export interface ContentRegistries {
   readonly weathers: ContentTable<WeatherId, WeatherDef>;
   readonly cavernBiomes: ContentTable<CavernBiomeId, CavernBiomeDef>;
   readonly wildlife: ContentTable<WildlifeId, WildlifeDef>;
+  readonly moodlets: ContentTable<MoodletId, MoodletDef>;
+  readonly emergentEvents: ContentTable<EmergentEventId, EmergentEventDef>;
+  readonly terraformTools: ContentTable<TerraformToolId, TerraformToolDef>;
   readonly cabinTiers: readonly Readonly<CabinTierDef>[];
   readonly obstacles: Readonly<Record<ObstacleKind, Readonly<ObstacleDef>>>;
   readonly reclamationTiers: readonly Readonly<ReclamationTierDef>[];
@@ -355,6 +367,20 @@ export function runCrossReferenceValidation(reg: ContentRegistries): string[] {
     for (const bId of w.preferredBiomes) {
       if (!reg.biomes.has(bId)) {
         errors.push(`wildlife:${w.id} references missing biome:${bId}`);
+      }
+    }
+  }
+
+  for (const ev of reg.emergentEvents.all()) {
+    if (ev.moodletId !== null && !reg.moodlets.has(ev.moodletId)) {
+      errors.push(`emergentEvent:${ev.id} references missing moodlet:${ev.moodletId}`);
+    }
+  }
+
+  for (const tool of reg.terraformTools.all()) {
+    for (const key of Object.keys(tool.cost)) {
+      if (!reg.resources.has(key)) {
+        errors.push(`terraformTool:${tool.id} cost references missing resource:${key}`);
       }
     }
   }

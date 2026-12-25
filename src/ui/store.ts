@@ -1,49 +1,62 @@
 import { batch, computed, signal, type ReadonlySignal, type Signal } from '@preact/signals';
 import type { ContentRegistries } from '../content/registry.ts';
-import type {
-  BondTier,
-  BuildingCategory,
-  BuildingId,
-  CavernBiomeId,
-  CropId,
-  DifficultyPreset,
-  EntityId,
-  JobId,
-  MapSizePreset,
-  MoonModifier,
-  Phase,
-  RenderQualityPreset,
-  ResourceCost,
-  ResourceId,
-  ResourceWallet,
-  SeedWallet,
-  SimSpeed,
-  StartPreset,
-  TileCoord,
-  WarmthTier,
-  WeatherId,
-  WorldLayer,
+import {
+  DEFAULT_SANDBOX_RULES,
+  type BondTier,
+  type BuildingCategory,
+  type BuildingId,
+  type CavernBiomeId,
+  type CropId,
+  type DifficultyPreset,
+  type EntityId,
+  type GrovePlantKind,
+  type JobId,
+  type MapSizePreset,
+  type MoonModifier,
+  type Phase,
+  type RenderQualityPreset,
+  type ResourceCost,
+  type ResourceId,
+  type ResourceWallet,
+  type SandboxRules,
+  type SeedWallet,
+  type SimSpeed,
+  type StartPreset,
+  type TerraformToolId,
+  type TileCoord,
+  type WarmthTier,
+  type WeatherId,
+  type WildlifeId,
+  type WildlifeOfferingResourceId,
+  type WorldLayer,
 } from '../core/types.ts';
-import type {
-  DrawerKind,
-  InteractionMode,
-  IUiStore,
-  MinimapMode,
-  QualityTier,
-  RenderOverlayState,
-  UiLocalState,
-  UserPrefs,
-  ViewportProfile,
+import {
+  DEFAULT_ACCESSIBILITY_PREFS,
+  type DrawerKind,
+  type GovernorTelemetry,
+  type InteractionMode,
+  type IUiStore,
+  type MinimapMode,
+  type QualityTier,
+  type RenderOverlayState,
+  type SoundCaptionEvent,
+  type UiLocalState,
+  type UserPrefs,
+  type ViewportMetrics,
+  type ViewportProfile,
 } from '../platform/types.ts';
+import { computeViewportProfileFromMetrics } from '../platform/viewport.ts';
 import { createEmptySeeds, createEmptyWallet } from '../sim/state.ts';
 import type {
   ActiveBuffs,
+  ActiveEmergentEvent,
   BuildingEntity,
   DawnSummary,
   NewGameOptions,
   OnboardingState,
   PendingVisitor,
   PetEntity,
+  RumorEntry,
   ShrineEntity,
   UiViewModel,
   VillagerEntity,
@@ -54,6 +67,8 @@ import type { CavePortal } from '../world/types.ts';
 
 export const DEFAULT_SALVAGE_WINDOW_MS = 3200;
 export const HUD_SYNC_INTERVAL_MS = 100; // 10 Hz batched continuous flush
+export const MINIMAP_FIT_MIN_INLINE_PX = 680;
+export const MINIMAP_FIT_MIN_BLOCK_PX = 500;
 
 export interface NewIslandDraftState {
   seed: string;
@@ -61,6 +76,7 @@ export interface NewIslandDraftState {
   difficulty: DifficultyPreset;
   peacefulMode: boolean;
   startPreset: StartPreset;
+  creativeFreeBuild?: boolean;
 }
 
 export interface ToastItem {
@@ -68,6 +84,17 @@ export interface ToastItem {
   readonly text: string;
   readonly severity: 'info' | 'good' | 'warn';
   readonly createdAtMs: number;
+}
+
+export interface SoundCaptionItem extends SoundCaptionEvent {
+  readonly compassDir?: string;
+  readonly expiresAtMs: number;
+}
+
+export interface LiveAnnouncement {
+  readonly id: number;
+  readonly text: string;
+  readonly priority: 'polite' | 'assertive';
 }
 
 export interface CursorChipState {
@@ -79,7 +106,7 @@ export interface CursorChipState {
 
 export interface WorldCalloutItem {
   readonly id: string;
-  readonly kind: 'portal' | 'shrine' | 'speech' | 'onboarding' | 'hint';
+  readonly kind: 'portal' | 'shrine' | 'speech' | 'onboarding' | 'hint' | 'event' | 'rumor';
   readonly label: string;
   readonly sublabel?: string;
   readonly x: number;
@@ -96,6 +123,7 @@ export interface EdgeThreatIndicator {
   readonly id: string;
   readonly kind: 'enemy' | 'boss' | 'wave' | 'portal';
   readonly label: string;
+  readonly count?: number;
   readonly x: number;
   readonly y: number;
   readonly angleRad: number;
@@ -121,6 +149,15 @@ export interface InspectorTileContext {
   readonly wetnessPct: number;
   readonly temperatureC: number;
   readonly miasmaPct: number;
+  readonly chemistry?: {
+    readonly heatPct: number;
+    readonly ashPct: number;
+    readonly fertilityPct: number;
+    readonly aromaPct: number;
+    readonly icePct: number;
+    readonly fireIntensity: number;
+    readonly isFrozenIce: boolean;
+  };
   readonly crop?: {
     readonly id: EntityId;
     readonly cropId: CropId;
@@ -131,6 +168,7 @@ export interface InspectorTileContext {
     readonly streamFed: boolean;
     readonly selfHydrating: boolean;
     readonly frostChilled: boolean;
+    readonly ashEnriched?: boolean;
     readonly ready: boolean;
     readonly perennialCooldown: number;
   };
@@ -179,6 +217,11 @@ export interface TownStatusSlice {
   readonly popCap: number;
   readonly activeBoss: UiViewModel['activeBoss'];
   readonly waveForecast: WaveForecast | null;
+}
+
+export interface ChemistryStatsSlice {
+  readonly activeFireCount: number;
+  readonly frozenTileCount: number;
 }
 
 export interface WorldMetaSlice {
@@ -364,10 +407,7 @@ export function formatWindCompass(angleRad: number): string {
   return dirs[idx];
 }
 
-export function formatPetBehaviorCopy(
-  pet: PetEntity,
-  weatherId: WeatherId,
-): string {
+export function formatPetBehaviorCopy(pet: PetEntity, weatherId: WeatherId): string {
   if (weatherId === 'thunderstorm' && pet.petId === 'bramble_cat' && pet.behaviorState === 'nap') {
     return 'Curled warm beside the hearth fire';
   }
@@ -396,6 +436,10 @@ export function formatPetBehaviorCopy(
 }
 
 export function formatVillagerActivityCopy(v: VillagerEntity): string {
+  if (v.actionLabel && v.actionLabel.trim().length > 0) {
+    return v.actionLabel;
+  }
+  if (v.carryingWaterBucket) return 'Carrying water bucket to brushfire';
   if (v.shelteredInCave) return 'Sheltering inside Cavern';
   if (v.layer === 1 && v.taskKind === 'work') return 'Working in Subterranean Caverns';
   if (v.wearingCloak && v.taskKind === 'shelter') return 'Taking shelter from the storm';
@@ -425,6 +469,37 @@ function sameTile(a: TileCoord | null, b: TileCoord | null): boolean {
   if (a === b) return true;
   if (!a || !b) return false;
   return a.tx === b.tx && a.ty === b.ty;
+}
+
+export function isViewportMetrics(
+  input: ViewportMetrics | ViewportProfile,
+): input is ViewportMetrics {
+  return 'inlineSize' in input && 'blockSize' in input && 'foldPosture' in input;
+}
+
+export function extractViewportMetrics(
+  input: ViewportMetrics | ViewportProfile,
+): ViewportMetrics {
+  if (isViewportMetrics(input)) return input;
+  if (input.metrics) return input.metrics;
+  const inlineSize = Math.max(1, input.cssWidth);
+  const blockSize = Math.max(1, input.cssHeight);
+  return {
+    inlineSize,
+    blockSize,
+    aspectRatio: inlineSize / blockSize,
+    rawDpr: input.dpr,
+    safeArea: input.safeArea,
+    segments: [{ left: 0, top: 0, width: inlineSize, height: blockSize }],
+    foldPosture: 'flat',
+    hingeRect: null,
+    pointerCoarse: input.isCoarsePointer,
+    anyPointerCoarse: input.isCoarsePointer || input.isTouchActive,
+    canHover: !input.isCoarsePointer,
+    activeInput: input.isTouchActive ? 'touch' : 'mouse',
+    prefersReducedMotion: false,
+    prefersHighContrast: false,
+  };
 }
 
 const DEFAULT_WEATHER_STATE: WeatherState = Object.freeze({
@@ -461,6 +536,16 @@ const DEFAULT_JOB_COUNTS: Readonly<Record<JobId, number>> = Object.freeze({
   baker_innkeeper: 0,
 });
 
+const DEFAULT_WILDLIFE_TRUST: Readonly<Record<WildlifeId, number>> = Object.freeze({
+  autumn_deer: 0,
+  island_crow: 0,
+  twilight_owl: 0,
+  shore_crab: 0,
+  stream_fish: 0,
+  cavern_bat: 0,
+  wild_fox: 0,
+});
+
 const DEFAULT_BUFFS: Readonly<ActiveBuffs> = Object.freeze({
   ciderDaysLeft: 0,
   incenseNightsLeft: 0,
@@ -485,24 +570,28 @@ const DEFAULT_ONBOARDING: Readonly<OnboardingState> = Object.freeze({
   },
 });
 
-const DEFAULT_VIEWPORT: ViewportProfile = Object.freeze({
-  cssWidth: 1440,
-  cssHeight: 900,
-  dpr: 1,
-  effectiveDpr: 1,
-  canvasWidth: 1440,
-  canvasHeight: 900,
-  layoutTier: 'desktop-standard',
-  isCompact: false,
-  isCompactLandscape: false,
-  uiScale: 1,
-  hudSafeWidth: 1440,
+const DEFAULT_METRICS: ViewportMetrics = Object.freeze({
+  inlineSize: 1440,
+  blockSize: 900,
+  aspectRatio: 1440 / 900,
+  rawDpr: 1,
   safeArea: { top: 0, right: 0, bottom: 0, left: 0 },
-  isCoarsePointer: false,
-  isTouchActive: false,
+  segments: [{ left: 0, top: 0, width: 1440, height: 900 }],
+  foldPosture: 'flat',
+  hingeRect: null,
+  pointerCoarse: false,
+  anyPointerCoarse: false,
+  canHover: true,
+  activeInput: 'mouse',
+  prefersReducedMotion: false,
+  prefersHighContrast: false,
 });
 
+const DEFAULT_VIEWPORT: ViewportProfile = computeViewportProfileFromMetrics(DEFAULT_METRICS);
+
 const DEFAULT_PREFS: UserPrefs = {
+  performanceMode: 'auto',
+  a11y: { ...DEFAULT_ACCESSIBILITY_PREFS },
   qualityTier: 'desktop-rich',
   renderQuality: 'high',
   uiScalePref: 'auto',
@@ -523,15 +612,16 @@ export type UiStoreListener = (state: Readonly<UiLocalState>) => void;
 export type UiStoreRevisionListener = (state: Readonly<UiLocalState>, revision: number) => void;
 
 /**
- * Granular Preact Signals UI Store (`UiSignalStore` / `UiStore`).
+ * Granular Rev 5.0 Preact Signals UI Store (`UiSignalStore` / `UiStore`).
  *
- * Key Rev 4.0 performance guarantees:
- * - `hoveredTileSignal` and `cursorChipSignal` are strictly isolated from structural
- *   HUD signals so pointer movement NEVER re-renders TopBar, DockBar, ResourceBar, or Drawers.
- * - `syncFromViewModel()` updates fine-grained simulation atoms inside a single 10 Hz `batch()`
- *   (or immediately on discrete SimEvent flushes) with structural equality guards.
- * - `minimapVisibleSignal` automatically hides the Minimap whenever ANY right-hand drawer opens
- *   (0 px Drawer <-> Minimap overlap).
+ * Architectural guarantees:
+ * - Zero hardcoded device tiers: driven by continuous `ViewportMetrics` (`viewportMetricsSignal`).
+ * - Non-destructive Minimap state (`MORPH-5`): separates `userMinimapPrefSignal` from
+ *   `minimapFitsViewportSignal` so morphing Desktop -> Mobile -> Desktop restores Minimap cleanly.
+ * - Strict mutual exclusion (`MORPH-2`): opening any Drawer dismisses Pantry/Barometer/Locked tips.
+ * - Isolated hot pointer signals (`hoveredTileSignal`, `cursorChipSignal`) never re-render HUD bars.
+ * - Native Rev 5.0 signals for Terraforming, Offerings, Sandbox Rules, Emergent Events, Chemistry,
+ *   Wildlife Trust, Rumors, Visual Sound Captions, Governor Telemetry, Live Announcements & PWA updates.
  */
 export class UiSignalStore implements IUiStore {
   // ── Strictly Isolated Hot Pointer & 3D Overlay Signals ──────────────────
@@ -546,6 +636,12 @@ export class UiSignalStore implements IUiStore {
   readonly buildCategorySignal: Signal<BuildingCategory>;
   readonly selectedBuildIdSignal: Signal<BuildingId | null>;
   readonly selectedSeedIdSignal: Signal<CropId>;
+  readonly selectedTerraformToolSignal: Signal<TerraformToolId | null>;
+  readonly selectedGroveKindSignal: Signal<GrovePlantKind>;
+  readonly selectedOfferingResourceSignal: Signal<WildlifeOfferingResourceId>;
+  readonly douseToolActiveSignal: Signal<boolean>;
+  readonly reticleTileSignal: Signal<TileCoord | null>;
+  readonly reticleActiveSignal: Signal<boolean>;
   readonly activeDrawerSignal: Signal<DrawerKind>;
   readonly townSubTabSignal: Signal<UiLocalState['townSubTab']>;
   readonly cabinSubTabSignal: Signal<UiLocalState['cabinSubTab']>;
@@ -553,7 +649,10 @@ export class UiSignalStore implements IUiStore {
   readonly selectedEntityIdSignal: Signal<EntityId | null>;
   readonly selectedEntityKindSignal: Signal<UiLocalState['selectedEntityKind']>;
   readonly minimapModeSignal: Signal<MinimapMode>;
+  readonly userMinimapPrefSignal: Signal<boolean>;
+  /** Alias for `userMinimapPrefSignal` (preserves user preference across narrow morphs). */
   readonly minimapOpenSignal: Signal<boolean>;
+  readonly minimapNarrowOverrideSignal: Signal<boolean>;
   readonly wavePreviewPinnedSignal: Signal<boolean>;
   readonly showTitleSignal: Signal<boolean>;
   readonly newIslandModalOpenSignal: Signal<boolean>;
@@ -562,6 +661,13 @@ export class UiSignalStore implements IUiStore {
   readonly lockedInspectTipSignal: Signal<LockedInspectTip | null>;
   readonly newIslandDraftSignal: Signal<NewIslandDraftState>;
   readonly toastsSignal: Signal<readonly ToastItem[]>;
+  readonly soundCaptionsSignal: Signal<readonly SoundCaptionItem[]>;
+  readonly captionHistorySignal: Signal<readonly SoundCaptionItem[]>;
+  readonly liveAnnouncementSignal: Signal<LiveAnnouncement | null>;
+  readonly governorTelemetrySignal: Signal<GovernorTelemetry | null>;
+  readonly pwaUpdateReadySignal: Signal<boolean>;
+  readonly dockHeightSignal: Signal<number>;
+  readonly viewportMetricsSignal: Signal<ViewportMetrics>;
   readonly viewportSignal: Signal<ViewportProfile>;
   readonly prefsSignal: Signal<UserPrefs>;
   readonly hasSavedGameSignal: Signal<boolean>;
@@ -573,6 +679,7 @@ export class UiSignalStore implements IUiStore {
   readonly inspectorContextSignal: Signal<InspectorTileContext | null>;
 
   // ── Computed Coordination Signals ───────────────────────────────────────
+  readonly minimapFitsViewportSignal: ReadonlySignal<boolean>;
   readonly minimapVisibleSignal: ReadonlySignal<boolean>;
   readonly isPhotoActiveSignal: ReadonlySignal<boolean>;
   readonly weatherTintSignal: ReadonlySignal<string>;
@@ -584,6 +691,11 @@ export class UiSignalStore implements IUiStore {
   readonly layerWorldSignal: Signal<LayerWorldSlice>;
   readonly cabinVitalsSignal: Signal<CabinVitalsSlice>;
   readonly townStatusSignal: Signal<TownStatusSlice>;
+  readonly sandboxRulesSignal: Signal<Readonly<SandboxRules>>;
+  readonly activeEventSignal: Signal<ActiveEmergentEvent | null>;
+  readonly chemistryStatsSignal: Signal<ChemistryStatsSlice>;
+  readonly wildlifeTrustSignal: Signal<Readonly<Record<WildlifeId, number>>>;
+  readonly discoveredRumorsSignal: Signal<readonly RumorEntry[]>;
   readonly walletSignal: Signal<Readonly<ResourceWallet>>;
   readonly seedsSignal: Signal<Readonly<SeedWallet>>;
   readonly villagersSignal: Signal<readonly VillagerEntity[]>;
@@ -601,30 +713,47 @@ export class UiSignalStore implements IUiStore {
   private lastFlushMs = 0;
   private lastFlushedVmRev = -1;
   private nextToastId = 1;
+  private nextAnnouncementId = 1;
   private lastSurfaceMinimapMode: MinimapMode;
   private readonly toastTimers = new Map<number, ReturnType<typeof setTimeout>>();
+  private readonly captionTimers = new Map<number, ReturnType<typeof setTimeout>>();
+  private readonly lastCaptionByKey = new Map<string, number>();
   private readonly listeners = new Set<UiStoreListener>();
   private readonly revisionListeners = new Set<UiStoreRevisionListener>();
+  private pwaUpdateHandler: (() => Promise<void>) | null = null;
+  private minimapPrefSyncHandler: ((open: boolean) => void) | null = null;
 
-  // Cached object snapshot for zero-churn getState() reads
   private cachedState: UiLocalState;
 
   constructor(initial?: Partial<UiLocalState>, initialDraft?: Partial<NewIslandDraftState>) {
+    const initialUserMinimapPref =
+      initial?.userMinimapPref !== undefined
+        ? initial.userMinimapPref
+        : initial?.minimapOpen !== undefined
+          ? initial.minimapOpen
+          : true;
+
     const init: UiLocalState = {
       mode: 'tend',
       activeLayer: 0,
       buildCategory: 'homes',
       selectedBuildId: null,
       selectedSeedId: 'cinder_pumpkin',
+      selectedTerraformTool: null,
+      selectedGroveKind: 'autumn_maple',
+      selectedOfferingResource: 'cinder_pumpkin',
       activeDrawer: 'none',
       townSubTab: 'roster',
       cabinSubTab: 'hearth',
       hoveredTile: null,
       selectedTile: null,
+      reticleTile: null,
+      reticleActive: false,
       selectedEntityId: null,
       selectedEntityKind: null,
       minimapMode: 'biomes',
-      minimapOpen: true,
+      minimapOpen: initialUserMinimapPref,
+      userMinimapPref: initialUserMinimapPref,
       wavePreviewPinned: false,
       showTitle: true,
       newIslandModalOpen: false,
@@ -647,6 +776,18 @@ export class UiSignalStore implements IUiStore {
     this.buildCategorySignal = signal<BuildingCategory>(init.buildCategory);
     this.selectedBuildIdSignal = signal<BuildingId | null>(init.selectedBuildId);
     this.selectedSeedIdSignal = signal<CropId>(init.selectedSeedId);
+    this.selectedTerraformToolSignal = signal<TerraformToolId | null>(
+      init.selectedTerraformTool ?? null,
+    );
+    this.selectedGroveKindSignal = signal<GrovePlantKind>(
+      init.selectedGroveKind ?? 'autumn_maple',
+    );
+    this.selectedOfferingResourceSignal = signal<WildlifeOfferingResourceId>(
+      init.selectedOfferingResource ?? 'cinder_pumpkin',
+    );
+    this.douseToolActiveSignal = signal<boolean>(false);
+    this.reticleTileSignal = signal<TileCoord | null>(init.reticleTile ?? null);
+    this.reticleActiveSignal = signal<boolean>(Boolean(init.reticleActive));
     this.activeDrawerSignal = signal<DrawerKind>(init.activeDrawer);
     this.townSubTabSignal = signal<UiLocalState['townSubTab']>(init.townSubTab);
     this.cabinSubTabSignal = signal<UiLocalState['cabinSubTab']>(init.cabinSubTab);
@@ -656,7 +797,9 @@ export class UiSignalStore implements IUiStore {
       init.selectedEntityKind,
     );
     this.minimapModeSignal = signal<MinimapMode>(init.minimapMode);
-    this.minimapOpenSignal = signal<boolean>(init.minimapOpen);
+    this.userMinimapPrefSignal = signal<boolean>(initialUserMinimapPref);
+    this.minimapOpenSignal = this.userMinimapPrefSignal;
+    this.minimapNarrowOverrideSignal = signal<boolean>(false);
     this.wavePreviewPinnedSignal = signal<boolean>(init.wavePreviewPinned);
     this.showTitleSignal = signal<boolean>(init.showTitle);
     this.newIslandModalOpenSignal = signal<boolean>(init.newIslandModalOpen);
@@ -673,13 +816,22 @@ export class UiSignalStore implements IUiStore {
       difficulty: 'standard_hearth',
       peacefulMode: false,
       startPreset: 'lone_cabin',
+      creativeFreeBuild: false,
       ...initialDraft,
     });
 
     this.toastsSignal = signal<readonly ToastItem[]>([]);
+    this.soundCaptionsSignal = signal<readonly SoundCaptionItem[]>([]);
+    this.captionHistorySignal = signal<readonly SoundCaptionItem[]>([]);
+    this.liveAnnouncementSignal = signal<LiveAnnouncement | null>(null);
+    this.governorTelemetrySignal = signal<GovernorTelemetry | null>(null);
+    this.pwaUpdateReadySignal = signal<boolean>(false);
+    this.dockHeightSignal = signal<number>(112);
+    this.viewportMetricsSignal = signal<ViewportMetrics>(DEFAULT_METRICS);
     this.viewportSignal = signal<ViewportProfile>(DEFAULT_VIEWPORT);
     this.prefsSignal = signal<UserPrefs>({
       ...DEFAULT_PREFS,
+      a11y: { ...DEFAULT_PREFS.a11y },
       audio: { ...DEFAULT_PREFS.audio },
     });
     this.hasSavedGameSignal = signal<boolean>(false);
@@ -734,6 +886,16 @@ export class UiSignalStore implements IUiStore {
       activeBoss: null,
       waveForecast: null,
     });
+    this.sandboxRulesSignal = signal<Readonly<SandboxRules>>({ ...DEFAULT_SANDBOX_RULES });
+    this.activeEventSignal = signal<ActiveEmergentEvent | null>(null);
+    this.chemistryStatsSignal = signal<ChemistryStatsSlice>({
+      activeFireCount: 0,
+      frozenTileCount: 0,
+    });
+    this.wildlifeTrustSignal = signal<Readonly<Record<WildlifeId, number>>>({
+      ...DEFAULT_WILDLIFE_TRUST,
+    });
+    this.discoveredRumorsSignal = signal<readonly RumorEntry[]>([]);
     this.walletSignal = signal<Readonly<ResourceWallet>>(createEmptyWallet());
     this.seedsSignal = signal<Readonly<SeedWallet>>(createEmptySeeds());
     this.villagersSignal = signal<readonly VillagerEntity[]>([]);
@@ -750,21 +912,61 @@ export class UiSignalStore implements IUiStore {
       mapSize: 80,
     });
 
-    // Computed: auto-hide Minimap whenever ANY drawer opens (0 px overlap!)
+    // Computed: non-destructive Minimap fit & visibility (MORPH-5!)
     this.isPhotoActiveSignal = computed(
       () => this.photoModeSignal.value || this.prefsSignal.value.hudOpacity === 'photo',
     );
-    this.minimapVisibleSignal = computed(
-      () =>
-        this.minimapOpenSignal.value &&
-        this.activeDrawerSignal.value === 'none' &&
-        !this.showTitleSignal.value &&
-        !this.newIslandModalOpenSignal.value &&
-        !this.isPhotoActiveSignal.value,
-    );
+    this.minimapFitsViewportSignal = computed(() => {
+      const m = this.viewportMetricsSignal.value;
+      return m.inlineSize >= MINIMAP_FIT_MIN_INLINE_PX && m.blockSize >= MINIMAP_FIT_MIN_BLOCK_PX;
+    });
+    this.minimapVisibleSignal = computed(() => {
+      if (
+        this.activeDrawerSignal.value !== 'none' ||
+        this.showTitleSignal.value ||
+        this.newIslandModalOpenSignal.value ||
+        this.isPhotoActiveSignal.value
+      ) {
+        return false;
+      }
+      if (this.minimapFitsViewportSignal.value) {
+        return this.userMinimapPrefSignal.value;
+      }
+      return this.minimapNarrowOverrideSignal.value;
+    });
     this.weatherTintSignal = computed(() =>
       getWeatherHudTint(this.weatherSignal.value.current, this.activeLayerSignal.value),
     );
+  }
+
+  setPwaUpdateHandler(handler: (() => Promise<void>) | null): void {
+    this.pwaUpdateHandler = handler;
+  }
+
+  setPwaUpdateReady(ready: boolean): void {
+    this.pwaUpdateReadySignal.value = ready;
+  }
+
+  async applyPwaUpdate(): Promise<void> {
+    if (this.pwaUpdateHandler) {
+      await this.pwaUpdateHandler();
+    }
+    this.pwaUpdateReadySignal.value = false;
+  }
+
+  setMinimapPrefSyncHandler(handler: ((open: boolean) => void) | null): void {
+    this.minimapPrefSyncHandler = handler;
+  }
+
+  setDockHeight(heightPx: number): void {
+    const rounded = Math.max(48, Math.round(heightPx));
+    if (this.dockHeightSignal.peek() !== rounded) {
+      this.dockHeightSignal.value = rounded;
+    }
+  }
+
+  setGovernorTelemetry(telemetry: GovernorTelemetry | null): void {
+    this.governorTelemetrySignal.value = telemetry;
   }
 
   getRevision(): number {
@@ -781,12 +983,17 @@ export class UiSignalStore implements IUiStore {
 
   toNewGameOptions(): NewGameOptions {
     const draft = this.newIslandDraftSignal.peek();
+    const sandboxPatch: Partial<SandboxRules> = {
+      creativeFreeBuild: Boolean(draft.creativeFreeBuild),
+      frontierMode: draft.peacefulMode ? 'cozy_peaceful' : 'mist_frontier',
+    };
     return {
       seed: sanitizeSeedInput(draft.seed),
       mapSize: draft.mapSize,
       difficulty: draft.difficulty,
       peacefulMode: draft.peacefulMode,
       startPreset: draft.startPreset,
+      sandboxRules: sandboxPatch,
     };
   }
 
@@ -798,7 +1005,8 @@ export class UiSignalStore implements IUiStore {
       next.mapSize === cur.mapSize &&
       next.difficulty === cur.difficulty &&
       next.peacefulMode === cur.peacefulMode &&
-      next.startPreset === cur.startPreset
+      next.startPreset === cur.startPreset &&
+      next.creativeFreeBuild === cur.creativeFreeBuild
     ) {
       return;
     }
@@ -820,18 +1028,27 @@ export class UiSignalStore implements IUiStore {
     renderQuality?: RenderQualityPreset,
   ): RenderOverlayState {
     const prefs = this.prefsSignal.peek();
+    const a11y = prefs.a11y ?? DEFAULT_ACCESSIBILITY_PREFS;
     return {
       mode: this.modeSignal.peek(),
       activeLayer: this.activeLayerSignal.peek(),
       selectedBuildId: this.selectedBuildIdSignal.peek(),
       selectedSeedId: this.selectedSeedIdSignal.peek(),
+      selectedTerraformTool: this.selectedTerraformToolSignal.peek(),
+      selectedGroveKind: this.selectedGroveKindSignal.peek(),
       hoveredTile: this.hoveredTileSignal.peek(),
       selectedTile: this.selectedTileSignal.peek(),
+      reticleTile: this.reticleActiveSignal.peek() ? this.reticleTileSignal.peek() : null,
       selectedEntityId: this.selectedEntityIdSignal.peek(),
       showWaveForecast: this.wavePreviewPinnedSignal.peek(),
       qualityTier,
       renderQuality: renderQuality ?? prefs.renderQuality,
-      reducedMotion,
+      performanceMode: prefs.performanceMode,
+      reducedMotion: reducedMotion || a11y.reducedMotion,
+      screenShake: a11y.screenShake,
+      reduceFlashes: a11y.reduceFlashes,
+      colorVisionMode: a11y.colorVisionMode,
+      highContrast: a11y.highContrast,
     };
   }
 
@@ -839,11 +1056,14 @@ export class UiSignalStore implements IUiStore {
     const curMode = this.modeSignal.peek();
     const curBuild = this.selectedBuildIdSignal.peek();
     const nextBuildId = mode === 'build' ? curBuild : null;
+    const clearTerraform = mode !== 'terraform';
     const clearSalvage = mode !== curMode;
     const curSalv = this.salvageConfirmSignal.peek();
     if (
       curMode === mode &&
       curBuild === nextBuildId &&
+      (!clearTerraform ||
+        (this.selectedTerraformToolSignal.peek() === null && !this.douseToolActiveSignal.peek())) &&
       (!clearSalvage || curSalv.entityId === null)
     ) {
       return;
@@ -851,10 +1071,68 @@ export class UiSignalStore implements IUiStore {
     batch(() => {
       this.modeSignal.value = mode;
       this.selectedBuildIdSignal.value = nextBuildId;
+      if (clearTerraform) {
+        this.selectedTerraformToolSignal.value = null;
+        this.douseToolActiveSignal.value = false;
+      }
       this.lockedInspectTipSignal.value = null;
       if (clearSalvage && curSalv.entityId !== null) {
         this.salvageConfirmSignal.value = { entityId: null, untilMs: 0 };
       }
+    });
+    this.syncCachedAndEmit();
+  }
+
+  selectTerraformTool(tool: TerraformToolId | null): void {
+    batch(() => {
+      this.selectedTerraformToolSignal.value = tool;
+      this.douseToolActiveSignal.value = false;
+      if (tool !== null) {
+        this.modeSignal.value = 'terraform';
+        this.selectedBuildIdSignal.value = null;
+      }
+      this.lockedInspectTipSignal.value = null;
+    });
+    this.syncCachedAndEmit();
+  }
+
+  selectGroveKind(kind: GrovePlantKind): void {
+    if (this.selectedGroveKindSignal.peek() === kind) return;
+    this.selectedGroveKindSignal.value = kind;
+    this.syncCachedAndEmit();
+  }
+
+  selectOfferingResource(resourceId: WildlifeOfferingResourceId): void {
+    batch(() => {
+      this.selectedOfferingResourceSignal.value = resourceId;
+      this.modeSignal.value = 'offering';
+      this.selectedBuildIdSignal.value = null;
+      this.selectedTerraformToolSignal.value = null;
+      this.douseToolActiveSignal.value = false;
+    });
+    this.syncCachedAndEmit();
+  }
+
+  setDouseToolActive(active: boolean): void {
+    batch(() => {
+      this.douseToolActiveSignal.value = active;
+      if (active) {
+        this.modeSignal.value = 'terraform';
+        this.selectedTerraformToolSignal.value = null;
+        this.selectedBuildIdSignal.value = null;
+      }
+    });
+    this.syncCachedAndEmit();
+  }
+
+  setReticleTile(tile: TileCoord | null, active?: boolean): void {
+    const nextActive = active !== undefined ? active : tile !== null;
+    const curTile = this.reticleTileSignal.peek();
+    const curActive = this.reticleActiveSignal.peek();
+    if (sameTile(curTile, tile) && curActive === nextActive) return;
+    batch(() => {
+      this.reticleTileSignal.value = tile ? { tx: tile.tx, ty: tile.ty } : null;
+      this.reticleActiveSignal.value = nextActive;
     });
     this.syncCachedAndEmit();
   }
@@ -865,7 +1143,6 @@ export class UiSignalStore implements IUiStore {
       this.activeLayerSignal.value = layer;
       this.applyLayerMinimapMode(layer);
       this.lockedInspectTipSignal.value = null;
-      // If a build was selected that isn't valid on the new layer, clear it softly
       if (this.modeSignal.peek() === 'build') {
         this.selectedBuildIdSignal.value = null;
       }
@@ -902,6 +1179,10 @@ export class UiSignalStore implements IUiStore {
     batch(() => {
       this.modeSignal.value = nextMode;
       this.selectedBuildIdSignal.value = defId;
+      if (defId !== null) {
+        this.selectedTerraformToolSignal.value = null;
+        this.douseToolActiveSignal.value = false;
+      }
       this.lockedInspectTipSignal.value = null;
     });
     this.syncCachedAndEmit();
@@ -927,8 +1208,7 @@ export class UiSignalStore implements IUiStore {
 
   /**
    * STRICTLY ISOLATED hot hover setter: updates ONLY `hoveredTileSignal` and cachedState.hoveredTile.
-   * Deliberately does NOT bump `revision` or notify structural HUD subscribers so pointer movement
-   * triggers ZERO re-renders in TopBar, DockBar, ResourceBar, or Drawers!
+   * Never bumps revision or notifies structural HUD subscribers.
    */
   setHoveredTile(tile: TileCoord | null): void {
     const cur = this.hoveredTileSignal.peek();
@@ -992,6 +1272,9 @@ export class UiSignalStore implements IUiStore {
     this.syncCachedAndEmit();
   }
 
+  /**
+   * Opens a drawer while strictly closing Barometer, Pantry, and Locked Tooltips (`MORPH-2` mutual exclusion!).
+   */
   openDrawer(drawer: DrawerKind): void {
     const curDrawer = this.activeDrawerSignal.peek();
     const curPhoto = this.photoModeSignal.peek();
@@ -1000,10 +1283,15 @@ export class UiSignalStore implements IUiStore {
     const nextModal = drawer !== 'none' ? false : curModal;
     const clearSalvage = drawer !== 'inspector';
     const curSalv = this.salvageConfirmSignal.peek();
+    const hadPopover =
+      this.pantryOpenSignal.peek() ||
+      this.barometerOpenSignal.peek() ||
+      this.lockedInspectTipSignal.peek() !== null;
     if (
       curDrawer === drawer &&
       curPhoto === nextPhoto &&
       curModal === nextModal &&
+      !hadPopover &&
       (!clearSalvage || curSalv.entityId === null)
     ) {
       return;
@@ -1058,14 +1346,36 @@ export class UiSignalStore implements IUiStore {
     this.syncCachedAndEmit();
   }
 
+  /**
+   * Explicit user Minimap toggle (persists `userMinimapPref` when viewport fits;
+   * uses non-destructive `minimapNarrowOverride` when narrow so widening NEVER loses preference!).
+   */
   toggleMinimap(open?: boolean): void {
-    const cur = this.minimapOpenSignal.peek();
-    const next = open === undefined ? !cur : open;
-    if (cur === next) return;
+    const fits = this.minimapFitsViewportSignal.peek();
+    if (fits) {
+      const cur = this.userMinimapPrefSignal.peek();
+      const next = open === undefined ? !cur : open;
+      if (cur === next && this.activeDrawerSignal.peek() === 'none') return;
+      batch(() => {
+        this.userMinimapPrefSignal.value = next;
+        this.minimapNarrowOverrideSignal.value = false;
+        if (next && this.activeDrawerSignal.peek() !== 'none') {
+          this.activeDrawerSignal.value = 'none';
+        }
+      });
+      this.minimapPrefSyncHandler?.(next);
+      this.syncCachedAndEmit();
+      return;
+    }
+
+    const curNarrow = this.minimapNarrowOverrideSignal.peek();
+    const nextNarrow = open === undefined ? !curNarrow : open;
+    if (curNarrow === nextNarrow && (!nextNarrow || this.activeDrawerSignal.peek() === 'none')) {
+      return;
+    }
     batch(() => {
-      this.minimapOpenSignal.value = next;
-      // Opening minimap cleanly closes an open drawer so they never overlap
-      if (next && this.activeDrawerSignal.peek() !== 'none') {
+      this.minimapNarrowOverrideSignal.value = nextNarrow;
+      if (nextNarrow && this.activeDrawerSignal.peek() !== 'none') {
         this.activeDrawerSignal.value = 'none';
       }
     });
@@ -1138,20 +1448,36 @@ export class UiSignalStore implements IUiStore {
     this.syncCachedAndEmit();
   }
 
+  /** Mutual exclusion with Barometer, Locked Tips, and open Drawers (`MORPH-2`)! */
   setPantryOpen(open: boolean): void {
     if (this.pantryOpenSignal.peek() === open) return;
     batch(() => {
       this.pantryOpenSignal.value = open;
-      if (open) this.barometerOpenSignal.value = false;
+      if (open) {
+        this.barometerOpenSignal.value = false;
+        this.lockedInspectTipSignal.value = null;
+        if (this.activeDrawerSignal.peek() !== 'none') {
+          this.activeDrawerSignal.value = 'none';
+        }
+      }
     });
+    if (open) this.syncCachedAndEmit();
   }
 
+  /** Mutual exclusion with Pantry, Locked Tips, and open Drawers (`MORPH-2`)! */
   setBarometerOpen(open: boolean): void {
     if (this.barometerOpenSignal.peek() === open) return;
     batch(() => {
       this.barometerOpenSignal.value = open;
-      if (open) this.pantryOpenSignal.value = false;
+      if (open) {
+        this.pantryOpenSignal.value = false;
+        this.lockedInspectTipSignal.value = null;
+        if (this.activeDrawerSignal.peek() !== 'none') {
+          this.activeDrawerSignal.value = 'none';
+        }
+      }
     });
+    if (open) this.syncCachedAndEmit();
   }
 
   setFollowingEntity(target: { entityId: EntityId; kind: 'villager' | 'pet' } | null): void {
@@ -1161,19 +1487,105 @@ export class UiSignalStore implements IUiStore {
     this.followingEntitySignal.value = target;
   }
 
-  setViewportAndPrefs(profile: ViewportProfile, prefs: UserPrefs): void {
+  setViewportAndPrefs(
+    viewportInput: ViewportMetrics | ViewportProfile,
+    prefs: UserPrefs,
+  ): void {
+    const metrics = extractViewportMetrics(viewportInput);
+    const normalizedPrefs: UserPrefs = {
+      ...prefs,
+      a11y: { ...DEFAULT_ACCESSIBILITY_PREFS, ...(prefs.a11y ?? {}) },
+      audio: { ...prefs.audio },
+    };
+    const profile = isViewportMetrics(viewportInput)
+      ? computeViewportProfileFromMetrics(metrics, {
+          uiScalePct: normalizedPrefs.a11y.uiScalePct,
+          uiScalePref: normalizedPrefs.uiScalePref,
+        })
+      : {
+          ...viewportInput,
+          uiScale: normalizedPrefs.a11y.uiScalePct / 100,
+          metrics,
+        };
+
+    const wasFitting = this.minimapFitsViewportSignal.peek();
+    const nowFits =
+      metrics.inlineSize >= MINIMAP_FIT_MIN_INLINE_PX &&
+      metrics.blockSize >= MINIMAP_FIT_MIN_BLOCK_PX;
+
     batch(() => {
+      this.viewportMetricsSignal.value = metrics;
       this.viewportSignal.value = profile;
-      this.prefsSignal.value = {
-        ...prefs,
-        audio: { ...prefs.audio },
-      };
+      this.prefsSignal.value = normalizedPrefs;
+      // Clear transient narrow override when entering/leaving narrow mode; NEVER touch userMinimapPref!
+      if (wasFitting !== nowFits) {
+        this.minimapNarrowOverrideSignal.value = false;
+      }
     });
   }
 
   setGamepadNavActive(active: boolean): void {
     if (this.gamepadNavActiveSignal.peek() === active) return;
     this.gamepadNavActiveSignal.value = active;
+  }
+
+  announce(text: string, priority: 'polite' | 'assertive' = 'polite'): void {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    this.liveAnnouncementSignal.value = {
+      id: this.nextAnnouncementId++,
+      text: trimmed,
+      priority,
+    };
+  }
+
+  /**
+   * Pushes a Visual Sound Caption event (works even when audio is muted!).
+   * Rate-limited per cue key and automatically expires after 3.4s (4.8s urgent).
+   */
+  pushSoundCaption(ev: SoundCaptionEvent, compassDir?: string): void {
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const key = `${ev.category}:${ev.text}:${ev.bearing}`;
+    const lastAt = this.lastCaptionByKey.get(key) ?? -Infinity;
+    if (ev.importance !== 'urgent' && nowMs - lastAt < 2400) {
+      return;
+    }
+    this.lastCaptionByKey.set(key, nowMs);
+
+    const ttlMs = ev.importance === 'urgent' ? 4800 : 3400;
+    const item: SoundCaptionItem = {
+      ...ev,
+      compassDir,
+      expiresAtMs: nowMs + ttlMs,
+    };
+
+    const existing = this.soundCaptionsSignal.peek();
+    const trimmed = existing.length >= 3 ? existing.slice(existing.length - 2) : existing;
+    for (const old of existing) {
+      if (!trimmed.includes(old)) {
+        const t = this.captionTimers.get(old.id);
+        if (t !== undefined) {
+          clearTimeout(t);
+          this.captionTimers.delete(old.id);
+        }
+      }
+    }
+
+    const hist = this.captionHistorySignal.peek();
+    batch(() => {
+      this.soundCaptionsSignal.value = [...trimmed, item];
+      this.captionHistorySignal.value = [...hist.slice(-19), item];
+    });
+
+    const timer = setTimeout(() => {
+      this.captionTimers.delete(ev.id);
+      const cur = this.soundCaptionsSignal.peek();
+      const next = cur.filter((c) => c.id !== ev.id);
+      if (next.length !== cur.length) {
+        this.soundCaptionsSignal.value = next;
+      }
+    }, ttlMs);
+    this.captionTimers.set(ev.id, timer);
   }
 
   /**
@@ -1190,7 +1602,6 @@ export class UiSignalStore implements IUiStore {
 
     const existing = this.toastsSignal.peek();
     const trimmed = existing.length >= 2 ? existing.slice(existing.length - 1) : existing;
-    // Clear timers of evicted toasts
     for (const old of existing) {
       if (!trimmed.includes(old)) {
         const timer = this.toastTimers.get(old.id);
@@ -1202,6 +1613,7 @@ export class UiSignalStore implements IUiStore {
     }
 
     this.toastsSignal.value = [...trimmed, item];
+    this.announce(text, severity === 'warn' ? 'assertive' : 'polite');
 
     const timer = setTimeout(() => {
       this.toastTimers.delete(id);
@@ -1225,7 +1637,6 @@ export class UiSignalStore implements IUiStore {
 
   /**
    * Single 10 Hz `batch()` flush (or immediate flush on discrete `SimEvent`s / user commands).
-   * Compares each slice before writing so untouched panels perform zero work.
    */
   syncFromViewModel(
     vm: UiViewModel,
@@ -1251,7 +1662,6 @@ export class UiSignalStore implements IUiStore {
         this.simRevisionSignal.value = vm.revision;
       }
 
-      // Sync activeLayer from simulation authority (and auto-switch Minimap mode on Layer 1)
       if (this.activeLayerSignal.peek() !== vm.activeLayer) {
         this.activeLayerSignal.value = vm.activeLayer;
         this.applyLayerMinimapMode(vm.activeLayer);
@@ -1262,7 +1672,6 @@ export class UiSignalStore implements IUiStore {
         };
       }
 
-      // Time slice (quantize clockHour to display minute so micro-ticks don't thrash)
       const prevTime = this.timeSignal.peek();
       const clockMinPrev = Math.floor(prevTime.clockHour * 60);
       const clockMinNext = Math.floor(vm.clockHour * 60);
@@ -1290,7 +1699,6 @@ export class UiSignalStore implements IUiStore {
         };
       }
 
-      // Weather slice (compare quantized meteorological values)
       const pw = this.weatherSignal.peek();
       const nw = vm.weather;
       if (
@@ -1311,7 +1719,6 @@ export class UiSignalStore implements IUiStore {
         this.weatherSignal.value = { ...nw };
       }
 
-      // Layer & Portals slice
       const pl = this.layerWorldSignal.peek();
       if (
         pl.activeLayer !== vm.activeLayer ||
@@ -1329,7 +1736,6 @@ export class UiSignalStore implements IUiStore {
         };
       }
 
-      // Cabin Vitals slice
       const pc = this.cabinVitalsSignal.peek();
       const sparkQ = Math.round(vm.sparkCooldownRatio * 20);
       const prevSparkQ = Math.round(pc.sparkCooldownRatio * 20);
@@ -1351,7 +1757,6 @@ export class UiSignalStore implements IUiStore {
         };
       }
 
-      // Town Status slice
       const pt = this.townStatusSignal.peek();
       const bossChanged =
         (pt.activeBoss === null) !== (vm.activeBoss === null) ||
@@ -1396,7 +1801,74 @@ export class UiSignalStore implements IUiStore {
         };
       }
 
-      // Wallet slice (compare all keys so unchanged resource ticks don't re-render pills or Town drawer)
+      // Rev 5.0 Sandbox Rules slice
+      const pr = this.sandboxRulesSignal.peek();
+      const nr = vm.sandboxRules ?? DEFAULT_SANDBOX_RULES;
+      if (
+        pr.creativeFreeBuild !== nr.creativeFreeBuild ||
+        pr.weatherIntensity !== nr.weatherIntensity ||
+        pr.wildlifeAbundance !== nr.wildlifeAbundance ||
+        pr.wildfireSparks !== nr.wildfireSparks ||
+        pr.cozyFireSafeHomes !== nr.cozyFireSafeHomes ||
+        pr.frontierMode !== nr.frontierMode ||
+        pr.timeFlow !== nr.timeFlow
+      ) {
+        this.sandboxRulesSignal.value = { ...nr };
+      }
+
+      // Rev 5.0 Active Emergent Event slice
+      const pev = this.activeEventSignal.peek();
+      const nev = vm.activeEvent ?? null;
+      const offersChanged =
+        (pev?.peddlerOffers?.length ?? 0) !== (nev?.peddlerOffers?.length ?? 0) ||
+        Boolean(
+          pev?.peddlerOffers &&
+            nev?.peddlerOffers &&
+            pev.peddlerOffers.some((o, i) => o.purchased !== nev.peddlerOffers![i]?.purchased),
+        );
+      if (
+        (pev === null) !== (nev === null) ||
+        (pev !== null &&
+          nev !== null &&
+          (pev.id !== nev.id || pev.startedTick !== nev.startedTick || offersChanged))
+      ) {
+        this.activeEventSignal.value = nev
+          ? {
+              ...nev,
+              peddlerOffers: nev.peddlerOffers
+                ? nev.peddlerOffers.map((o) => ({ ...o }))
+                : undefined,
+            }
+          : null;
+      }
+
+      // Rev 5.0 Chemistry stats slice
+      const pchem = this.chemistryStatsSignal.peek();
+      const nextFireCount = vm.activeFireCount ?? 0;
+      const nextFrozenCount = vm.frozenTileCount ?? 0;
+      if (pchem.activeFireCount !== nextFireCount || pchem.frozenTileCount !== nextFrozenCount) {
+        this.chemistryStatsSignal.value = {
+          activeFireCount: nextFireCount,
+          frozenTileCount: nextFrozenCount,
+        };
+      }
+
+      // Rev 5.0 Wildlife Trust slice
+      const pTrust = this.wildlifeTrustSignal.peek();
+      const nTrust = vm.wildlifeTrust ?? DEFAULT_WILDLIFE_TRUST;
+      let trustChanged = false;
+      for (const k of Object.keys(nTrust) as WildlifeId[]) {
+        if (Math.round(pTrust[k] ?? 0) !== Math.round(nTrust[k] ?? 0)) {
+          trustChanged = true;
+          break;
+        }
+      }
+      if (trustChanged) {
+        this.wildlifeTrustSignal.value = { ...nTrust };
+      }
+
+      this.discoveredRumorsSignal.value = vm.discoveredRumors ?? [];
+
       const prevWallet = this.walletSignal.peek();
       let walletChanged = false;
       for (const k of Object.keys(vm.wallet) as ResourceId[]) {
@@ -1409,7 +1881,6 @@ export class UiSignalStore implements IUiStore {
         this.walletSignal.value = { ...vm.wallet };
       }
 
-      // Seeds slice
       const prevSeeds = this.seedsSignal.peek();
       let seedsChanged = false;
       for (const k of Object.keys(vm.seeds) as CropId[]) {
@@ -1422,7 +1893,6 @@ export class UiSignalStore implements IUiStore {
         this.seedsSignal.value = { ...vm.seeds };
       }
 
-      // Collections (only update when revision advances or lengths differ)
       const prevJobs = this.jobCountsSignal.peek();
       let jobsChanged = false;
       for (const k of Object.keys(vm.jobCounts) as JobId[]) {
@@ -1526,27 +1996,39 @@ export class UiSignalStore implements IUiStore {
       clearTimeout(timer);
     }
     this.toastTimers.clear();
+    for (const timer of this.captionTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.captionTimers.clear();
+    this.lastCaptionByKey.clear();
     this.listeners.clear();
     this.revisionListeners.clear();
   }
 
   private syncCachedAndEmit(): void {
     const salv = this.salvageConfirmSignal.peek();
+    const userPref = this.userMinimapPrefSignal.peek();
     this.cachedState = {
       mode: this.modeSignal.peek(),
       activeLayer: this.activeLayerSignal.peek(),
       buildCategory: this.buildCategorySignal.peek(),
       selectedBuildId: this.selectedBuildIdSignal.peek(),
       selectedSeedId: this.selectedSeedIdSignal.peek(),
+      selectedTerraformTool: this.selectedTerraformToolSignal.peek(),
+      selectedGroveKind: this.selectedGroveKindSignal.peek(),
+      selectedOfferingResource: this.selectedOfferingResourceSignal.peek(),
       activeDrawer: this.activeDrawerSignal.peek(),
       townSubTab: this.townSubTabSignal.peek(),
       cabinSubTab: this.cabinSubTabSignal.peek(),
       hoveredTile: this.hoveredTileSignal.peek(),
       selectedTile: this.selectedTileSignal.peek(),
+      reticleTile: this.reticleTileSignal.peek(),
+      reticleActive: this.reticleActiveSignal.peek(),
       selectedEntityId: this.selectedEntityIdSignal.peek(),
       selectedEntityKind: this.selectedEntityKindSignal.peek(),
       minimapMode: this.minimapModeSignal.peek(),
-      minimapOpen: this.minimapOpenSignal.peek(),
+      minimapOpen: userPref,
+      userMinimapPref: userPref,
       wavePreviewPinned: this.wavePreviewPinnedSignal.peek(),
       showTitle: this.showTitleSignal.peek(),
       newIslandModalOpen: this.newIslandModalOpenSignal.peek(),
@@ -1570,5 +2052,5 @@ export class UiSignalStore implements IUiStore {
   }
 }
 
-/** Backwards-compatible alias for Rev 4.0 consumers. */
+/** Backwards-compatible alias for Rev 4.0 / 5.0 consumers. */
 export { UiSignalStore as UiStore };

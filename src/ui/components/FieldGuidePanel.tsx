@@ -69,10 +69,13 @@ export function FieldGuidePanel(): JSX.Element {
       <div class="hh-controls-strip">
         <span>Pan: WASD / Drag</span>
         <span>Orbit: Q / E / Right-Drag</span>
+        <span>Sculpt: L</span>
+        <span>Sandbox: X</span>
         <span>Home: R</span>
         <span>Caverns: V</span>
         <span>Guide: H / G</span>
         <span>Dusk: N</span>
+        <span>Reticle: Alt+W</span>
       </div>
 
       <div class="hh-card-list">

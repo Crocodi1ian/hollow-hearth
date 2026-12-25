@@ -77,18 +77,21 @@ export function createTerrainMaterial(
     side: THREE.FrontSide,
   });
 
-  material.customProgramCacheKey = () => 'hh_terrain_v4_2';
+  material.customProgramCacheKey = () => 'hh_terrain_v5_0';
 
   material.onBeforeCompile = (shader) => {
     shader.uniforms.uTime = uniforms.uTime;
     shader.uniforms.uRainIntensity = uniforms.uRainIntensity;
     shader.uniforms.uFrostIntensity = uniforms.uFrostIntensity;
     shader.uniforms.uLightningFlash = uniforms.uLightningFlash;
+    shader.uniforms.uReduceFlashes = uniforms.uReduceFlashes;
+    shader.uniforms.uReducedMotion = uniforms.uReducedMotion;
     shader.uniforms.uNightFactor = uniforms.uNightFactor;
     shader.uniforms.uTideHeight = uniforms.uTideHeight;
     shader.uniforms.uWorldSize = uniforms.uWorldSize;
     shader.uniforms.uFieldTex = uniforms.uFieldTex;
     shader.uniforms.uLightmapTex = uniforms.uLightmapTex;
+    shader.uniforms.uChemTex = uniforms.uChemTex;
     shader.uniforms.uCavernBlend = uniforms.uCavernBlend;
     shader.uniforms.uTileTex = uTileTex;
     shader.uniforms.uElevTex = uElevTex;
@@ -121,11 +124,14 @@ uniform float uTime;
 uniform float uRainIntensity;
 uniform float uFrostIntensity;
 uniform float uLightningFlash;
+uniform float uReduceFlashes;
+uniform float uReducedMotion;
 uniform float uNightFactor;
 uniform float uTideHeight;
 uniform vec2 uWorldSize;
 uniform sampler2D uFieldTex;
 uniform sampler2D uLightmapTex;
+uniform sampler2D uChemTex;
 uniform float uCavernBlend;
 uniform sampler2D uTileTex;
 uniform sampler2D uElevTex;
@@ -286,11 +292,31 @@ if (hasPier) {
 }
 
 // Dynamic GPU Field Texture (R=wetness, G=islandMiasma, B=seaFog, A=ward)
+// and Chemistry Texture (R=ash, G=ice/frost, B=fire/heat, A=fertility/aroma)
 vec4 hhField = texture2D(uFieldTex, worldUV);
 vec4 hhLight = texture2D(uLightmapTex, worldUV);
-float hhWetness = clamp(hhField.r, 0.0, 1.0);
+vec4 hhChem = texture2D(uChemTex, worldUV);
+float hhAsh = clamp(hhChem.r, 0.0, 1.0);
+float hhChemIce = clamp(hhChem.g, 0.0, 1.0);
+float hhFireHeat = clamp(hhChem.b, 0.0, 1.0);
+float hhFertAroma = clamp(hhChem.a, 0.0, 1.0);
+
+float hhWetness = clamp(hhField.r, 0.0, 1.0) * (1.0 - hhFireHeat * 0.62);
 float hhMiasma = clamp(hhField.g, 0.0, 1.0);
 float hhSeaFog = clamp(hhField.b, 0.0, 1.0);
+
+// Warm Ash-Enriched Soil (charcoal-rich fertile loam flecked with subtle ember-gold)
+if (hhAsh > 0.02) {
+  float ashGrain = hhValueNoise(wp * 5.8);
+  float emberSpeck = smoothstep(0.78, 0.96, hhValueNoise(wp * 11.2));
+  vec3 ashLoam = mix(vec3(0.044, 0.036, 0.038), vec3(0.105, 0.082, 0.072), ashGrain);
+  ashLoam += vec3(0.24, 0.13, 0.045) * emberSpeck * (0.45 + 0.55 * hhAsh);
+  hhAlbedo = mix(hhAlbedo, ashLoam, clamp(hhAsh * 0.82, 0.0, 0.82));
+  hhCustomRoughness = mix(hhCustomRoughness, 0.92, hhAsh * 0.55);
+} else if (hhFertAroma > 0.15) {
+  // Subtle warm lush meadow lift on alluvial / pollinated fertile blooms
+  hhAlbedo *= mix(vec3(1.0), vec3(1.08, 1.06, 0.94), clamp((hhFertAroma - 0.15) * 0.55, 0.0, 0.35));
+}
 
 // Rain wetness darkening & flat-terrain puddles
 float hhFlat = 1.0 - smoothstep(0.08, 0.28, hhGrad);
@@ -301,16 +327,18 @@ hhAlbedo = mix(hhAlbedo, hhAlbedo * 0.62 + vec3(0.025, 0.035, 0.052), hhPuddle *
 hhCustomRoughness = mix(hhCustomRoughness, 0.38, hhWetness * 0.72);
 hhCustomRoughness = mix(hhCustomRoughness, 0.11, hhPuddle);
 
-// Moonlit Frost silver-blue rim on highlands & cool ridges (melted around warm hearths)
-if (uFrostIntensity > 0.01) {
+// Moonlit Frost & Chemistry Ice/Rime crystal crust (melted cleanly around bonfires, fires & hearths!)
+if (uFrostIntensity > 0.01 || hhChemIce > 0.04) {
   float elevFrost = smoothstep(2.6, 8.2, vHhWorldPos.y);
   float crestFrost = smoothstep(0.55, 0.92, wn.y) * 0.55 + elevFrost * 0.75;
-  float warmthMelt = clamp(hhLight.a * 1.45, 0.0, 0.92);
-  float frostMask = clamp(crestFrost * uFrostIntensity * (1.0 - warmthMelt), 0.0, 0.82);
-  float sparkle = smoothstep(0.74, 0.95, hhValueNoise(wp * 7.5));
-  vec3 frostCol = vec3(0.52, 0.68, 0.88) + vec3(0.28, 0.34, 0.42) * sparkle;
+  float warmthMelt = clamp(hhLight.a * 1.45 + hhFireHeat * 1.45, 0.0, 0.96);
+  float weatherFrost = crestFrost * uFrostIntensity;
+  float chemFrost = smoothstep(0.08, 0.62, hhChemIce) * 0.92;
+  float frostMask = clamp(max(weatherFrost, chemFrost) * (1.0 - warmthMelt), 0.0, 0.86);
+  float sparkle = smoothstep(0.72, 0.95, hhValueNoise(wp * 7.5));
+  vec3 frostCol = vec3(0.56, 0.74, 0.92) + vec3(0.30, 0.36, 0.44) * sparkle;
   hhAlbedo = mix(hhAlbedo, frostCol, frostMask);
-  hhCustomRoughness = mix(hhCustomRoughness, 0.28, frostMask * 0.7);
+  hhCustomRoughness = mix(hhCustomRoughness, 0.24, frostMask * 0.75);
 }
 
 // Deep cool moonlit night grade on unlit ground so warm amber hearth pools glow dramatically!
@@ -349,11 +377,27 @@ roughnessFactor = hhCustomRoughness;
         /* glsl */ `
 #include <emissivemap_fragment>
 // 200+ O(1) warm/teal lantern & shrine lightmap ground bounce + puddle reflections
-float hhFlicker = 0.97 + 0.03 * sin(uTime * 7.2 + wp.x * 0.65 + wp.y * 0.85);
+float hhMotionAmp = mix(1.0, 0.22, uReducedMotion);
+float hhFlicker = 1.0 + 0.03 * hhMotionAmp * sin(uTime * 7.2 + wp.x * 0.65 + wp.y * 0.85);
 float hhLightBoost = mix(0.26, 1.48, uNightFactor) * hhFlicker;
 vec3 hhLightRgb = hhLight.rgb * 1.95 * hhLightBoost;
 // Keep diffuse-albedo modulation strong & flat lift tight so grass stays richly textured, never pale beige!
 totalEmissiveRadiance += hhAlbedo * hhLightRgb * 1.25 + hhLightRgb * (0.055 + hhPuddle * 0.38);
+
+// Subtle fire / bonfire ground heat glow from uChemTex.b (softened under reducedMotion/reduceFlashes)
+if (hhFireHeat > 0.04) {
+  float firePulse = 0.88 + 0.12 * hhMotionAmp * (1.0 - uReduceFlashes * 0.75) * sin(uTime * 9.5 + wp.x * 1.9 - wp.y * 1.4);
+  float heatHalo = smoothstep(0.05, 0.72, hhFireHeat);
+  float blazeCore = smoothstep(0.66, 0.96, hhFireHeat);
+  vec3 emberGlow = mix(vec3(0.45, 0.16, 0.025), vec3(1.15, 0.42, 0.07), blazeCore);
+  totalEmissiveRadiance += emberGlow * (heatHalo * 0.34 + blazeCore * 0.58) * firePulse;
+}
+
+// Warm glowing ash embers immediately after a brushfire extinguishes
+if (hhAsh > 0.45) {
+  float hotAsh = smoothstep(0.45, 0.95, hhAsh) * smoothstep(0.76, 0.96, hhValueNoise(wp * 9.8));
+  totalEmissiveRadiance += vec3(0.42, 0.16, 0.035) * hotAsh * 0.45;
+}
 
 // Eerie bioluminescent sea-teal coastal ground glow under creeping Sea-Fog
 if (hhSeaFog > 0.05) {
@@ -364,15 +408,16 @@ if (hhSeaFog > 0.05) {
 if (hhPuddle > 0.08 && uRainIntensity > 0.05) {
   vec2 dropCell = floor(wp * 2.4);
   vec2 dropFrac = fract(wp * 2.4) - 0.5;
-  float phase = fract(uTime * 1.65 + hhHash21(dropCell));
+  float phase = fract(uTime * mix(1.65, 0.45, uReducedMotion) + hhHash21(dropCell));
   float ring = abs(length(dropFrac) - phase * 0.44);
   float ripple = (1.0 - smoothstep(0.0, 0.045, ring)) * (1.0 - phase) * hhPuddle * uRainIntensity;
   totalEmissiveRadiance += vec3(0.32, 0.42, 0.56) * ripple * 0.45;
 }
 
-// Thunderstorm directional sky flash reveals mountain & cliff ridges vividly
-if (uLightningFlash > 0.01) {
-  totalEmissiveRadiance += hhAlbedo * vec3(0.65, 0.78, 1.0) * uLightningFlash * 0.45;
+// Thunderstorm directional sky flash (suppressed strictly when uReduceFlashes == 1!)
+float hhSafeFlash = uLightningFlash * (1.0 - uReduceFlashes);
+if (hhSafeFlash > 0.01) {
+  totalEmissiveRadiance += hhAlbedo * vec3(0.65, 0.78, 1.0) * hhSafeFlash * 0.45;
 }
 `,
       );

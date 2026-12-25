@@ -8,6 +8,8 @@ import {
   createFullSystemBundle,
   createRev4Engine,
   createRev4EngineFromState,
+  createRev5Engine,
+  createRev5EngineFromState,
   type NewGameOptions,
   type SimState,
   type SimulationEngine,
@@ -16,7 +18,13 @@ import { generateIslandV4 } from '../world/islandGen.ts';
 import { createWorldState } from '../world/worldState.ts';
 import { GameController } from './GameController.ts';
 
-export { createFullSystemBundle, createRev4Engine, createRev4EngineFromState };
+export {
+  createFullSystemBundle,
+  createRev4Engine,
+  createRev4EngineFromState,
+  createRev5Engine,
+  createRev5EngineFromState,
+};
 
 export const DEFAULT_BOOT_OPTIONS: NewGameOptions = {
   seed: 'AUTUMN-COVE-404',
@@ -32,8 +40,8 @@ export interface BootstrapOptions {
 }
 
 /**
- * Composes and launches Hollow Hearth Rev 4.0 inside `rootEl`, transparently restoring
- * v4 saves or auto-migrating legacy v3/v2/v1 homesteads before presenting the live
+ * Composes and launches Hollow Hearth Rev 5.0 inside `rootEl`, transparently restoring
+ * v5 saves or auto-migrating legacy v4/v3/v2/v1 homesteads before presenting the live
  * orbiting 3D Title Screen.
  */
 export async function bootstrapHollowHearth(
@@ -57,8 +65,8 @@ export async function bootstrapHollowHearth(
   }
 
   const initialEngine: SimulationEngine = loaded
-    ? createRev4EngineFromState(loaded.state, content)
-    : createRev4Engine(DEFAULT_BOOT_OPTIONS, content);
+    ? createRev5EngineFromState(loaded.state, content)
+    : createRev5Engine(DEFAULT_BOOT_OPTIONS, content);
 
   const controller = new GameController({
     rootEl,
@@ -68,8 +76,8 @@ export async function bootstrapHollowHearth(
     initialEngine,
     hasSavedGame: loaded !== null,
     migratedFrom: loaded?.migratedFrom,
-    createEngineForNewGame: (newOpts) => createRev4Engine(newOpts, content),
-    createEngineFromState: (state) => createRev4EngineFromState(state, content),
+    createEngineForNewGame: (newOpts) => createRev5Engine(newOpts, content),
+    createEngineFromState: (state) => createRev5EngineFromState(state, content),
   });
 
   if (typeof window !== 'undefined') {

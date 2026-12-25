@@ -5,6 +5,7 @@ import type { MapSizePreset, StartPreset } from '../../core/types.ts';
 import { generateIslandV4 } from '../../world/islandGen.ts';
 import { BIOME_INDEX_TO_ID, TerrainId } from '../../world/types.ts';
 import { useHud } from '../context.ts';
+import { useFocusTrap } from '../hooks/useFocusTrap.ts';
 import {
   CavernArchIcon,
   Compass,
@@ -66,7 +67,7 @@ function renderTopographicPreview(
 ): PreviewMetrics {
   const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const world = generateIslandV4(
-    { seed: sanitizeSeedInput(seed), width: mapSize, height: mapSize, generatorVersion: 4 },
+    { seed: sanitizeSeedInput(seed), width: mapSize, height: mapSize, generatorVersion: 5 },
     content,
   );
   const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -87,7 +88,6 @@ function renderTopographicPreview(
     const img = ctx.createImageData(outW, outH);
     const data = img.data;
 
-    // Pre-cache RGB table per biome index for instant < 4ms rasterization
     const biomeColors: [number, number, number][] = BIOME_INDEX_TO_ID.map((id) =>
       parseHexRgb(content.biomes.get(id).paletteReclaimed.ground),
     );
@@ -124,17 +124,18 @@ function renderTopographicPreview(
           b = 204;
         } else {
           const base = biomeColors[grid.biomeIndex[idx]] ?? [70, 82, 62];
-          // Simple NW directional hillshade from neighboring elevation differences
           const leftE = tx > 0 ? grid.elevation[idx - 1] : elev;
           const upE = ty > 0 ? grid.elevation[idx - w] : elev;
-          const shade = Math.max(0.68, Math.min(1.36, 1 + (elev - leftE) * 0.22 + (elev - upE) * 0.18));
+          const shade = Math.max(
+            0.68,
+            Math.min(1.36, 1 + (elev - leftE) * 0.22 + (elev - upE) * 0.18),
+          );
           const elevLift = Math.max(0, elev) * 4.5;
           const isCliff = terrain === TerrainId.CLIFF_ROCK || grid.slope[idx] > 0.55;
           r = Math.min(255, Math.round((isCliff ? 92 : base[0]) * shade + elevLift));
           g = Math.min(255, Math.round((isCliff ? 86 : base[1]) * shade + elevLift));
           b = Math.min(255, Math.round((isCliff ? 106 : base[2]) * shade + elevLift));
 
-          // Crisp topographic contour bands every 2.5m
           if (Math.abs((elev % 2.5) - 1.25) < 0.08 && elev > 1.2) {
             r = Math.round(r * 0.86);
             g = Math.round(g * 0.86);
@@ -151,7 +152,6 @@ function renderTopographicPreview(
 
     ctx.putImageData(img, 0, 0);
 
-    // Draw glowing Cave Mouth markers (teal diamonds)
     for (const p of portals) {
       const cx = ((p.surfaceTx + 0.5) / w) * outW;
       const cy = ((p.surfaceTy + 0.5) / h) * outH;
@@ -168,7 +168,6 @@ function renderTopographicPreview(
       ctx.stroke();
     }
 
-    // Draw Waterfall shimmer dots
     for (const wf of waterfalls) {
       const wx = ((wf.tx + 0.5) / w) * outW;
       const wy = ((wf.ty + 0.5) / h) * outH;
@@ -178,7 +177,6 @@ function renderTopographicPreview(
       ctx.fill();
     }
 
-    // Draw Cabin Plateau beacon marker
     const hx = ((cabinAnchor.tx + 1.5) / w) * outW;
     const hy = ((cabinAnchor.ty + 1.5) / h) * outH;
     ctx.fillStyle = '#ffd166';
@@ -199,18 +197,30 @@ function renderTopographicPreview(
 }
 
 /**
- * New Island Studio Modal with Live <50ms Procedural Topographic Preview Canvas.
+ * New Island Studio Modal with Live <50ms Procedural Topographic Preview Canvas,
+ * Creative Free-Build toggle, and WCAG 2.2 `focus-trap` (`A11Y-3` fixed!).
  */
 export function NewIslandStudio(): JSX.Element | null {
   const { content, store, callbacks } = useHud();
   const open = store.newIslandModalOpenSignal.value;
   const draft = store.newIslandDraftSignal.value;
+  const modalRef = useRef<HTMLDivElement>(null);
   const previewCanvasRef = useRef<HTMLCanvasElement>(null);
   const [metrics, setMetrics] = useState<PreviewMetrics>({
     genMs: 18,
     peakElevationM: 12.4,
     portalsCount: 4,
     waterfallsCount: 2,
+  });
+
+  useFocusTrap({
+    active: open,
+    containerRef: modalRef,
+    onDeactivate: () => store.setNewIslandModalOpen(false),
+    allowOutsideClick: true,
+    escapeDeactivates: true,
+    returnFocusOnDeactivate: true,
+    returnFocusSelector: '[data-testid="new-island-btn"]',
   });
 
   useEffect(() => {
@@ -228,6 +238,8 @@ export function NewIslandStudio(): JSX.Element | null {
 
   return (
     <div
+      ref={modalRef}
+      tabIndex={-1}
       class="hh-modal-backdrop hh-interactive"
       role="dialog"
       aria-modal="true"
@@ -261,7 +273,6 @@ export function NewIslandStudio(): JSX.Element | null {
         </header>
 
         <div class="hh-studio-grid">
-          {/* Left Column: Live Procedural Topographic Map Preview */}
           <div class="hh-studio-preview-col">
             <div class="hh-topo-frame">
               <canvas
@@ -269,6 +280,8 @@ export function NewIslandStudio(): JSX.Element | null {
                 width={256}
                 height={256}
                 class="hh-topo-canvas"
+                role="img"
+                aria-label={`Procedural topographic preview for seed ${sanitizeSeedInput(draft.seed)}, ${draft.mapSize} by ${draft.mapSize} island`}
                 data-testid="topo-preview-canvas"
               />
               <div class="hh-topo-legend">
@@ -297,9 +310,7 @@ export function NewIslandStudio(): JSX.Element | null {
             </div>
           </div>
 
-          {/* Right Column: Seed, Map Size (64/80/96/128), Difficulty & Start Preset */}
           <div class="hh-studio-form-col">
-            {/* Seed Input + Roll Button */}
             <div class="hh-studio-field">
               <label class="hh-section-label" for="island-seed-input">
                 Island Seed
@@ -332,7 +343,6 @@ export function NewIslandStudio(): JSX.Element | null {
               </div>
             </div>
 
-            {/* Map Size (64 / 80 / 96 / 128) */}
             <div class="hh-studio-field">
               <div class="hh-section-label">Island Scale</div>
               <div class="hh-size-grid">
@@ -354,7 +364,6 @@ export function NewIslandStudio(): JSX.Element | null {
               </div>
             </div>
 
-            {/* Start Preset */}
             <div class="hh-studio-field">
               <div class="hh-section-label">Opening Homestead</div>
               <div class="hh-preset-grid">
@@ -378,9 +387,8 @@ export function NewIslandStudio(): JSX.Element | null {
               </div>
             </div>
 
-            {/* Difficulty & Peaceful Mode */}
             <div class="hh-studio-field">
-              <div class="hh-section-label">Challenge &amp; Sea-Fog</div>
+              <div class="hh-section-label">Challenge &amp; Sandbox</div>
               <div class="hh-segmented">
                 {Object.values(content.difficulties).map((d) => (
                   <button
@@ -405,6 +413,19 @@ export function NewIslandStudio(): JSX.Element | null {
                     callbacks.onUiClick();
                     store.updateNewIslandDraft({
                       peacefulMode: (ev.currentTarget as HTMLInputElement).checked,
+                    });
+                  }}
+                />
+              </label>
+              <label class="hh-toggle-row hh-toggle-row--compact">
+                <span>Creative Free-Build (Zero costs, all 33 props &amp; sculpt tools)</span>
+                <input
+                  type="checkbox"
+                  checked={Boolean(draft.creativeFreeBuild)}
+                  onChange={(ev) => {
+                    callbacks.onUiClick();
+                    store.updateNewIslandDraft({
+                      creativeFreeBuild: (ev.currentTarget as HTMLInputElement).checked,
                     });
                   }}
                 />

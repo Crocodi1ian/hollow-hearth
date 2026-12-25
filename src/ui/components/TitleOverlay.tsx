@@ -76,7 +76,7 @@ export function TitleOverlay(): JSX.Element | null {
       {/* Centered Storybook Crest & CTAs */}
       <div class="hh-title-hero">
         <div class="hh-title-crest">
-          <div class="hh-title-kicker">REV 4.0 · LIVING 3D AUTUMN ISLAND &amp; TOWNSHIP</div>
+          <div class="hh-title-kicker">REV 5.0 · SYSTEMIC 3D AUTUMN SANDBOX &amp; EMERGENT TOWNSHIP</div>
           <h1 class="hh-title-logo">Hollow Hearth</h1>
           <div class="hh-title-emblem" aria-hidden="true">
             <span class="hh-emblem-line" />
@@ -84,8 +84,8 @@ export function TitleOverlay(): JSX.Element | null {
             <span class="hh-emblem-line" />
           </div>
           <p class="hh-title-tagline">
-            Explore sculpted hills, rushing waterfalls, and crystal caverns. Brave living autumn
-            weather, nurture a cozy Halloween township, and banish ancient miasma.
+            Sculpt rolling autumn hills, ponds, and crystal caverns. Spark living world chemistry,
+            befriend wild foxes &amp; curious townsfolk, and banish ancient miasma.
           </p>
         </div>
 

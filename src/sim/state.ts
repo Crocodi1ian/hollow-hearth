@@ -3,21 +3,26 @@ import type { ContentRegistries } from '../content/registry.ts';
 import { FNV1A_OFFSET, fnv1aStep, fnv1aString, SeededRng } from '../core/prng.ts';
 import {
   CROP_IDS,
+  DEFAULT_SANDBOX_RULES,
   JOB_IDS,
   RESOURCE_IDS,
+  WILDLIFE_IDS,
   type BuildingId,
   type EntityId,
   type JobId,
   type ObstacleKind,
   type PetId,
   type ResourceWallet,
+  type SandboxRules,
   type SeedWallet,
   type ShrineId,
   type VillagerArchetypeId,
   type WarmthTier,
+  type WildlifeId,
   type WorldLayer,
 } from '../core/types.ts';
 import {
+  allocateChemistryGrid,
   CAVERN_BIOME_INDEX_TO_ID,
   DIRTY_NAV,
   DIRTY_TERRAIN,
@@ -41,6 +46,7 @@ import type {
   SimState,
   UiViewModel,
   VillagerEntity,
+  VillagerNeeds,
   WeatherState,
   WildlifeEntity,
   WorldSnapshot,
@@ -79,6 +85,32 @@ export function createEmptySeeds(): SeedWallet {
     seeds[id] = 0;
   }
   return seeds;
+}
+
+export function createInitialWildlifeTrust(): Record<WildlifeId, number> {
+  const trust = {} as Record<WildlifeId, number>;
+  for (const id of WILDLIFE_IDS) {
+    trust[id] = 0;
+  }
+  return trust;
+}
+
+export function createDefaultSandboxRules(peacefulMode = false): SandboxRules {
+  return {
+    ...DEFAULT_SANDBOX_RULES,
+    frontierMode: peacefulMode ? 'cozy_peaceful' : 'mist_frontier',
+  };
+}
+
+export function createStarterVillagerNeeds(): VillagerNeeds {
+  return {
+    warmth: 90,
+    nourishment: 85,
+    rest: 95,
+    belonging: 75,
+    craft: 70,
+    wonder: 70,
+  };
 }
 
 export function getWarmthTier(warmth: number): WarmthTier {
@@ -559,6 +591,15 @@ export function createInitialSimState(
         social: 75,
         mood: 'cozy',
         spookedTimer: 0,
+        needs: createStarterVillagerNeeds(),
+        currentAction: 'work_shift',
+        actionLabel: 'Settling into the hamlet',
+        actionCommitUntilTick: 0,
+        carryingWaterBucket: false,
+        moodlets: [],
+        memories: [],
+        rumors: [],
+        activeWish: null,
         playerFriendship: 100,
         chattedToday: false,
         giftedToday: false,
@@ -583,11 +624,24 @@ export function createInitialSimState(
     if (world.portals[i].discovered) discoveredPortalsCount++;
   }
 
+  const resolvedFrontierMode =
+    options.sandboxRules?.frontierMode ??
+    (options.peacefulMode ? 'cozy_peaceful' : 'mist_frontier');
+  const sandboxRules: SandboxRules = {
+    ...DEFAULT_SANDBOX_RULES,
+    ...(options.sandboxRules ?? {}),
+    frontierMode: resolvedFrontierMode,
+  };
+  const effectivePeaceful = sandboxRules.frontierMode === 'cozy_peaceful';
+  const chemistry =
+    world.chemistry ?? allocateChemistryGrid(world.grid.width, world.grid.height);
+
   const state: SimState = {
-    saveVersion: 4,
+    saveVersion: 5,
     tick: 0,
     nextEntityId,
     world,
+    chemistry,
     rngSim,
     rngWeather,
     rngEcology,
@@ -600,13 +654,19 @@ export function createInitialSimState(
     paused: !isQuickHamlet,
     speed: 1,
     difficulty: options.difficulty,
-    peacefulMode: options.peacefulMode,
-    moonModifier: options.peacefulMode ? 'peaceful_autumn' : 'none',
+    peacefulMode: effectivePeaceful,
+    moonModifier: effectivePeaceful ? 'peaceful_autumn' : 'none',
     isLanternNight: false,
+    sandboxRules,
     activeLayer: 0,
     weather: createInitialWeatherState(),
     discoveredPortalsCount,
     deepheartCleansed: false,
+    activeEvent: null,
+    lastEventEndDay: 0,
+    wildlifeTrust: createInitialWildlifeTrust(),
+    wildlifeOfferings: [],
+    discoveredRumors: [],
     wallet,
     seeds,
     selectedSeed: 'cinder_pumpkin',
@@ -724,6 +784,12 @@ export function rebuildStaticLightCache(state: SimState, content: ContentRegistr
     } else if (b.defId === 'glowcap_bed') {
       kind = 'crop';
       color = '#54e5d1';
+    } else if (b.defId === 'hearth_bonfire') {
+      kind = 'bonfire';
+      color = '#ff9436';
+    } else if (b.defId === 'wishing_lantern_arch') {
+      kind = 'lantern_arch';
+      color = '#ffd67a';
     } else if (def.category === 'homes') {
       kind = 'cottage';
       color = '#ffb84d';
@@ -735,7 +801,14 @@ export function rebuildStaticLightCache(state: SimState, content: ContentRegistr
       layer: b.layer,
       radius: Math.min(24, radius),
       color,
-      flicker: kind === 'beacon' || kind === 'cabin' ? 0.12 : kind === 'cavern_lantern' ? 0.05 : 0.06,
+      flicker:
+        kind === 'bonfire'
+          ? 0.16
+          : kind === 'beacon' || kind === 'cabin'
+            ? 0.12
+            : kind === 'cavern_lantern'
+              ? 0.05
+              : 0.06,
       kind,
     });
   }
@@ -837,11 +910,19 @@ export interface MutableWorldSnapshot {
   warmthTier: WarmthTier;
   lighthouseLit: boolean;
   reclaimedPct: number;
+  terrainVersion: number;
+  waterVersion: number;
   miasmaVersion: number;
   seaFogVersion: number;
   cavernVersion: number;
+  chemistryVersion: number;
   grid: SimState['world']['grid'];
   cavern: SimState['world']['cavern'];
+  chemistry: SimState['chemistry'];
+  sandboxRules: Readonly<SandboxRules>;
+  activeEvent: SimState['activeEvent'];
+  wildlifeOfferings: SimState['wildlifeOfferings'];
+  discoveredRumors: SimState['discoveredRumors'];
   portals: SimState['world']['portals'];
   waterfalls: SimState['world']['waterfalls'];
   weather: Readonly<WeatherState>;
@@ -867,6 +948,7 @@ export interface ReusableSnapshotPool {
   readonly snapshot: MutableWorldSnapshot;
   readonly lightsBuffer: LightEmitterSnapshot[];
   readonly watchLightPool: MutableLightEmitter[];
+  readonly fireLightPool: MutableLightEmitter[];
 }
 
 /**
@@ -875,6 +957,7 @@ export interface ReusableSnapshotPool {
 export function createReusableSnapshotPool(state: SimState): ReusableSnapshotPool {
   const lightsBuffer: LightEmitterSnapshot[] = [];
   const watchLightPool: MutableLightEmitter[] = [];
+  const fireLightPool: MutableLightEmitter[] = [];
   for (let i = 0; i < 24; i++) {
     watchLightPool.push({
       x: 0,
@@ -884,6 +967,17 @@ export function createReusableSnapshotPool(state: SimState): ReusableSnapshotPoo
       color: '#ffd166',
       flicker: 0.1,
       kind: 'watch',
+    });
+  }
+  for (let i = 0; i < 16; i++) {
+    fireLightPool.push({
+      x: 0,
+      y: 0,
+      layer: 0,
+      radius: 4.2,
+      color: '#ff6a26',
+      flicker: 0.22,
+      kind: 'fire',
     });
   }
 
@@ -898,11 +992,19 @@ export function createReusableSnapshotPool(state: SimState): ReusableSnapshotPoo
     warmthTier: getWarmthTier(state.cabinWarmth),
     lighthouseLit: state.lighthouseLit,
     reclaimedPct: state.reclaimedPct,
+    terrainVersion: state.world.grid.terrainVersion,
+    waterVersion: state.world.grid.waterVersion,
     miasmaVersion: state.world.grid.miasmaVersion,
     seaFogVersion: state.world.grid.seaFogVersion,
     cavernVersion: state.world.cavern.cavernVersion,
+    chemistryVersion: state.chemistry.chemistryVersion,
     grid: state.world.grid,
     cavern: state.world.cavern,
+    chemistry: state.chemistry,
+    sandboxRules: state.sandboxRules,
+    activeEvent: state.activeEvent,
+    wildlifeOfferings: state.wildlifeOfferings,
+    discoveredRumors: state.discoveredRumors,
     portals: state.world.portals,
     waterfalls: state.world.waterfalls,
     weather: state.weather,
@@ -924,7 +1026,7 @@ export function createReusableSnapshotPool(state: SimState): ReusableSnapshotPoo
     lights: lightsBuffer,
   };
 
-  return { snapshot, lightsBuffer, watchLightPool };
+  return { snapshot, lightsBuffer, watchLightPool, fireLightPool };
 }
 
 /**
@@ -939,7 +1041,7 @@ export function fillWorldSnapshot(
     rebuildStaticLightCache(state, content);
   }
 
-  const { snapshot, lightsBuffer, watchLightPool } = pool;
+  const { snapshot, lightsBuffer, watchLightPool, fireLightPool } = pool;
   lightsBuffer.length = 0;
 
   const staticLights = state.cachedStaticLights;
@@ -971,6 +1073,22 @@ export function fillWorldSnapshot(
     }
   }
 
+  // Dynamic flickering firelight for active brushfires (zero per-frame heap alloc)
+  const chem = state.chemistry;
+  if (chem.activeFireCount > 0) {
+    const w = state.world.grid.width;
+    const cap = Math.min(fireLightPool.length, chem.activeFireCount);
+    for (let i = 0; i < cap; i++) {
+      const idx = chem.activeFireIndices[i];
+      if (chem.fire[idx] <= 0) continue;
+      const slot = fireLightPool[i];
+      slot.x = (idx % w) + 0.5;
+      slot.y = ((idx / w) | 0) + 0.5;
+      slot.radius = 2.8 + (chem.fire[idx] / 255) * 2.2;
+      lightsBuffer.push(slot);
+    }
+  }
+
   const cabin = state.buildings.get(state.cabinBuildingId);
   snapshot.tick = state.tick;
   snapshot.day = state.day;
@@ -982,11 +1100,19 @@ export function fillWorldSnapshot(
   snapshot.warmthTier = getWarmthTier(state.cabinWarmth);
   snapshot.lighthouseLit = state.lighthouseLit;
   snapshot.reclaimedPct = state.reclaimedPct;
+  snapshot.terrainVersion = state.world.grid.terrainVersion;
+  snapshot.waterVersion = state.world.grid.waterVersion;
   snapshot.miasmaVersion = state.world.grid.miasmaVersion;
   snapshot.seaFogVersion = state.world.grid.seaFogVersion;
   snapshot.cavernVersion = state.world.cavern.cavernVersion;
+  snapshot.chemistryVersion = state.chemistry.chemistryVersion;
   snapshot.grid = state.world.grid;
   snapshot.cavern = state.world.cavern;
+  snapshot.chemistry = state.chemistry;
+  snapshot.sandboxRules = state.sandboxRules;
+  snapshot.activeEvent = state.activeEvent;
+  snapshot.wildlifeOfferings = state.wildlifeOfferings;
+  snapshot.discoveredRumors = state.discoveredRumors;
   snapshot.portals = state.world.portals;
   snapshot.waterfalls = state.world.waterfalls;
   snapshot.weather = state.weather;
@@ -1084,6 +1210,12 @@ export function buildUiViewModel(state: SimState, content: ContentRegistries): U
     peacefulMode: state.peacefulMode,
     moonModifier: state.moonModifier,
     isLanternNight: state.isLanternNight,
+    sandboxRules: { ...state.sandboxRules },
+    activeEvent: state.activeEvent,
+    activeFireCount: state.chemistry.activeFireCount,
+    frozenTileCount: state.chemistry.frozenTileCount,
+    wildlifeTrust: { ...state.wildlifeTrust },
+    discoveredRumors: [...state.discoveredRumors],
     activeLayer: state.activeLayer,
     weather: { ...state.weather },
     portals: state.world.portals,
@@ -1139,6 +1271,25 @@ export function computeStateChecksum(state: SimState): number {
   h = fnv1aStep(h, state.buffs.frostwardDaysLeft);
   h = fnv1aStep(h, state.buffs.deepheartShieldToday ? 1 : 0);
 
+  // Rev 5.0 Sandbox Rules, Active Event, Wildlife Trust & Offerings
+  const sr = state.sandboxRules;
+  h = fnv1aStep(h, sr.creativeFreeBuild ? 1 : 0);
+  h = fnv1aString(sr.weatherIntensity, h);
+  h = fnv1aString(sr.wildlifeAbundance, h);
+  h = fnv1aStep(h, sr.wildfireSparks ? 1 : 0);
+  h = fnv1aStep(h, sr.cozyFireSafeHomes ? 1 : 0);
+  h = fnv1aString(sr.frontierMode, h);
+  h = fnv1aString(sr.timeFlow, h);
+  h = fnv1aString(state.activeEvent?.id ?? 'none', h);
+  h = fnv1aStep(h, state.lastEventEndDay);
+  for (const wId of WILDLIFE_IDS) {
+    h = fnv1aStep(h, Math.round((state.wildlifeTrust[wId] ?? 0) * 10));
+  }
+  h = fnv1aStep(h, state.wildlifeOfferings.length);
+  h = fnv1aStep(h, state.discoveredRumors.length);
+  h = fnv1aStep(h, state.chemistry.activeFireCount);
+  h = fnv1aStep(h, state.chemistry.frozenTileCount);
+
   // Isolated PRNG substreams (sim, weather, ecology)
   const rngSimState = state.rngSim.getState();
   for (let i = 0; i < 4; i++) h = fnv1aStep(h, rngSimState[i]);
@@ -1191,6 +1342,10 @@ export function computeStateChecksum(state: SimState): number {
     h = fnv1aStep(h, Math.round(v.x * 100));
     h = fnv1aStep(h, Math.round(v.y * 100));
     h = fnv1aStep(h, Math.round(v.playerFriendship));
+    h = fnv1aString(v.currentAction, h);
+    h = fnv1aStep(h, v.moodlets.length);
+    h = fnv1aStep(h, v.memories.length);
+    h = fnv1aStep(h, v.rumors.length);
   }
 
   const wildlifeIds = Array.from(state.wildlife.keys()).sort((a, b) => a - b);
@@ -1222,17 +1377,23 @@ export function computeStateChecksum(state: SimState): number {
   }
   h = fnv1aStep(h, state.floraBlooms.length);
 
-  // Strided Surface Fog, Wetness & Cavern LightField samples
+  // Strided Surface Fog, Wetness, Chemistry & Cavern LightField samples
   const miasma = state.world.grid.islandMiasma;
   const sea = state.world.grid.seaFogCurr;
   const wetness = state.world.grid.wetness;
   const cavernLight = state.world.cavern.lightField;
+  const chem = state.chemistry;
   const stride = Math.max(1, Math.floor(miasma.length / 256));
   for (let i = 0; i < miasma.length; i += stride) {
     h = fnv1aStep(h, Math.round(miasma[i] * 1000));
     h = fnv1aStep(h, Math.round(sea[i] * 1000));
     h = fnv1aStep(h, Math.round(wetness[i] * 1000));
     h = fnv1aStep(h, Math.round(cavernLight[i] * 1000));
+    h = fnv1aStep(h, chem.fire[i]);
+    h = fnv1aStep(h, chem.ice[i]);
+    h = fnv1aStep(h, Math.round(chem.ash[i] * 1000));
+    h = fnv1aStep(h, Math.round(chem.fertility[i] * 1000));
+    h = fnv1aStep(h, Math.round(chem.aroma[i] * 1000));
   }
 
   return h >>> 0;
